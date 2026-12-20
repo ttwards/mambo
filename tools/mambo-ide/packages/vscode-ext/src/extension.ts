@@ -121,6 +121,81 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     sidebarRef?.pushState();
   };
 
+  const buildDiagnostics = vscode.languages.createDiagnosticCollection('mambo-build');
+  context.subscriptions.push(buildDiagnostics);
+
+  const resolveDiagnosticUri = (rawFile: string, fallbackApp: string): vscode.Uri | undefined => {
+    const cleaned = rawFile.replace(/\\/g, '/').trim();
+    const candidates: string[] = [];
+    if (cleaned) {
+      const stripped = cleaned.replace(/^\/+/, '');
+      if (stripped.startsWith('workspace/mambo/')) {
+        candidates.push(stripped.slice('workspace/mambo/'.length));
+      } else if (stripped.startsWith('workspace/')) {
+        candidates.push(stripped.slice('workspace/'.length));
+      }
+      candidates.push(stripped);
+    } else if (fallbackApp) {
+      candidates.push(`${fallbackApp.replace(/^\/+|\/+$/g, '')}/src/main.c`);
+    }
+    for (const c of candidates) {
+      if (fs.hasFile(c)) {
+        return vscode.Uri.parse(`${MAMBO_FS_SCHEME}:/${c}`);
+      }
+    }
+    if (candidates[0]) {
+      return vscode.Uri.parse(`${MAMBO_FS_SCHEME}:/${candidates[0]}`);
+    }
+    return undefined;
+  };
+
+  const publishBuildDiagnostics = (res: import('./types').BuildArtifactResult): void => {
+    buildDiagnostics.clear();
+    if (!Array.isArray(res.diagnostics) || res.diagnostics.length === 0) return;
+    const grouped = new Map<string, { uri: vscode.Uri; list: vscode.Diagnostic[] }>();
+    for (const d of res.diagnostics) {
+      const uri = resolveDiagnosticUri(d.file, res.app);
+      if (!uri) continue;
+      const line = Math.max(0, (d.line || 1) - 1);
+      const col = Math.max(0, (d.column || 1) - 1);
+      const range = new vscode.Range(line, col, line, col + 1);
+      const sev =
+        d.severity === 'error'
+          ? vscode.DiagnosticSeverity.Error
+          : d.severity === 'warning'
+            ? vscode.DiagnosticSeverity.Warning
+            : vscode.DiagnosticSeverity.Information;
+      const diag = new vscode.Diagnostic(range, d.message, sev);
+      diag.source = d.stage === 'link' ? 'mambo-lld' : 'mambo-west-build';
+      if (Array.isArray(d.notes) && d.notes.length > 0 && typeof vscode.DiagnosticRelatedInformation === 'function') {
+        const related: vscode.DiagnosticRelatedInformation[] = [];
+        for (const n of d.notes) {
+          const nUri = resolveDiagnosticUri(n.file, res.app);
+          if (!nUri) continue;
+          const nLine = Math.max(0, (n.line || 1) - 1);
+          const nCol = Math.max(0, (n.column || 1) - 1);
+          related.push(
+            new vscode.DiagnosticRelatedInformation(
+              new vscode.Location(nUri, new vscode.Range(nLine, nCol, nLine, nCol + 1)),
+              n.message
+            )
+          );
+        }
+        if (related.length > 0) diag.relatedInformation = related;
+      }
+      const key = uri.toString();
+      let bucket = grouped.get(key);
+      if (!bucket) {
+        bucket = { uri, list: [] };
+        grouped.set(key, bucket);
+      }
+      bucket.list.push(diag);
+    }
+    for (const { uri, list } of grouped.values()) {
+      buildDiagnostics.set(uri, list);
+    }
+  };
+
   const createWestTerminalPty = (): MamboWestTerminal => {
     const pty = new MamboWestTerminal(
       context,
@@ -142,8 +217,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       onBuildArtifact: (entry) => {
         lastBuiltElfByApp.set(entry.app, entry);
       },
+      onBuildDiagnostics: (res) => {
+        publishBuildDiagnostics(res);
+      },
       onCleanArtifacts: () => {
         lastBuiltElfByApp.clear();
+        buildDiagnostics.clear();
       },
     });
     return pty;

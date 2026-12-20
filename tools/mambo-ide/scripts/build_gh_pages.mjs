@@ -846,6 +846,88 @@ function copyPerfettoUiBundle(perfettoDir, outDir) {
   const targetDir = path.join(outDir, 'perfetto');
   copyDirRecursive(perfettoDir, targetDir);
 
+  // Inject same-origin theme bridge so embedded Perfetto UI v60 follows VS Code Dark/Light theme natively.
+  const themeBridgeJs = `// SPDX-License-Identifier: Apache-2.0
+(function () {
+  "use strict";
+  var STORAGE_KEY = "perfettoSettings";
+
+  function readStoredSettings() {
+    try {
+      var raw = window.localStorage.getItem(STORAGE_KEY);
+      var parsed = JSON.parse(raw || "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function applyThemeToStorage(theme) {
+    if (theme !== "dark" && theme !== "light") return false;
+    var current = readStoredSettings();
+    var changed = current.theme !== theme;
+    current.theme = theme;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
+    } catch (_) {
+      // Ignore storage quota / sandbox restrictions
+    }
+    var styleId = "mambo-perfetto-boot-bg";
+    var bg = theme === "dark" ? "#1e1e1e" : "#f3f3f3";
+    var style = document.getElementById(styleId);
+    if (!style) {
+      style = document.createElement("style");
+      style.id = styleId;
+      document.head.appendChild(style);
+    }
+    style.textContent = "html,body,#app_load{background-color:" + bg + " !important;}";
+    return changed;
+  }
+
+  try {
+    var params = new URLSearchParams(window.location.search);
+    var initTheme = params.get("mamboTheme");
+    if (initTheme === "dark" || initTheme === "light") {
+      applyThemeToStorage(initTheme);
+    }
+  } catch (_) {}
+
+  window.addEventListener("message", function (ev) {
+    var msg = ev.data;
+    if (!msg || typeof msg !== "object" || msg.type !== "mambo:setTheme") return;
+    var targetTheme = msg.theme === "dark" ? "dark" : "light";
+    var changed = applyThemeToStorage(targetTheme);
+    var alreadyDark = !!document.querySelector(".pf-theme-provider--dark");
+    var alreadyLight = !!document.querySelector(".pf-theme-provider--light");
+    var domMatches = (targetTheme === "dark" && alreadyDark) || (targetTheme === "light" && alreadyLight);
+    if (changed || ((alreadyDark || alreadyLight) && !domMatches)) {
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "mambo:themeReloading", theme: targetTheme }, "*");
+        }
+      } catch (_) {}
+      try {
+        var nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set("mamboTheme", targetTheme);
+        window.location.replace(nextUrl.toString());
+      } catch (_) {
+        window.location.reload();
+      }
+    }
+  });
+})();
+`;
+  fs.writeFileSync(path.join(targetDir, 'mambo-theme-bridge.js'), themeBridgeJs, 'utf8');
+  const outIndexPath = path.join(targetDir, 'index.html');
+  const rawHtml = fs.readFileSync(outIndexPath, 'utf8');
+  if (!rawHtml.includes('mambo-theme-bridge.js')) {
+    const patchedHtml = rawHtml.replace(
+      /<head([^>]*)>/i,
+      '<head$1>\n  <script src="mambo-theme-bridge.js"></script>'
+    );
+    fs.writeFileSync(outIndexPath, patchedHtml, 'utf8');
+  }
+
   let fileCount = 0;
   let totalBytes = 0;
   let maxFileBytes = 0;

@@ -778,13 +778,17 @@ export class MamboCompilerPipeline {
     let stepCursor = 0;
     const totalUnits = enabledUnits.length;
     const objectPaths: string[] = [];
-    const failedMessages: string[] = [];
+    const failedMessages: Array<{ file: string; hasParsedError: boolean; message: string }> = [];
 
     await runWithConcurrency(enabledUnits, effectiveConcurrency, async (job) => {
       const idx = ++stepCursor;
       const srcBytes = workspace[job.srcPath];
       if (!srcBytes) {
-        failedMessages.push(`找不到源文件: ${job.srcPath}`);
+        failedMessages.push({
+          file: job.srcPath,
+          hasParsedError: false,
+          message: `找不到源文件: ${job.srcPath}`,
+        });
         return;
       }
       const cacheKey = await sha256Hex([job.srcPath, srcBytes, job.flags.join('\0'), configHash]);
@@ -812,9 +816,27 @@ export class MamboCompilerPipeline {
         log(`[${idx}/${totalUnits}] [WASI CLANG] clang ${clangArgs.join(' ')}`);
       }
       const res = await this.toolchain.runClang(clangArgs, workspace);
-      if (res.stderr) diagnostics.push(...parseCompilerDiagnostics(res.stderr, 'compile'));
+      const parsedUnitDiags = res.stderr ? parseCompilerDiagnostics(res.stderr, 'compile') : [];
+      if (parsedUnitDiags.length > 0) {
+        diagnostics.push(...parsedUnitDiags);
+      }
+      if (res.stderr && (res.exitCode !== 0 || project.verbose || parsedUnitDiags.some((d) => d.severity === 'error'))) {
+        const rawLines = res.stderr.trimEnd().split(/\r?\n/);
+        const maxLines = 80;
+        const snippet =
+          rawLines.length > maxLines
+            ? `${rawLines.slice(0, maxLines).join('\n')}\n... (已省略其余 ${rawLines.length - maxLines} 行，详见完整构建日志)`
+            : rawLines.join('\n');
+        log(`[CLANG ${res.exitCode !== 0 ? 'ERROR' : 'DIAG'} ${job.srcPath}]\n${snippet}`);
+      }
       if (res.exitCode !== 0 || !res.files[job.objPath]) {
-        failedMessages.push(`编译失败: ${job.srcPath} (exit=${res.exitCode})`);
+        const hasUnitError = parsedUnitDiags.some((d) => d.severity === 'error');
+        const detail = !hasUnitError && res.stderr ? `: ${res.stderr.trim().slice(0, 400)}` : '';
+        failedMessages.push({
+          file: job.srcPath,
+          hasParsedError: hasUnitError,
+          message: `编译失败: ${job.srcPath} (exit=${res.exitCode})${detail}`,
+        });
         return;
       }
       const objBytes = res.files[job.objPath];
@@ -826,10 +848,19 @@ export class MamboCompilerPipeline {
     stageTimesMs.compile = Number((performance.now() - tCompile).toFixed(2));
 
     if (failedMessages.length > 0) {
-      for (const msg of failedMessages) {
-        diagnostics.push({ stage: 'compile', file: '', line: 1, column: 1, severity: 'error', message: msg });
+      for (const fail of failedMessages) {
+        if (!fail.hasParsedError) {
+          diagnostics.push({
+            stage: 'compile',
+            file: fail.file,
+            line: 1,
+            column: 1,
+            severity: 'error',
+            message: fail.message,
+          });
+        }
       }
-      writeTrace({ compiledCount, cachedCount, success: false, failedMessages });
+      writeTrace({ compiledCount, cachedCount, success: false, failedMessages: failedMessages.map((f) => f.message) });
       return {
         success: false,
         board: project.board,

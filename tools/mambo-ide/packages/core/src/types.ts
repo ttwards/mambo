@@ -122,6 +122,13 @@ export const ALL_STM32_SRAM_REGIONS: readonly SramRegion[] = [
 
 export type DiagnosticSeverity = 'error' | 'warning' | 'info';
 
+export interface CompilerDiagnosticNote {
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+}
+
 export interface CompilerDiagnostic {
   stage: 'devicetree' | 'kconfig' | 'compile' | 'link' | 'verify';
   file: string;
@@ -130,6 +137,7 @@ export interface CompilerDiagnostic {
   severity: DiagnosticSeverity;
   message: string;
   optionOrCode?: string;
+  notes?: CompilerDiagnosticNote[];
 }
 
 export interface MemoryUsageSummary {
@@ -346,6 +354,8 @@ export async function sha256Hex(
 
 /**
  * 解析 clang / ld.lld 诊断文本为结构化 CompilerDiagnostic[]
+ * - 保留紧随其后的 `note:` 作为 `notes`（便于呈现宏展开与候选声明跳转）
+ * - 兼容 `ld.lld: error/warning: ...` 及 `>>> referenced by ... (file:line)` 链接错误
  */
 export function parseCompilerDiagnostics(
   output: string,
@@ -353,24 +363,90 @@ export function parseCompilerDiagnostics(
 ): CompilerDiagnostic[] {
   const diagnostics: CompilerDiagnostic[] = [];
   const lineRe = /^(.+?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s*(.+)$/;
+  const lldRe = /^(?:[\w./-]*ld\.lld|lld|wasm-ld):\s*(error|warning):\s*(.+)$/i;
+  const lldRefRe = /^>>>\s*referenced by\s+(.+?)(?:\s*\((.+?):(\d+)\))?\s*$/;
+
+  let lastLldDiag: CompilerDiagnostic | null = null;
+
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+
     const match = line.match(lineRe);
-    if (!match) continue;
-    const [, file, lineNum, colNum, level, msg] = match;
-    if (level === 'note') continue;
-    const severity = level === 'warning' ? 'warning' : 'error';
-    const flagMatch = msg.match(/\[(-W[^\]]+)\]$/);
-    diagnostics.push({
-      stage,
-      file: file.replace(/\\/g, '/'),
-      line: Number(lineNum),
-      column: colNum ? Number(colNum) : 1,
-      severity,
-      message: msg,
-      optionOrCode: flagMatch ? flagMatch[1] : undefined,
-    });
+    if (match) {
+      lastLldDiag = null;
+      const [, file, lineNum, colNum, level, msg] = match;
+      const normalizedFile = file.replace(/\\/g, '/');
+      if (level === 'note') {
+        const parent = diagnostics[diagnostics.length - 1];
+        if (parent) {
+          if (!parent.notes) parent.notes = [];
+          parent.notes.push({
+            file: normalizedFile,
+            line: Number(lineNum),
+            column: colNum ? Number(colNum) : 1,
+            message: msg,
+          });
+        }
+        continue;
+      }
+      const severity: DiagnosticSeverity = level === 'warning' ? 'warning' : 'error';
+      const flagMatch = msg.match(/\[(-W[^\]]+)\]$/);
+      diagnostics.push({
+        stage,
+        file: normalizedFile,
+        line: Number(lineNum),
+        column: colNum ? Number(colNum) : 1,
+        severity,
+        message: msg,
+        optionOrCode: flagMatch ? flagMatch[1] : undefined,
+      });
+      continue;
+    }
+
+    const lldMatch = line.match(lldRe);
+    if (lldMatch) {
+      const [, level, msg] = lldMatch;
+      const diag: CompilerDiagnostic = {
+        stage: stage === 'compile' ? 'link' : stage,
+        file: '',
+        line: 1,
+        column: 1,
+        severity: level.toLowerCase() === 'warning' ? 'warning' : 'error',
+        message: msg.trim(),
+      };
+      diagnostics.push(diag);
+      lastLldDiag = diag;
+      continue;
+    }
+
+    if (lastLldDiag) {
+      const refMatch = line.match(lldRefRe);
+      if (refMatch) {
+        const [, shortRef, fullFile, fullLine] = refMatch;
+        let refFile = fullFile ? fullFile.replace(/\\/g, '/') : '';
+        let refLine = fullLine ? Number(fullLine) : 1;
+        if (!refFile) {
+          const shortColon = shortRef.match(/^(.+?):(\d+)$/);
+          if (shortColon) {
+            refFile = shortColon[1].replace(/\\/g, '/');
+            refLine = Number(shortColon[2]);
+          }
+        }
+        if (!lastLldDiag.file && refFile) {
+          lastLldDiag.file = refFile;
+          lastLldDiag.line = refLine;
+        } else if (refFile) {
+          if (!lastLldDiag.notes) lastLldDiag.notes = [];
+          lastLldDiag.notes.push({
+            file: refFile,
+            line: refLine,
+            column: 1,
+            message: `referenced by ${shortRef}`,
+          });
+        }
+      }
+    }
   }
   return diagnostics;
 }

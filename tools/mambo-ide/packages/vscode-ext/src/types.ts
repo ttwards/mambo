@@ -69,6 +69,12 @@ export interface BuildArtifactResult {
     severity: 'error' | 'warning' | 'info';
     message: string;
     stage?: string;
+    notes?: Array<{
+      file: string;
+      line: number;
+      column: number;
+      message: string;
+    }>;
   }>;
   stdout: string;
 }

@@ -19,6 +19,7 @@ import {
   encodePrewarmedBundle,
   isValidArmElfObject,
   parseCMakeLists,
+  parseCompilerDiagnostics,
   parseLlvmSizeOutput,
   preprocessLinkerScript,
   rewriteArgsForStdoutCapture,
@@ -576,4 +577,44 @@ test('webusb-stlink: 握手无盲读 0x81 / 无 clearHalt / SRAM 越界拦截 / 
   assert.ok(fault.summary.includes('deadbeef'));
   assert.equal(classifyStLinkError(new Error('SecurityError: Access denied')).category, 'device_busy');
   assert.equal(classifyStLinkError(new Error('WinUSB driver missing')).category, 'driver_missing');
+});
+
+test('parseCompilerDiagnostics: 保留 Clang 宏展开 note 链并解析 ld.lld 链接错误与引用位置', () => {
+  const clangErr = [
+    '/workspace/mambo/template/src/main.c:42:13: error: use of undeclared identifier \'foo\'',
+    '   42 |   return foo();',
+    '      |          ^',
+    '/workspace/mambo/include/ares/trace/mambo_trace.h:120:9: note: expanded from macro \'MAMBO_TRACE_SCOPE\'',
+    '/workspace/mambo/template/src/main.c:55:2: warning: unused variable \'x\' [-Wunused-variable]',
+  ].join('\n');
+
+  const cDiags = parseCompilerDiagnostics(clangErr, 'compile');
+  assert.equal(cDiags.length, 2);
+  assert.equal(cDiags[0].severity, 'error');
+  assert.equal(cDiags[0].line, 42);
+  assert.equal(cDiags[0].column, 13);
+  assert.equal(cDiags[0].notes?.length, 1);
+  assert.equal(cDiags[0].notes?.[0].line, 120);
+  assert.ok(cDiags[0].notes?.[0].message.includes('MAMBO_TRACE_SCOPE'));
+  assert.equal(cDiags[1].severity, 'warning');
+  assert.equal(cDiags[1].optionOrCode, '-Wunused-variable');
+
+  const lldErr = [
+    'ld.lld: error: undefined symbol: missing_motor_init',
+    '>>> referenced by main.c:88 (/workspace/mambo/template/src/main.c:88)',
+    '>>>               build/obj/main.c.o:(main)',
+    '>>> referenced by helper.c:12 (/workspace/mambo/template/src/helper.c:12)',
+    'ld.lld: error: section \'.text\' will not fit in region \'FLASH\'',
+  ].join('\n');
+
+  const lDiags = parseCompilerDiagnostics(lldErr, 'link');
+  assert.equal(lDiags.length, 2);
+  assert.equal(lDiags[0].severity, 'error');
+  assert.ok(lDiags[0].message.includes('missing_motor_init'));
+  assert.equal(lDiags[0].file, '/workspace/mambo/template/src/main.c');
+  assert.equal(lDiags[0].line, 88);
+  assert.equal(lDiags[0].notes?.length, 1);
+  assert.equal(lDiags[0].notes?.[0].file, '/workspace/mambo/template/src/helper.c');
+  assert.equal(lDiags[0].notes?.[0].line, 12);
+  assert.ok(lDiags[1].message.includes('FLASH'));
 });

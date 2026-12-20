@@ -1709,6 +1709,36 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
         pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
       }
 
+      let isLocalPerfetto = false;
+      let lastAppliedTheme = '';
+
+      function detectVsCodeTheme() {
+        const cls = document.body.classList;
+        if (cls.contains('vscode-light') || cls.contains('vscode-high-contrast-light')) {
+          return 'light';
+        }
+        return 'dark';
+      }
+
+      function syncPerfettoTheme() {
+        if (!frameInitialized || !isLocalPerfetto) return;
+        const theme = detectVsCodeTheme();
+        if (theme === lastAppliedTheme) return;
+        lastAppliedTheme = theme;
+        try {
+          els.perfettoFrame.contentWindow.postMessage({ type: 'mambo:setTheme', theme }, '*');
+        } catch (_err) {
+          // ignore cross-origin or unloaded frame
+        }
+      }
+
+      if (typeof MutationObserver === 'function') {
+        const themeObserver = new MutationObserver(() => {
+          syncPerfettoTheme();
+        });
+        themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+      }
+
       async function probeAndMountPerfetto() {
         const localUrl = CONFIG.localPerfettoUrl;
         let useLocal = false;
@@ -1729,10 +1759,14 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
           }
         }
 
+        isLocalPerfetto = useLocal;
+        const theme = detectVsCodeTheme();
+        lastAppliedTheme = theme;
         if (useLocal) {
           els.perfettoSourceChip.textContent = '本地离线 Perfetto';
           els.perfettoSourceChip.className = 'chip ok';
-          els.perfettoFrame.src = localUrl + '#!/?mode=embedded';
+          const sep = localUrl.includes('?') ? '&' : '?';
+          els.perfettoFrame.src = localUrl + sep + 'mamboTheme=' + theme + '#!/?mode=embedded';
         } else {
           els.perfettoSourceChip.textContent = '在线 ui.perfetto.dev';
           els.perfettoSourceChip.className = 'chip subtle';
@@ -1998,6 +2032,17 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
 
         const msg = event.data;
         if (!msg || typeof msg !== 'object') return;
+
+        // 1b. 同源 Perfetto 跟随 VS Code 主题刷新时，自动重新注入当前轨迹不丢波形
+        if (msg.type === 'mambo:themeReloading' && els.perfettoFrame && event.source === els.perfettoFrame.contentWindow) {
+          if (currentTrace && !pendingTrace) {
+            pendingTrace = currentTrace;
+            setTimeout(() => {
+              if (pendingTrace) startPingHandshake();
+            }, 350);
+          }
+          return;
+        }
 
         if (msg.type === 'state' && msg.state) {
           const st = msg.state;

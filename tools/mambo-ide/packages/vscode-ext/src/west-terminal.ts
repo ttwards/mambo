@@ -132,7 +132,48 @@ export interface WestBuiltElfEntry {
 export interface WestTerminalStateHooks {
   onTracingFlagChange?: (tracing: boolean) => void;
   onBuildArtifact?: (entry: WestBuiltElfEntry) => void;
+  onBuildDiagnostics?: (result: BuildArtifactResult) => void;
   onCleanArtifacts?: () => void;
+}
+
+function toDisplayDiagnosticPath(rawPath: string): string {
+  const norm = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (norm.startsWith('workspace/mambo/')) return norm.slice('workspace/mambo/'.length);
+  if (norm.startsWith('workspace/')) return norm.slice('workspace/'.length);
+  return rawPath;
+}
+
+function formatDiagnosticLines(
+  diagnostics: BuildArtifactResult['diagnostics'],
+  ansi: boolean,
+  maxItems = 30
+): string[] {
+  const out: string[] = [];
+  for (const d of diagnostics.slice(0, maxItems)) {
+    const file = toDisplayDiagnosticPath(d.file || '<build>');
+    const loc = `${file}:${d.line}:${d.column}`;
+    if (ansi) {
+      const color = d.severity === 'error' ? '\x1b[31m' : d.severity === 'warning' ? '\x1b[33m' : '\x1b[36m';
+      out.push(`  ${color}${loc}: ${d.severity}:\x1b[0m ${d.message}`);
+    } else {
+      out.push(`  ${loc}: ${d.severity}: ${d.message}`);
+    }
+    if (Array.isArray(d.notes)) {
+      for (const note of d.notes.slice(0, 4)) {
+        const noteFile = toDisplayDiagnosticPath(note.file);
+        const noteLoc = `${noteFile}:${note.line}:${note.column}`;
+        if (ansi) {
+          out.push(`    \x1b[36mnote:\x1b[0m ${noteLoc}: ${note.message}`);
+        } else {
+          out.push(`    note: ${noteLoc}: ${note.message}`);
+        }
+      }
+    }
+  }
+  if (diagnostics.length > maxItems) {
+    out.push(`  ... 另有 ${diagnostics.length - maxItems} 条诊断，请在 VS Code Problems 面板查看全部并点击跳转`);
+  }
+  return out;
 }
 
 const TRACE_MODE_ALIASES: Record<string, WestTraceMode> = {
@@ -1066,6 +1107,7 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
 
   private recordBuiltArtifact(res: BuildArtifactResult): void {
     this.activeBuild = res;
+    this.stateHooks.onBuildDiagnostics?.(res);
     if (res.success && res.elfBytes && res.elfBytes.byteLength > 0) {
       const normApp = normalizeMamboPath(res.app);
       const entry: WestBuiltElfEntry = {
@@ -2369,8 +2411,8 @@ except BaseException:
       }
     } else {
       this.println(`\x1b[31m[west build] FAILED (${res.diagnostics.length} diagnostics)\x1b[0m`);
-      for (const d of res.diagnostics.slice(0, 20)) {
-        this.println(`  ${d.file}:${d.line}:${d.column}: ${d.severity}: ${d.message}`);
+      for (const line of formatDiagnosticLines(res.diagnostics, true)) {
+        this.println(line);
       }
     }
     return res;
@@ -2391,9 +2433,7 @@ except BaseException:
       }
     } else {
       lines.push(`[west build] FAILED (${res.diagnostics.length} diagnostics)`);
-      for (const d of res.diagnostics.slice(0, 20)) {
-        lines.push(`  ${d.file}:${d.line}:${d.column}: ${d.severity}: ${d.message}`);
-      }
+      lines.push(...formatDiagnosticLines(res.diagnostics, false));
     }
     return `${lines.join('\n')}\n`;
   }
