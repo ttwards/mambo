@@ -96,6 +96,8 @@ export interface PipelineProjectInput {
   sdkFiles: Record<string, string | Uint8Array>;
   /** 可选：对任意底层 HAL/Zephyr/Mambo 源码的覆写映射 */
   sdkOverrides?: Record<string, string | Uint8Array>;
+  /** 可选：Debug 调试构建模式（用户源码优化标志降为 -Og 并确保携带 -g DWARF 调试信息） */
+  debug?: boolean;
   /** 可选：详细回显每条 clang / ld.lld / objcopy / size 命令行 */
   verbose?: boolean;
   /** 可选：强制清空 ObjectCache 后全量重编 */
@@ -379,6 +381,38 @@ export function validateFirmwareImage(
   };
 }
 
+/**
+ * 为用户源码 (`tier: 'user'`) 注入 DWARF `-g` 调试信息与按需 Debug 优化级 (`-Og`)：
+ * - 普通构建默认补 `-g`（如尚未包含 `-g*`，0 字节 Flash 增量，仅保留在 ELF 中）
+ * - `debugMode = true` 时将 `-O1`/`-O2`/`-O3`/`-Os` 替换为 `-Og` 并确保附带 `-g`
+ */
+export function applyUserDebugFlags(flags: readonly string[], debugMode = false): string[] {
+  let out = [...flags];
+  if (debugMode) {
+    let hasOpt = false;
+    out = out.map((flag) => {
+      if (/^-O([123s])$/.test(flag)) {
+        hasOpt = true;
+        return '-Og';
+      }
+      if (flag === '-Og' || flag === '-O0') {
+        hasOpt = true;
+      }
+      if (flag === '-g0') {
+        return '-g';
+      }
+      return flag;
+    });
+    if (!hasOpt) {
+      out.push('-Og');
+    }
+  }
+  if (!out.some((flag) => flag === '-g' || flag.startsWith('-g'))) {
+    out.push('-g');
+  }
+  return out;
+}
+
 function isRuleEnabled(unit: BuildSourceUnit, kconfig: KconfigMap): boolean {
   const check = (key: string) => {
     const val = kconfig[key];
@@ -627,6 +661,13 @@ export class MamboCompilerPipeline {
       });
     }
 
+    // 为用户源码统一应用默认 -g（0 字节 Flash 增量）与按需 debug: true (-Og)
+    for (const u of enabledUnits) {
+      if (u.tier === 'user') {
+        u.flags = applyUserDebugFlags(u.flags, Boolean(project.debug));
+      }
+    }
+
     // 确定性排序：用户/覆写 .o 排在前，确保链接时优先级高于静态库
     enabledUnits.sort((a, b) => a.priority - b.priority || a.srcPath.localeCompare(b.srcPath));
 
@@ -669,6 +710,7 @@ export class MamboCompilerPipeline {
         appRootPath: project.appRootPath ?? '',
         externalRepoInfo: project.externalRepoInfo ?? null,
         dryRun: Boolean(project.dryRun),
+        debug: Boolean(project.debug),
         verbose: Boolean(project.verbose),
         pristine: Boolean(project.pristine),
         configFingerprint: configHash,

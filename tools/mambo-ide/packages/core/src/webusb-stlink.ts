@@ -50,6 +50,7 @@ const MODE_SWIM = 0x03;
 // 子命令
 const DFU_EXIT = 0x07;
 const SWIM_EXIT = 0x01;
+const DEBUG_FORCEDEBUG = 0x02;
 const DEBUG_EXIT = 0x21;
 const DEBUG_READMEM_32BIT = 0x07;
 const DEBUG_WRITEMEM_32BIT = 0x08;
@@ -58,6 +59,20 @@ const DEBUG_ENTER_SWD = 0xa3;
 const DEBUG_APIV2_GETLASTRWSTATUS2 = 0x3e;
 const DEBUG_APIV2_SWD_SET_FREQ = 0x43;
 const DEBUG_STATUS_OK = 0x80;
+// OpenOCD stlink_khz_to_speed_map: 0=4000kHz, 1=1800kHz(默认稳健值), 3=950kHz(降频兜底)
+const SWD_DIVISOR_DEFAULT_1800KHZ = 1;
+const SWD_DIVISOR_FALLBACK_950KHZ = 3;
+
+function isTransientSwdErrorStatus(status: number): boolean {
+  return (
+    status === 0x05 || // ST-Link 偶发瞬态/模式忙错误
+    status === 0x10 || // STLINK_SWD_AP_WAIT
+    status === 0x11 || // STLINK_SWD_AP_FAULT
+    status === 0x14 || // STLINK_SWD_DP_WAIT (目标 WFI/切时钟忙)
+    status === 0x15 || // STLINK_SWD_DP_FAULT
+    status === 0x16 // STLINK_SWD_DP_ERROR
+  );
+}
 
 // Cortex-M 调试与异常寄存器
 const DHCSR_ADDR = 0xe000edf0;
@@ -621,10 +636,13 @@ export class WebUsbStLinkDriver {
     return Number(((2 * adc * 1.2) / factor).toFixed(3));
   }
 
-  public async enterSwd(): Promise<void> {
-    // 4MHz SWD 时钟（V2 J22+ 离散分频索引 0 代表 4.0 MHz）
+  public async enterSwd(speedDivisor = SWD_DIVISOR_DEFAULT_1800KHZ): Promise<void> {
+    // 默认采用 OpenOCD 推荐的 1.8MHz 稳健时钟（divisor=1），避免 4MHz 下飞线或 WFI 睡眠触发 DP_WAIT
     if (!this.version.apiV3 && this.version.jtag >= 22) {
-      await this.xfer(new Uint8Array([CMD_DEBUG, DEBUG_APIV2_SWD_SET_FREQ, 0x00, 0x00]), 2).catch(() => {});
+      await this.xfer(
+        new Uint8Array([CMD_DEBUG, DEBUG_APIV2_SWD_SET_FREQ, speedDivisor & 0xff, (speedDivisor >> 8) & 0xff]),
+        2
+      ).catch(() => {});
     }
     const res = await this.xfer(new Uint8Array([CMD_DEBUG, DEBUG_APIV2_ENTER, DEBUG_ENTER_SWD]), 2);
     if (res[0] !== DEBUG_STATUS_OK && res[0] !== 0x00) {
@@ -638,12 +656,28 @@ export class WebUsbStLinkDriver {
     this.inDebug = false;
   }
 
-  private async checkLastRwStatus(): Promise<void> {
-    if (!this.version.apiV3 && this.version.jtag < 15) return;
-    const status = await this.xfer(new Uint8Array([CMD_DEBUG, DEBUG_APIV2_GETLASTRWSTATUS2]), 12);
-    if (status[0] !== DEBUG_STATUS_OK) {
-      throw new Error(`SWD 内存访问错误: status=0x${status[0].toString(16)}`);
+  private async forceDebugWake(): Promise<void> {
+    // 发送 FORCEDEBUG (0xF2 0x02) 唤醒处于 Zephyr Idle WFI 休眠中的 Cortex-M 内核
+    await this.xfer(new Uint8Array([CMD_DEBUG, DEBUG_FORCEDEBUG]), 2).catch(() => {});
+  }
+
+  private async recoverSwdTransient(attempt: number): Promise<void> {
+    await sleep(15 * attempt);
+    if (attempt >= 2) {
+      await this.forceDebugWake();
     }
+    if (attempt >= 3) {
+      await this.exitDebugMode().catch(() => {});
+      await sleep(25);
+      await this.enterSwd(SWD_DIVISOR_FALLBACK_950KHZ).catch(() => {});
+      await this.forceDebugWake();
+    }
+  }
+
+  private async getLastRwStatusCode(): Promise<number> {
+    if (!this.version.apiV3 && this.version.jtag < 15) return DEBUG_STATUS_OK;
+    const status = await this.xfer(new Uint8Array([CMD_DEBUG, DEBUG_APIV2_GETLASTRWSTATUS2]), 12);
+    return status[0];
   }
 
   public async readMem32(addr: number, length: number): Promise<Uint8Array> {
@@ -662,9 +696,19 @@ export class WebUsbStLinkDriver {
       dv.setUint8(1, DEBUG_READMEM_32BIT);
       dv.setUint32(2, curAddr, true);
       dv.setUint16(6, chunkLen, true);
-      const chunk = await this.xfer(cmd, chunkLen);
-      await this.checkLastRwStatus();
-      out.set(chunk, offset);
+
+      let chunk: Uint8Array | null = null;
+      let lastStatus = DEBUG_STATUS_OK;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        chunk = await this.xfer(cmd, chunkLen);
+        lastStatus = await this.getLastRwStatusCode();
+        if (lastStatus === DEBUG_STATUS_OK) break;
+        if (!isTransientSwdErrorStatus(lastStatus) || attempt === 4) {
+          throw new Error(`SWD 内存访问错误: status=0x${lastStatus.toString(16)}`);
+        }
+        await this.recoverSwdTransient(attempt);
+      }
+      out.set(chunk!, offset);
       offset += chunkLen;
     }
     return out;
@@ -690,8 +734,18 @@ export class WebUsbStLinkDriver {
       dv.setUint8(1, DEBUG_WRITEMEM_32BIT);
       dv.setUint32(2, curAddr, true);
       dv.setUint16(6, chunkLen, true);
-      await this.xfer(cmd, 0, data.subarray(offset, offset + chunkLen));
-      await this.checkLastRwStatus();
+      const slice = data.subarray(offset, offset + chunkLen);
+
+      let lastStatus = DEBUG_STATUS_OK;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        await this.xfer(cmd, 0, slice);
+        lastStatus = await this.getLastRwStatusCode();
+        if (lastStatus === DEBUG_STATUS_OK) break;
+        if (!isTransientSwdErrorStatus(lastStatus) || attempt === 4) {
+          throw new Error(`SWD 内存访问错误: status=0x${lastStatus.toString(16)}`);
+        }
+        await this.recoverSwdTransient(attempt);
+      }
       offset += chunkLen;
     }
   }
@@ -1114,8 +1168,14 @@ export class WebUsbStLinkDriver {
         throw new Error(`目标板供电异常 (TVCC=${tvcc.toFixed(2)}V < 1.8V)`);
       }
       await this.enterSwd();
-      const idcodeRaw = await this.readU32(board.dbgmcuIdcodeAddr);
-      const devId = idcodeRaw & 0x0fff;
+      let idcodeRaw = await this.readU32(board.dbgmcuIdcodeAddr);
+      let devId = idcodeRaw & 0x0fff;
+      if (devId !== board.expectedDevId) {
+        // 偶发首包错位或目标刚复位/处于 WFI 时，降频至 950kHz 并唤醒内核复测一次
+        await this.recoverSwdTransient(3);
+        idcodeRaw = await this.readU32(board.dbgmcuIdcodeAddr);
+        devId = idcodeRaw & 0x0fff;
+      }
       if (devId !== board.expectedDevId) {
         throw new Error(
           `芯片不匹配：实测 ${chipNameFromDevId(devId)} (0x${devId.toString(16)})，期望 ${board.mcu} (0x${board.expectedDevId.toString(16)})`
