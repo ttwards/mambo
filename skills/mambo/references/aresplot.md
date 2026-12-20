@@ -1,6 +1,6 @@
 # AresPlot In Mambo
 
-Use AresPlot only on a trusted debug target. The protocol accepts raw MCU addresses and the firmware dereferences them. Read-only host tooling does not make an untrusted image or wrong address harmless.
+Use AresPlot (and ARES Plotter inside Mambo Web IDE) only on a trusted debug target. The protocol accepts raw MCU addresses and the firmware dereferences them. Read-only host tooling does not make an untrusted image or wrong address harmless.
 
 ## Repository Behavior
 
@@ -12,9 +12,12 @@ Use AresPlot only on a trusted debug target. The protocol accepts raw MCU addres
 - `CONFIG_PLOTTER` selects the protocol, UART interface, and ARES communication library. `CONFIG_ARESPLOT_FREQ` has range 1..1000 and affects the automatic default. `CONFIG_ARESPLOT_MAX_VARS_TO_MONITOR` defaults to 10; `CONFIG_ARESPLOT_SHARED_BUFFER_SIZE` defaults to 256.
 - `samples/communication/plotter_demo` shows explicit binding and variable registration. `plotter_auto` shows automatic binding but its board setup must still supply the selected UART and `plot` alias.
 
-## UART And ELF Workflow
+## UART, RTT And ELF Workflow
 
-Use 921600 baud, 8N1 on the dedicated AresPlot UART when the application/overlay configures that rate. Preserve `build/zephyr/zephyr.elf`; import it into [Web Serial Plotter](https://captainkaz.github.io/web-serial-plotter/) to select symbols by name. Treat ELF addresses as valid only for that exact build and trusted board image. Rebuild, re-import, and review the address list after layout-changing code or configuration changes.
+- **Standalone UART / AresPlot**: Use 921600 baud, 8N1 on the dedicated AresPlot UART when the application/overlay configures that rate. Preserve `build/zephyr/zephyr.elf`; import it into [Web Serial Plotter](https://captainkaz.github.io/web-serial-plotter/) to select symbols by name.
+- **Mambo Web IDE (ARES Plotter)**: The preinstalled `captainkaz.serial-plotter-vscode` extension supports serial AresPlot, SEGGER RTT, and SWD symbol observation across `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02`. When flashing via `mambo_west_flash`, `HardwareArbiter` atomically calls `suspendHardwareProbe()` -> flash/verify/reset -> `loadElf(newElf, 'zephyr.elf')` -> `resumeHardwareProbe()` to prevent USB probe contention and ELF address drift.
+- **Virtual math & FFT analysis**: In Web IDE, use `mambo_plotter_configure_math_views` (safe zero-`eval` RPN expressions), `mambo_plotter_get_channel_stats`, and `mambo_plotter_get_fft_report` (dual-timebase FFT with hardware microsecond timestamps to reject browser/USB scheduling jitter). See [web-ide-mcp.md](web-ide-mcp.md).
+- Treat ELF addresses as valid only for that exact build and trusted board image. Rebuild, re-import, and review the address list after layout-changing code or configuration changes.
 
 ## Types And Limits
 
@@ -24,4 +27,4 @@ For `N` variables, each monitor payload is `4 + 4N` bytes and the full outgoing 
 
 ## Debug Loop
 
-Build a baseline. Add one or two non-actuating observables. Build again. Obtain flash authorization. Connect the dedicated serial link. Capture/plot a short interval. Inspect one interval, state one hypothesis, change one thing, and repeat. Never use plotter control features to write a variable during this workflow.
+Build a baseline. Add one or two non-actuating observables. Build again. Obtain flash authorization. Connect the dedicated serial/RTT link. Capture/plot a short interval. Inspect one interval, state one hypothesis, change one thing, and repeat. Never use plotter control features to write a variable during this workflow, and keep `scripts/aresplot_capture.py` / `scripts/render_aresplot_csv.py` read-only for reproducible offline CSV evidence.

@@ -1,8 +1,25 @@
 # Host And Workspace Checks
 
-Run checks before installing or building. Use the active Python environment for `west`; do not mix a system `west` with a different virtual environment by accident.
+Choose the lightest environment that covers the task, then run checks before installing or building. Use the active Python environment for `west`; do not mix a system `west` with a different virtual environment by accident.
 
-## Choose The Workspace Path
+## Option A: Mambo Web IDE (Zero-Install Browser Path)
+
+Use [Mambo Web IDE](https://ttwards.github.io/Mambo/) for fast onboarding, application-level edits, Wasm incremental builds, WebUSB/WebHID flashing, and ARES Plotter inspection on the three prebuilt Board SDK targets:
+
+- `robomaster_board_c` (STM32F407IGH6)
+- `robomaster_board_a` (STM32F427IIH6)
+- `dm_mc02` (STM32H723VGT6)
+
+Browser and probe prerequisites:
+- Use a Chromium-based desktop browser (Chrome / Edge) over HTTPS or `http://localhost`.
+- **Windows**: bind the ST-Link debug interface (not the VCP/MSC interface) to WinUSB via Zadig for WebUSB; CMSIS-DAP WebHID works driver-free.
+- **Linux**: install targeted `udev` rules for ST-Link (`0483`) or CMSIS-DAP (`0d28`/`c251`) and reload before plugging in.
+- **macOS**: ST-Link WebUSB and CMSIS-DAP WebHID require no extra kernel driver.
+- Mount a local Mambo checkout via File System Access API when editing files on disk.
+
+Switch to Option B (native `west`) when changing Kconfig/DTS topology outside the exported SDK, targeting unsupported boards (e.g. `native_sim`), running `west twister`, or using native GDB/J-Link servers. See [web-ide-mcp.md](web-ide-mcp.md) for exact SDK boundaries and the 27-tool MCP bridge.
+
+## Option B: Native Local `west` Workspace
 
 First run `west topdir`. If it succeeds, preserve that workspace and inspect it with `west list zephyr`; do not initialize over it. If a Mambo checkout exists but no west workspace does, initialize from the local manifest after confirming the intended parent directory:
 
@@ -48,7 +65,7 @@ west list zephyr
 Check the board identifier instead of assuming it:
 
 ```sh
-west boards | rg 'dm_mc02|DM_MC02'
+west boards | rg 'dm_mc02|robomaster_board_c|robomaster_board_a'
 west build -b dm_mc02 samples/motor/dm_demo --pristine
 ```
 
@@ -106,4 +123,4 @@ Use `COM3`-style port names in the capture config. Do not use Linux group or ude
 
 ## Build Facts
 
-Run `west build` from the Mambo repository or pass explicit paths. Inspect `build/zephyr/zephyr.dts`, `build/zephyr/.config`, and `build/zephyr/zephyr.elf` after a successful build. `west flash` is a separate action requiring explicit approval and confirmed hardware.
+Run `west build` from the Mambo repository or pass explicit paths. Inspect `build/zephyr/zephyr.dts`, `build/zephyr/.config`, and `build/zephyr/zephyr.elf` after a successful build. `west flash` (and MCP `mambo_west_flash`) is a separate action requiring explicit approval and confirmed hardware.

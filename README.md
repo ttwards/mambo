@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ttwards/mambo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ttwards/mambo/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI"></a>
+  <a href="https://ttwards.github.io/Mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
   <a href="https://opensource.org/license/mit/"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/ttwards/mambo/stargazers"><img src="https://img.shields.io/github/stars/ttwards/mambo?style=for-the-badge&logo=github&label=Stars" alt="Stars"></a>
   <a href="https://github.com/ttwards/mambo/forks"><img src="https://img.shields.io/github/forks/ttwards/mambo?style=for-the-badge&logo=github&label=Forks" alt="Forks"></a>
@@ -23,11 +24,31 @@ Mambo 是一个面向机器人下位机开发的 Zephyr RTOS 模块。项目通�
 - `lib/ares/`: ARES 通信、协议、IMU 算法和板级辅助库。
 - `samples/`: 可直接构建的示例应用。
 - `template/`: 新应用模板。
+- `tools/mambo-ide/`: 零安装 Mambo Web IDE（Wasm 编译引擎、通用 VS Code 扩展与 `@mambo/cli` MCP 桥接）。
 - `Documents/`: 设计说明和专项文档。
 
 整体结构可参考 `structure.png`，设备树描述示例可参考 `example.dts`。
 
 ## 环境准备
+
+### 方式一：零安装浏览器端 Web IDE（快速上手）
+
+直接打开 **[Mambo Web IDE](https://captainkaz.github.io/mambo/)**（合入主仓后对应 `https://ttwards.github.io/Mambo/`），无需在本地安装 Zephyr SDK、`west` 或交叉编译工具链，即可在浏览器中完成代码编辑、Wasm 增量编译（支持 `robomaster_board_c`、`robomaster_board_a`、`dm_mc02`）、WebUSB/WebHID 烧录与 ARES Plotter 实时波形/FFT 调试。
+
+<p align="center">
+  <img src="assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE 实机工作台截图">
+</p>
+<p align="center"><sub>Mambo Web IDE 实机运行截图（16:9）：左侧快捷面板（所有按钮自动回显真实命令行）、右侧标准 Zephyr 源码编辑器、底部 Mambo West 交互终端与 ARES 欢迎语</sub></p>
+
+- **推荐浏览器**：桌面端 Chrome / Edge（HTTPS 或 `http://localhost`）。
+- **探针驱动**：Windows 使用 ST-Link 需用 Zadig 将调试接口绑定为 WinUSB，CMSIS-DAP（WebHID）免驱；macOS 免驱；Linux 按需配置 ST-Link/CMSIS-DAP `udev` 规则。
+- **挂载本地目录**：在支持的桌面浏览器中点击侧边栏挂载本地目录按钮，通过 File System Access API 直接读写本地 Mambo 仓库并即时增量编译。
+
+完整使用手册、MCP 桥接配置与实现原理见 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。
+
+### 方式二：本地原生 Linux / WSL 开发环境（完整 Zephyr/West 工作流）
+
+当需要修改三层 Board SDK 之外的 Kconfig/设备树、构建其他目标板或运行完整 CI/测试套件时，使用本地原生环境。
 
 以下命令以 Ubuntu 22.04/24.04 为例：
 
@@ -118,11 +139,11 @@ west build -b robomaster_board_c samples/vcan/vcan_host_demo
 pre-commit run --all-files
 ```
 
-VS Code 示例配置位于 `VSC_sample_configs/`。贡献流程和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+VS Code 示例配置位于 `VSC_sample_configs/`（含推荐扩展 `extensions.json`），零安装浏览器端环境见 [Mambo Web IDE](https://ttwards.github.io/Mambo/) 与 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。贡献流程和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## Codex Skill
 
-仓库在 [`skills/mambo`](skills/mambo/SKILL.md) 内置了面向 Mambo 的 Agentic Embedded Skill，用于指导 Codex 配置 Mambo/Zephyr 环境、编写最小可验证程序，并通过 DM-MC02、CMSIS-DAP、AresPlot 和串口采集工具进行安全调试。
+仓库在 [`skills/mambo`](skills/mambo/SKILL.md) 内置了面向 Mambo 的 Agentic Embedded Skill，用于指导 AI Agent 配置 Mambo/Zephyr 环境、编写最小可验证程序，并协同 `robomaster_board_c`、`robomaster_board_a`、`dm_mc02`、Mambo Web IDE（27 个 MCP 工具）、CMSIS-DAP/ST-Link、AresPlot / ARES Plotter 和串口采集工具进行安全调试。
 
 从仓库根目录将 Skill 链接到个人 Codex 技能目录：
 
@@ -131,9 +152,9 @@ mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 ln -s "$PWD/skills/mambo" "${CODEX_HOME:-$HOME/.codex}/skills/mambo"
 ```
 
-安装后可通过 `$mambo` 调用。默认使用新生模式，以简单中文逐步解释并核对构建、接线和运行证据；明确说“专家模式”或“老手模式”后，才会切换为更精简的批量诊断。两种模式都不会在未授权时烧录固件、连接调试探针或启用执行器电源。
+安装后可通过 `$mambo` 调用。默认使用新生模式，以简单中文逐步解释并核对构建、接线和运行证据；明确说“专家模式”或“老手模式”后，才会切换为更精简的批量诊断。两种模式都不会在未授权时烧录固件、写目标内存、连接调试探针或启用执行器电源。
 
-Skill 同时提供只读 AresPlot CSV 采集、按时间区间绘图、JSON 配置示例和 DM-MC02 V1.1 使用说明书，详见 [`skills/mambo/references`](skills/mambo/references) 与 [`skills/mambo/scripts`](skills/mambo/scripts)。
+Skill 同时提供 Web IDE MCP 速查表、只读 AresPlot CSV 采集、按时间区间绘图、JSON 配置示例和 DM-MC02 V1.1 使用说明书，详见 [`skills/mambo/references`](skills/mambo/references) 与 [`skills/mambo/scripts`](skills/mambo/scripts)。
 
 ## 文档
 
@@ -141,6 +162,7 @@ Skill 同时提供只读 AresPlot CSV 采集、按时间区间绘图、JSON 配�
 - 模块参考：[Documents/modules.md](Documents/modules.md)
 - 公共 API 参考：[Documents/api-reference.md](Documents/api-reference.md)
 - 设备树参考：[Documents/devicetree-reference.md](Documents/devicetree-reference.md)
+- Web IDE（零安装浏览器端）：[Documents/platform/web-ide.md](Documents/platform/web-ide.md)
 - CI 与测试：[Documents/tests/README.md](Documents/tests/README.md)
 - Motor 架构：[Documents/motor/architecture.md](Documents/motor/architecture.md)
 - 样例使用说明：各 `samples/**/README.*`
