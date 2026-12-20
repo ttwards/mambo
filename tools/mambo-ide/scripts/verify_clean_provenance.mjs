@@ -56,8 +56,8 @@ const WORKFLOW_CHECKS = [
   {
     relPath: '.github/workflows/release-wasm-sdk.yml',
     requiredTokens: [
-      'wasi-sdk-29',
-      '97196c8eeb1d495fa43bb8af2fb26af5ef5b89fb',
+      'upstream-pins.json',
+      'fetch_upstream_toolchains.mjs',
       'robomaster_board_c',
       'robomaster_board_a',
       'dm_mc02',
@@ -66,14 +66,24 @@ const WORKFLOW_CHECKS = [
   {
     relPath: '.github/workflows/deploy-web-ide.yml',
     requiredTokens: [
-      'PLOTTER_REPO',
-      'PLOTTER_REF',
-      'CaptainKAZ/web-serial-plotter',
+      'upstream-pins.json',
+      'fetch_upstream_toolchains.mjs',
       'release-wasm-sdk.yml',
       'actions/deploy-pages@v4',
     ],
   },
+  {
+    relPath: '.github/workflows/roll-upstream-deps.yml',
+    requiredTokens: [
+      'check_upstream_updates.mjs',
+      'fetch_upstream_toolchains.mjs',
+      'upstream-pins.json',
+    ],
+  },
 ];
+
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const COMMIT40_RE = /^[0-9a-f]{40}$/i;
 
 function parseArgs(argv) {
   const args = {};
@@ -173,6 +183,38 @@ function main() {
       if (!content.includes(token)) {
         violations.push(`[WORKFLOW] ${wf.relPath}: missing pinned token "${token}"`);
       }
+    }
+  }
+
+  // 5. Verify tools/mambo-ide/upstream-pins.json strict SHA-256 & 40-char commit locks
+  const pinsPath = path.join(repoDir, 'tools/mambo-ide/upstream-pins.json');
+  if (!fs.existsSync(pinsPath)) {
+    violations.push('[PINS] Missing required tools/mambo-ide/upstream-pins.json');
+  } else {
+    try {
+      const pins = JSON.parse(fs.readFileSync(pinsPath, 'utf8'));
+      const pinKeys = ['llvmArm'];
+      if (pins.gdbWasm) pinKeys.push('gdbWasm');
+      for (const key of pinKeys) {
+        const entry = pins[key];
+        if (!entry?.package || !entry?.version || !entry?.files) {
+          violations.push(`[PINS] upstream-pins.json.${key}: missing package/version/files`);
+          continue;
+        }
+        for (const [relFile, meta] of Object.entries(entry.files)) {
+          if (!SHA256_RE.test(String(meta?.sha256 || ''))) {
+            violations.push(`[PINS] upstream-pins.json.${key}.files["${relFile}"]: invalid SHA-256`);
+          }
+        }
+      }
+      if (!COMMIT40_RE.test(String(pins.vscodeWeb?.commit || ''))) {
+        violations.push('[PINS] upstream-pins.json.vscodeWeb.commit must be a 40-char commit SHA');
+      }
+      if (!COMMIT40_RE.test(String(pins.plotter?.commit || ''))) {
+        violations.push('[PINS] upstream-pins.json.plotter.commit must be a 40-char commit SHA');
+      }
+    } catch (err) {
+      violations.push(`[PINS] Invalid JSON in upstream-pins.json: ${err instanceof Error ? err.message : err}`);
     }
   }
 

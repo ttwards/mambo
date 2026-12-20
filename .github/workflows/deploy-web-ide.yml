@@ -16,38 +16,51 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WASM_RELEASE_TAG: wasm-toolchain-v1
   SDK_RELEASE_TAG: web-sdk-latest
   VSIX_RELEASE_TAG: vscode-ext-latest
-  PLOTTER_REPO: CaptainKAZ/web-serial-plotter
-  PLOTTER_REF: 0cf09307a255f4934ad40d53141f388166aa0f16
-  VSCODE_WEB_COMMIT: 5333c1dd678257d8b3d71cbd683e0923ad2d3d0d
 
 jobs:
   check-releases:
-    name: Check upstream release assets
+    name: Load upstream pins & check Board SDK release
     runs-on: ubuntu-22.04
     outputs:
       needs_bootstrap: ${{ steps.probe.outputs.needs_bootstrap }}
+      plotter_repo: ${{ steps.pins.outputs.plotter_repo }}
+      plotter_ref: ${{ steps.pins.outputs.plotter_ref }}
+      vscode_web_commit: ${{ steps.pins.outputs.vscode_web_commit }}
+      vscode_web_sha256: ${{ steps.pins.outputs.vscode_web_sha256 }}
     steps:
-      - name: Verify wasm-toolchain-v1 and web-sdk-latest exist
+      - name: Checkout Mambo repository
+        uses: actions/checkout@v4
+
+      - name: Read tools/mambo-ide/upstream-pins.json
+        id: pins
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          pins = json.loads(pathlib.Path("tools/mambo-ide/upstream-pins.json").read_text(encoding="utf-8"))
+          out = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"plotter_repo={pins['plotter']['repo']}\n")
+              fh.write(f"plotter_ref={pins['plotter']['commit']}\n")
+              fh.write(f"vscode_web_commit={pins['vscodeWeb']['commit']}\n")
+              fh.write(f"vscode_web_sha256={pins['vscodeWeb'].get('sha256', '')}\n")
+          PY
+
+      - name: Verify web-sdk-latest release exists
         id: probe
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           needs_bootstrap="false"
-          if ! gh release view "${{ env.WASM_RELEASE_TAG }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Missing release: ${{ env.WASM_RELEASE_TAG }}"
-            needs_bootstrap="true"
-          fi
           if ! gh release view "${{ env.SDK_RELEASE_TAG }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Missing release: ${{ env.SDK_RELEASE_TAG }}"
+            echo "Missing Board SDK release: ${{ env.SDK_RELEASE_TAG }}"
             needs_bootstrap="true"
           fi
           echo "needs_bootstrap=${needs_bootstrap}" >> "${GITHUB_OUTPUT}"
 
   bootstrap-wasm-sdk:
-    name: Cold-start build Wasm toolchain & Board SDK
+    name: Cold-start export Board SDKs (using upstream toolchains)
     needs: [check-releases]
     if: needs.check-releases.outputs.needs_bootstrap == 'true'
     uses: ./.github/workflows/release-wasm-sdk.yml
@@ -71,8 +84,8 @@ jobs:
       - name: Checkout web-serial-plotter at pinned ref
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.PLOTTER_REPO }}
-          ref: ${{ env.PLOTTER_REF }}
+          repository: ${{ needs.check-releases.outputs.plotter_repo }}
+          ref: ${{ needs.check-releases.outputs.plotter_ref }}
           path: web-serial-plotter
 
       - name: Setup Node.js
@@ -136,25 +149,32 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download official vscode-web standalone (pinned commit)
+      - name: Download & verify official vscode-web standalone (pinned commit)
         run: |
-          download_url="https://update.code.visualstudio.com/commit:${{ env.VSCODE_WEB_COMMIT }}/web-standalone/stable"
+          commit="${{ needs.check-releases.outputs.vscode_web_commit }}"
+          expected_sha="${{ needs.check-releases.outputs.vscode_web_sha256 }}"
+          download_url="https://update.code.visualstudio.com/commit:${commit}/web-standalone/stable"
           echo "Downloading vscode-web from: ${download_url}"
           mkdir -p "${{ runner.temp }}/vscode-web"
           curl -fsSL --retry 3 -o "${{ runner.temp }}/vscode-web.tar.gz" "${download_url}"
+          if [ -n "${expected_sha}" ]; then
+            printf '%s  %s\n' "${expected_sha}" "${{ runner.temp }}/vscode-web.tar.gz" | sha256sum -c -
+          fi
           tar -xzf "${{ runner.temp }}/vscode-web.tar.gz" -C "${{ runner.temp }}/vscode-web" --strip-components=1
 
-      - name: Download toolchain and board SDK release assets
+      - name: Fetch verified upstream LLVM + GDB Wasm toolchains & Board SDKs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "${{ runner.temp }}/assets/toolchain" "${{ runner.temp }}/assets/sdk" "${{ runner.temp }}/sdk-tarballs"
-          gh release download "${{ env.WASM_RELEASE_TAG }}" \
-            --repo "${{ github.repository }}" \
-            --dir "${{ runner.temp }}/assets/toolchain" \
-            --pattern "*.gz" \
-            --pattern "SHA256SUMS.txt"
-          (cd "${{ runner.temp }}/assets/toolchain" && sha256sum -c SHA256SUMS.txt && rm -f SHA256SUMS.txt)
+
+          # Fetch verified upstream prebuilt ARM LLVM (microbit-clang-wasm) + GDB 17 (arm-none-eabi-gdb-wasm)
+          # with strict SHA-256 verification and live WASI compile/link/objcopy/size smoke test.
+          node mambo/tools/mambo-ide/scripts/fetch_upstream_toolchains.mjs \
+            --pins "${{ github.workspace }}/mambo/tools/mambo-ide/upstream-pins.json" \
+            --out-dir "${{ runner.temp }}/assets/toolchain" \
+            --smoke-test
+
           gh release download "${{ env.SDK_RELEASE_TAG }}" \
             --repo "${{ github.repository }}" \
             --dir "${{ runner.temp }}/sdk-tarballs" \
