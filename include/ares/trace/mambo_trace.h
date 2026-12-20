@@ -53,9 +53,9 @@ extern "C" {
 
 /* 事件类型枚举 */
 enum mambo_trace_event_type {
-	MAMBO_TRACE_EV_BEGIN       = 1u,
-	MAMBO_TRACE_EV_END         = 2u,
-	MAMBO_TRACE_EV_INSTANT     = 3u,
+	MAMBO_TRACE_EV_BEGIN = 1u,
+	MAMBO_TRACE_EV_END = 2u,
+	MAMBO_TRACE_EV_INSTANT = 3u,
 	MAMBO_TRACE_EV_COUNTER_I32 = 4u,
 	MAMBO_TRACE_EV_COUNTER_F32 = 5u,
 };
@@ -82,17 +82,17 @@ typedef struct {
 	volatile uint32_t dropped;                                  /* +0x20 */
 	volatile uint32_t str_count;                                /* +0x24 */
 	char strings[MAMBO_TRACE_MAX_STRINGS][MAMBO_TRACE_STR_LEN]; /* +0x28 */
-	mambo_trace_event_t events[MAMBO_TRACE_RING_CAPACITY];      /* +0x28 + max_strings*str_len */
+	mambo_trace_event_t events[MAMBO_TRACE_RING_CAPACITY]; /* +0x28 + max_strings*str_len */
 } mambo_trace_ring_t;
 
 /* 编译期布局与参数合法性校验（兼容 C99 / C11 / C++） */
-#define MAMBO_TRACE_STATIC_ASSERT_(cond, name) \
+#define MAMBO_TRACE_STATIC_ASSERT_(cond, name)                                                     \
 	typedef char mambo_trace_assert_##name[(cond) ? 1 : -1]
 
-MAMBO_TRACE_STATIC_ASSERT_(
-	(MAMBO_TRACE_RING_CAPACITY >= 2u) &&
-		((MAMBO_TRACE_RING_CAPACITY & (MAMBO_TRACE_RING_CAPACITY - 1u)) == 0u),
-	capacity_must_be_power_of_two);
+MAMBO_TRACE_STATIC_ASSERT_((MAMBO_TRACE_RING_CAPACITY >= 2u) &&
+				   ((MAMBO_TRACE_RING_CAPACITY &
+				     (MAMBO_TRACE_RING_CAPACITY - 1u)) == 0u),
+			   capacity_must_be_power_of_two);
 MAMBO_TRACE_STATIC_ASSERT_((MAMBO_TRACE_MAX_STRINGS >= 1u) && (MAMBO_TRACE_MAX_STRINGS <= 65534u),
 			   max_strings_range);
 MAMBO_TRACE_STATIC_ASSERT_((MAMBO_TRACE_STR_LEN >= 4u) && ((MAMBO_TRACE_STR_LEN % 4u) == 0u),
@@ -402,8 +402,7 @@ static inline mambo_trace_scope_t mambo_trace_scope_enter(const char *name)
 	mambo_trace_scope_t scope;
 
 	scope.str_id = mambo_trace_intern(name);
-	mambo_trace_record((uint16_t)MAMBO_TRACE_EV_BEGIN, scope.str_id,
-			   mambo_trace_active_irq());
+	mambo_trace_record((uint16_t)MAMBO_TRACE_EV_BEGIN, scope.str_id, mambo_trace_active_irq());
 	return scope;
 }
 
@@ -419,13 +418,13 @@ static inline void mambo_trace_scope_exit(const mambo_trace_scope_t *scope)
 
 #if defined(MAMBO_TRACE_DISABLE)
 
-#define MAMBO_TRACE_INIT(cpu_hz)            ((void)(cpu_hz))
-#define MAMBO_TRACE_BEGIN(name)             ((void)(name))
-#define MAMBO_TRACE_END(name)               ((void)(name))
-#define MAMBO_TRACE_INSTANT(name)           ((void)(name))
-#define MAMBO_TRACE_COUNTER(name, val_i32)  ((void)(name), (void)(val_i32))
+#define MAMBO_TRACE_INIT(cpu_hz)             ((void)(cpu_hz))
+#define MAMBO_TRACE_BEGIN(name)              ((void)(name))
+#define MAMBO_TRACE_END(name)                ((void)(name))
+#define MAMBO_TRACE_INSTANT(name)            ((void)(name))
+#define MAMBO_TRACE_COUNTER(name, val_i32)   ((void)(name), (void)(val_i32))
 #define MAMBO_TRACE_COUNTER_F(name, val_f32) ((void)(name), (void)(val_f32))
-#define MAMBO_TRACE_SCOPE(name)             ((void)(name))
+#define MAMBO_TRACE_SCOPE(name)              ((void)(name))
 
 #else
 
@@ -437,9 +436,9 @@ static inline void mambo_trace_scope_exit(const mambo_trace_scope_t *scope)
 #define MAMBO_TRACE_COUNTER_F(name, val_f32) mambo_trace_counter_f32((name), (float)(val_f32))
 
 #if defined(__GNUC__) || defined(__clang__)
-#define MAMBO_TRACE_SCOPE(name)                                                         \
-	const mambo_trace_scope_t MAMBO_TRACE_CONCAT_(mambo_trace_scope_var_, __LINE__) \
-		__attribute__((unused, cleanup(mambo_trace_scope_exit))) =              \
+#define MAMBO_TRACE_SCOPE(name)                                                                    \
+	const mambo_trace_scope_t MAMBO_TRACE_CONCAT_(mambo_trace_scope_var_, __LINE__)            \
+		__attribute__((unused, cleanup(mambo_trace_scope_exit))) =                         \
 			mambo_trace_scope_enter((name))
 #else
 #define MAMBO_TRACE_SCOPE(name) mambo_trace_begin((name))

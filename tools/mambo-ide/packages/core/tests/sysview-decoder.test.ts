@@ -563,4 +563,3 @@ test('SystemViewStreamDecoder: 兼容 Zephyr sysview_config.c 写反 StackBase/S
   assert.equal(task.stackSize, 2048, '应自动还原真实 2048 B 栈大小而非 550 MB');
   assert.equal((decoded.model.counters ?? []).length, 0, '第 4 字段为 0 时不应伪造 100% 满栈 Counter');
 });
-
