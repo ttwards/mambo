@@ -127,10 +127,24 @@ export class HardwareArbiter {
   private locked = false;
   private lockQueue: Array<() => void> = [];
   private usbAuthorized = false;
+  private scopedPowerConfirmedDepth = 0;
   private lastFlashResult: FlashResult | null = null;
   private lastLoadedElfName: string | null = null;
 
   constructor(private readonly getCoreAdapter: () => MamboCoreAdapter | undefined) {}
+
+  /**
+   * 仅限已通过前置断电确认模态框的内部联动流程（如 Web GDB Launch 内的调试前烧录）复用，
+   * 避免同一操作连续弹出两次重复的断电确认框。
+   */
+  async withPowerDisconnectedConfirmed<T>(fn: () => Promise<T>): Promise<T> {
+    this.scopedPowerConfirmedDepth++;
+    try {
+      return await fn();
+    } finally {
+      this.scopedPowerConfirmedDepth = Math.max(0, this.scopedPowerConfirmedDepth - 1);
+    }
+  }
 
   getAuthMode(): HardwareAuthMode {
     return this.authMode;
@@ -215,7 +229,7 @@ export class HardwareArbiter {
     }
 
     const choice = await vscode.window.showWarningMessage(
-      `[安全门禁 Level 1] Agent 请求执行硬件操作：${actionLabel}。是否允许？`,
+      `[安全门禁 Level 1] Agent 请求执行硬件操作：${actionLabel}。请先确认已断开 24V 动力电或架空车轮，是否允许？`,
       { modal: true },
       '允许本次',
       '本会话信任自动烧录'
@@ -270,13 +284,40 @@ export class HardwareArbiter {
     powerDisconnectedConfirmed?: boolean;
     onProgress?: (line: string) => void;
   }): Promise<FlashResult> {
+    const powerAlreadyConfirmed =
+      Boolean(params.powerDisconnectedConfirmed) || this.scopedPowerConfirmedDepth > 0;
+    if (
+      params.initiator === 'user' &&
+      !powerAlreadyConfirmed &&
+      typeof vscode.window?.showWarningMessage === 'function'
+    ) {
+      const confirmBtn = '已断开动力电，继续烧录';
+      const choice = await vscode.window.showWarningMessage(
+        `固件烧录 (${params.board} / ${params.runner}) 将暂停并复位目标板，可能中断电机控制环，请确认已断开 24V 动力电或架空车轮，是否继续烧录？`,
+        { modal: true },
+        confirmBtn
+      );
+      if (choice !== confirmBtn) {
+        return {
+          success: false,
+          runner: params.runner,
+          board: params.board,
+          bytesWritten: 0,
+          verified: false,
+          resetIssued: false,
+          durationMs: 0,
+          message: '用户取消烧录（未确认断开 24V 动力电或架空车轮）。',
+        };
+      }
+    }
+
     const speedSuffix =
       params.swdSpeedKhz && params.swdSpeedKhz > 0 ? ` --speed ${params.swdSpeedKhz}k` : '';
     const gate = await this.enforceSafetyGate(
       1,
       `west flash --board ${params.board} -r ${params.runner}${speedSuffix}`,
       params.initiator,
-      params.powerDisconnectedConfirmed
+      powerAlreadyConfirmed
     );
     if (!gate.allowed) {
       return {

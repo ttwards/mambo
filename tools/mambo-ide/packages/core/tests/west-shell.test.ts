@@ -17,6 +17,8 @@ interface MockUri {
 }
 
 const openedUris: MockUri[] = [];
+let mockWarningDecision: string | undefined = '已断开动力电，继续烧录';
+const mockWarningLog: string[] = [];
 
 const mockVscode = {
   FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
@@ -70,6 +72,10 @@ const mockVscode = {
   window: {
     async showInputBox() {
       return undefined;
+    },
+    async showWarningMessage(msg: string) {
+      mockWarningLog.push(msg);
+      return mockWarningDecision;
     },
     async withProgress<T>(_opts: unknown, task: (p: { report(v: unknown): void }) => Promise<T>): Promise<T> {
       return task({ report() {} });
@@ -158,7 +164,7 @@ function createFixture(coreAdapter?: Record<string, unknown>) {
     () => coreAdapter as never,
     () => ({ app: 'template', board: 'robomaster_board_c', runner: 'stlink' })
   );
-  return { fs, terminal, secrets };
+  return { fs, arbiter, terminal, secrets };
 }
 
 test('resolveLlvmBinutilName: 支持短名 / llvm-* / arm-zephyr-eabi-* / arm-none-eabi-* 映射', () => {
@@ -833,4 +839,73 @@ test('west build (--opt / --opt-all / -Os)、west flash (--speed / --no-verify /
   assert.ok(terminal.getCompletions('west flash --no-').candidates.includes('--no-reset'));
   assert.ok(terminal.getCompletions('west build --opt O').candidates.includes('Og'));
   assert.ok(terminal.getCompletions('west build --opt-').candidates.includes('--opt-all'));
+});
+
+test('west flash 二次断电确认模态框：取消时拦截烧录，确认或前置作用域内正常放行', async () => {
+  let flashCount = 0;
+  const mockBin = new Uint8Array([0x00, 0x00, 0x02, 0x20, 0x01, 0x01, 0x00, 0x08]);
+  const { fs, arbiter, terminal } = createFixture({
+    async buildFirmware(opts: Record<string, unknown>) {
+      return {
+        success: true,
+        board: opts.board,
+        binBytes: mockBin,
+        elfBytes: new Uint8Array([0x7f, 0x45, 0x4c, 0x46]),
+        flashUsedBytes: 1024,
+        flashTotalBytes: 1048576,
+        ramUsedBytes: 512,
+        ramTotalBytes: 131072,
+        durationMs: 10,
+        compiledUnits: 1,
+        cachedUnits: 0,
+        warnings: [],
+        errors: [],
+      };
+    },
+    async flashFirmware(board: string, runner: string) {
+      flashCount++;
+      return {
+        success: true,
+        board,
+        runner,
+        bytesWritten: mockBin.byteLength,
+        verified: true,
+        resetIssued: true,
+        durationMs: 20,
+        message: 'flashed ok',
+      };
+    },
+  });
+
+  fs.writeFile(fs.toUri('build/zephyr/zephyr.bin'), mockBin, { create: true, overwrite: true });
+
+  // 1) 用户在断电确认弹窗点取消 -> 绝不执行物理烧录
+  mockWarningLog.length = 0;
+  mockWarningDecision = undefined;
+  const cancelled = await terminal.runCommand('west flash -b robomaster_board_c -r stlink', false);
+  assert.equal(cancelled.exitCode, 1);
+  assert.equal(flashCount, 0);
+  assert.ok(mockWarningLog.some((m) => m.includes('24V 动力电')));
+  assert.ok(cancelled.output.includes('用户取消烧录'));
+
+  // 2) 用户点击「已断开动力电，继续烧录」-> 正常放行
+  mockWarningLog.length = 0;
+  mockWarningDecision = '已断开动力电，继续烧录';
+  const confirmed = await terminal.runCommand('west flash -b robomaster_board_c -r stlink', false);
+  assert.equal(confirmed.exitCode, 0);
+  assert.equal(flashCount, 1);
+  assert.equal(mockWarningLog.length, 1);
+
+  // 3) 已通过前置门禁作用域（如 Web GDB Launch）内 -> 免重复弹窗直接放行
+  mockWarningLog.length = 0;
+  mockWarningDecision = undefined;
+  const scoped = await arbiter.withPowerDisconnectedConfirmed(() =>
+    terminal.runCommand('west flash -b robomaster_board_c -r stlink', false)
+  );
+  assert.equal(scoped.exitCode, 0);
+  assert.equal(flashCount, 2);
+  assert.equal(mockWarningLog.length, 0);
+
+  // 恢复默认测试决策
+  mockWarningDecision = '已断开动力电，继续烧录';
 });

@@ -33,11 +33,7 @@ const HEADER_EXTS = new Set(['.h', '.hpp', '.inc', '.def', '.inl']);
 const SOURCE_EXTS = new Set(['.c', '.S', '.s']);
 const LOW_LEVEL_SEGMENTS = [
   '/zephyr/',
-  '/modules/hal/stm32/',
-  '/modules/hal/st/',
-  '/modules/hal/cmsis/',
-  '/modules/hal/cmsis_6/',
-  '/modules/lib/cmsis-dsp/',
+  '/modules/',
   '/mambo/drivers/',
   '/mambo/lib/',
   '/mambo/boards/',

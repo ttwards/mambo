@@ -14,6 +14,7 @@ import { CSymbolIndexer } from './c-symbol-indexer';
 import { MAMBO_MCP_TOOLS, MamboMcpRouter } from './agent-bridge';
 import { DefaultMamboCoreAdapter } from './default-core-adapter';
 import { MamboDebugAdapterFactory } from './gdb-debug-adapter';
+import { extractCEvaluatableExpression } from './gdb-mi-parser';
 import { SvdPeripheralViewProvider, type SvdTreeNode } from './svd-peripheral-view';
 import { PerfettoTraceViewProvider } from './perfetto-view';
 import {
@@ -691,7 +692,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         try {
           const flashParts = ['west', 'flash', '--board', opts.board, '-r', opts.runner];
           if (state.swdSpeedKhz > 0) flashParts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
-          const flashRes = await terminal.runCommand(flashParts.join(' '), true);
+          // Web GDB Launch 前置门禁已弹出断电确认模态框，此处免重复弹出第二次
+          const flashRes = await arbiter.withPowerDisconnectedConfirmed(() =>
+            terminal.runCommand(flashParts.join(' '), true)
+          );
           if (flashRes.exitCode !== 0) {
             const detail = (flashRes.output || '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
             throw new Error(
@@ -784,6 +788,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   if (typeof vscode.debug?.registerDebugAdapterDescriptorFactory === 'function') {
     context.subscriptions.push(
       vscode.debug.registerDebugAdapterDescriptorFactory('mambo-gdb', debugFactory)
+    );
+  }
+  if (typeof vscode.languages?.registerEvaluatableExpressionProvider === 'function') {
+    context.subscriptions.push(
+      vscode.languages.registerEvaluatableExpressionProvider([{ language: 'c' }, { language: 'cpp' }], {
+        provideEvaluatableExpression(document, position) {
+          const lineText = document.lineAt(position.line).text;
+          const hit = extractCEvaluatableExpression(lineText, position.character);
+          if (!hit) return undefined;
+          return new vscode.EvaluatableExpression(
+            new vscode.Range(position.line, hit.start, position.line, hit.end),
+            hit.expression
+          );
+        },
+      })
     );
   }
 

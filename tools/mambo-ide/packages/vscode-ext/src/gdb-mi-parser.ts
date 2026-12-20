@@ -699,3 +699,132 @@ export function miGet(root: MiTuple | undefined, ...keys: string[]): MiValue | u
   }
   return cur;
 }
+
+const C_NON_EVALUATABLE_KEYWORDS = new Set([
+  'if',
+  'else',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'case',
+  'default',
+  'break',
+  'continue',
+  'return',
+  'goto',
+  'sizeof',
+  'typeof',
+  'struct',
+  'union',
+  'enum',
+  'typedef',
+  'static',
+  'extern',
+  'const',
+  'volatile',
+  'inline',
+  'register',
+  'auto',
+  'signed',
+  'unsigned',
+  'void',
+  'char',
+  'short',
+  'int',
+  'long',
+  'float',
+  'double',
+  'bool',
+  '_Bool',
+  'uint8_t',
+  'int8_t',
+  'uint16_t',
+  'int16_t',
+  'uint32_t',
+  'int32_t',
+  'uint64_t',
+  'int64_t',
+  'size_t',
+  'ssize_t',
+  'NULL',
+  'true',
+  'false',
+]);
+
+/**
+ * 从 C/C++ 单行源码与光标列号提取可供 GDB 悬停求值的完整左值表达式（如 `motors[i]->pid.out`）。
+ * 跳过 C 关键字与数字字面量，支持成员访问 `.` / `->` 与平衡下标 `[...]`。
+ */
+export function extractCEvaluatableExpression(
+  lineText: string,
+  column: number
+): { start: number; end: number; expression: string } | null {
+  if (!lineText || column < 0 || column >= lineText.length) return null;
+  const isIdent = (ch: string): boolean => /[A-Za-z0-9_]/.test(ch);
+  const isIdentStart = (ch: string): boolean => /[A-Za-z_]/.test(ch);
+
+  let pos = column;
+  if (!isIdent(lineText[pos])) {
+    if (pos > 0 && isIdent(lineText[pos - 1])) {
+      pos--;
+    } else {
+      return null;
+    }
+  }
+
+  let segStart = pos;
+  while (segStart > 0 && isIdent(lineText[segStart - 1])) segStart--;
+  let end = pos + 1;
+  while (end < lineText.length && isIdent(lineText[end])) end++;
+
+  const leaf = lineText.slice(segStart, end);
+  if (!leaf || !isIdentStart(leaf[0]) || C_NON_EVALUATABLE_KEYWORDS.has(leaf)) {
+    return null;
+  }
+
+  // 向左扩展成员访问链 (`a.b->c[i].leaf`)
+  let start = segStart;
+  while (start > 0) {
+    let probe = start;
+    while (probe > 0 && lineText[probe - 1] === ' ') probe--;
+    let opLen = 0;
+    if (probe >= 1 && lineText[probe - 1] === '.') {
+      opLen = 1;
+    } else if (probe >= 2 && lineText[probe - 2] === '-' && lineText[probe - 1] === '>') {
+      opLen = 2;
+    } else {
+      break;
+    }
+    let lhsEnd = probe - opLen;
+    while (lhsEnd > 0 && lineText[lhsEnd - 1] === ' ') lhsEnd--;
+
+    // 跳过前置数组下标 `[...]`
+    while (lhsEnd > 0 && lineText[lhsEnd - 1] === ']') {
+      let depth = 1;
+      let k = lhsEnd - 2;
+      while (k >= 0 && depth > 0) {
+        if (lineText[k] === ']') depth++;
+        else if (lineText[k] === '[') depth--;
+        k--;
+      }
+      if (depth !== 0) return { start, end, expression: lineText.slice(start, end).trim() };
+      lhsEnd = k + 1;
+      while (lhsEnd > 0 && lineText[lhsEnd - 1] === ' ') lhsEnd--;
+    }
+
+    let lhsStart = lhsEnd;
+    while (lhsStart > 0 && isIdent(lineText[lhsStart - 1])) lhsStart--;
+    const lhsIdent = lineText.slice(lhsStart, lhsEnd);
+    if (!lhsIdent || !isIdentStart(lhsIdent[0]) || C_NON_EVALUATABLE_KEYWORDS.has(lhsIdent)) {
+      break;
+    }
+    start = lhsStart;
+  }
+
+  // 若紧跟简单数组下标（如光标在 `buf` 而后面紧跟 `[0]` 或 `[idx]`），保留原标识符即可；
+  // 只有光标本来就在数组下标外侧成员访问中才纳入前缀下标，避免浮在数组名上看不到完整数组
+  const expression = lineText.slice(start, end).replace(/\s+/g, '');
+  if (!expression || expression.length > 160) return null;
+  return { start, end, expression };
+}
