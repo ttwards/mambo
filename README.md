@@ -77,8 +77,8 @@ python3 -m pip install west
 west init -m https://github.com/ttwards/mambo --mr master my-workspace
 cd my-workspace
 west update
-west zephyr-export
 python3 -m pip install -r zephyr/scripts/requirements.txt
+west zephyr-export
 west sdk install -t arm-zephyr-eabi
 ```
 

@@ -64,8 +64,8 @@
     - `dm_mc02 + samples/motor/dji_m3508_demo`
 - 关键步骤：
   - 安装 `arm-zephyr-eabi` 所需依赖和 Zephyr SDK 缓存
-  - `west zephyr-export`
   - 安装 Zephyr 依赖
+  - `west zephyr-export`
   - `west build -b <board> mambo/<sample> --pristine`
   - 生成构建产物名 `build-<board>-<sample-without-slash>`
   - 上传制品：
