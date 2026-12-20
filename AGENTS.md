@@ -53,6 +53,7 @@
   `west twister`。
 - 电机公共行为改动：可行时运行 motor 的 `native_sim` 用例。
 - 板级/样例改动：执行对应的 `west build -b <board> <sample>`。
+- Web IDE / Web GDB / Perfetto & SystemView 改动（`tools/mambo-ide/**`）：在 `tools/mambo-ide` 下执行全量构建、core 与 extension 单元测试，并在仓库根目录执行供应链洁净度校验；禁止提交 `.wasm`、`.a`、`.o`、`.elf`、`.bin`、`.flm`、`.gz`、`.vsix` 等二进制构建产物或超 1024 KB 的未授权文件。
 - 与格式相关的改动：执行 `git diff --check`。
 - CI 流程变更：说明每个受影响 job 的本地复现方式。
 
@@ -62,11 +63,15 @@
 west twister -T tests/native_sim/<case> --platform native_sim/native/64 --inline-logs
 west twister -T tests/native_sim --platform native_sim/native/64 --inline-logs
 west build -b <board> <sample-or-app> --pristine
+npm --prefix tools/mambo-ide run build
+npm --prefix tools/mambo-ide test
+node --test tools/mambo-ide/packages/vscode-ext/tests/*.test.ts
+node tools/mambo-ide/scripts/verify_clean_provenance.mjs --repo .
 git diff --check
 ```
 
 未实际在硬件上验证，不得在报告中声明通过硬件验证。
-未经 owner 明确要求，不要刷写板卡、使用 OpenOCD、占用调试探针。
+未经 owner 明确授权，不得刷写板卡、使用 OpenOCD、启动 Web GDB 停核调试、写回寄存器/目标 SRAM，亦不得私自执行非停核实时追踪（`west trace` / `mambo_trace_capture`）或占用调试探针；涉及停核调试、刷写及寄存器/SRAM 写回均须先获得显式授权并遵循断动力电等物理安全门禁。
 
 ## 提交规范
 
