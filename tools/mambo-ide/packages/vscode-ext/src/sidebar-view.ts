@@ -12,6 +12,7 @@ export interface SidebarActionHandlers {
       | 'dryRunBuild'
       | 'flash'
       | 'buildAndFlash'
+      | 'debug'
       | 'openPlotter'
       | 'faultDump'
       | 'precommit'
@@ -64,6 +65,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
           partial.runner = msg.runner as FlashRunnerId;
         }
         if (typeof msg.pristine === 'boolean') partial.pristine = msg.pristine;
+        if (typeof msg.debug === 'boolean') partial.debug = msg.debug;
         if (typeof msg.verbose === 'boolean') partial.verbose = msg.verbose;
         if (typeof msg.extraOverlay === 'string') partial.extraOverlay = msg.extraOverlay;
         if (typeof msg.extraConf === 'string') partial.extraConf = msg.extraConf;
@@ -80,6 +82,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
           'dryRunBuild',
           'flash',
           'buildAndFlash',
+          'debug',
           'openPlotter',
           'faultDump',
           'precommit',
@@ -204,6 +207,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
 
     <div class="row">
       <label title="纯净重编：清空增量编译缓存后从头编译（保留板卡 SDK 预热基线）"><input type="checkbox" id="pristine" /> --pristine</label>
+      <label title="调试模式：对用户源码使用 -Og -g 优化，保留完整局部变量、行号与单步调试信息"><input type="checkbox" id="debug" /> --debug</label>
       <label title="详细模式：打印每个编译单元与链接步骤的完整命令行"><input type="checkbox" id="verbose" /> -v</label>
     </div>
 
@@ -219,13 +223,14 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <button class="primary" data-action="buildAndFlash">Build &amp; Flash</button>
       <button data-action="build">West Build</button>
       <button data-action="flash">West Flash</button>
+      <button data-action="debug" title="启动 Web GDB 硬件单步断点调试 (F5)">Debug (F5)</button>
       <button data-action="openPlotter">RTT Plotter</button>
       <button data-action="faultDump">Fault 诊断</button>
       <button data-action="precommit">Pre-commit</button>
       <button data-action="createPr">Commit &amp; PR</button>
       <button data-action="dryRunBuild">构建检视 (Dry-Run)</button>
       <button data-action="importRepo">导入外部仓库</button>
-      <button style="grid-column: span 2" data-action="openLocalFolder">打开本地文件夹</button>
+      <button data-action="openLocalFolder">打开本地文件夹</button>
     </div>
   </div>
 
@@ -245,6 +250,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       board: document.getElementById('board'),
       runner: document.getElementById('runner'),
       pristine: document.getElementById('pristine'),
+      debug: document.getElementById('debug'),
       verbose: document.getElementById('verbose'),
       extraOverlay: document.getElementById('extraOverlay'),
       extraConf: document.getElementById('extraConf'),
@@ -259,6 +265,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         board: els.board.value,
         runner: els.runner.value,
         pristine: els.pristine.checked,
+        debug: els.debug.checked,
         verbose: els.verbose.checked,
         extraOverlay: els.extraOverlay.value,
         extraConf: els.extraConf.value,
@@ -279,7 +286,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         els.runner.value = els.board.value === 'dm_mc02' ? 'cmsis-dap' : 'stlink';
       }
     });
-    ['app', 'board', 'runner', 'pristine', 'verbose', 'authMode'].forEach((k) => {
+    ['app', 'board', 'runner', 'pristine', 'debug', 'verbose', 'authMode'].forEach((k) => {
       els[k].addEventListener('change', sendUpdate);
     });
 
@@ -307,6 +314,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       els.board.value = st.board;
       els.runner.value = st.runner;
       els.pristine.checked = Boolean(st.pristine);
+      els.debug.checked = Boolean(st.debug);
       els.verbose.checked = Boolean(st.verbose);
       if (document.activeElement !== els.extraOverlay) els.extraOverlay.value = st.extraOverlay || '';
       if (document.activeElement !== els.extraConf) els.extraConf.value = st.extraConf || '';

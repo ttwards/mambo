@@ -52,8 +52,120 @@
           "name": "Mambo Control",
           "type": "webview"
         }
+      ],
+      "debug": [
+        {
+          "id": "mambo.peripherals",
+          "name": "Mambo: Peripherals (SVD)"
+        }
       ]
     },
+    "breakpoints": [
+      { "language": "c" },
+      { "language": "cpp" }
+    ],
+    "debuggers": [
+      {
+        "type": "mambo-gdb",
+        "label": "Mambo Web GDB (Cortex-M)",
+        "languages": ["c", "cpp"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "board": {
+                "type": "string",
+                "enum": ["robomaster_board_c", "dm_mc02", "robomaster_board_a"],
+                "default": "robomaster_board_c",
+                "description": "Target Mambo board."
+              },
+              "app": {
+                "type": "string",
+                "description": "Application path relative to workspace root."
+              },
+              "runner": {
+                "type": "string",
+                "enum": ["stlink", "cmsis-dap"],
+                "default": "stlink",
+                "description": "WebUSB ST-Link or WebHID CMSIS-DAP probe."
+              },
+              "elfPath": {
+                "type": "string",
+                "default": "build/zephyr/zephyr.elf",
+                "description": "Path to ELF with DWARF debug info."
+              },
+              "buildBeforeDebug": {
+                "type": "boolean",
+                "default": true,
+                "description": "Compile with -Og -g before starting debug session."
+              },
+              "flashBeforeDebug": {
+                "type": "boolean",
+                "default": true,
+                "description": "Flash firmware before halting at entry point."
+              },
+              "runToEntryPoint": {
+                "type": ["string", "boolean"],
+                "default": "main",
+                "description": "Function symbol to stop at on launch (e.g. main) or false."
+              },
+              "stopAtEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "Halt immediately at Reset_Handler."
+              },
+              "powerDisconnectedConfirmed": {
+                "type": "boolean",
+                "default": false,
+                "description": "Confirm motor power rail (24V) is disconnected or robot is safely elevated."
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "board": {
+                "type": "string",
+                "enum": ["robomaster_board_c", "dm_mc02", "robomaster_board_a"],
+                "default": "robomaster_board_c"
+              },
+              "runner": {
+                "type": "string",
+                "enum": ["stlink", "cmsis-dap"],
+                "default": "stlink"
+              },
+              "elfPath": {
+                "type": "string",
+                "default": "build/zephyr/zephyr.elf"
+              },
+              "powerDisconnectedConfirmed": {
+                "type": "boolean",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "mambo-gdb",
+            "request": "launch",
+            "name": "Mambo Web GDB: Launch (Build -Og -g & Flash)",
+            "board": "robomaster_board_c",
+            "runner": "stlink",
+            "elfPath": "build/zephyr/zephyr.elf",
+            "buildBeforeDebug": true,
+            "flashBeforeDebug": true,
+            "runToEntryPoint": "main"
+          },
+          {
+            "type": "mambo-gdb",
+            "request": "attach",
+            "name": "Mambo Web GDB: Attach to Running Board",
+            "board": "robomaster_board_c",
+            "runner": "stlink",
+            "elfPath": "build/zephyr/zephyr.elf"
+          }
+        ]
+      }
+    ],
     "commands": [
       {
         "command": "mambo.build",
@@ -104,8 +216,99 @@
         "command": "mambo.newTerminal",
         "title": "Mambo: New West Terminal",
         "icon": "$(terminal)"
+      },
+      {
+        "command": "mambo.debug",
+        "title": "Mambo: Start Web GDB Debug (F5)",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "mambo.releaseUsb",
+        "title": "Mambo: Check / Release USB Debug Probe",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "mambo.peripherals.refresh",
+        "title": "Refresh Peripherals",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "mambo.peripherals.filter",
+        "title": "Filter Peripherals (SVD)",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "mambo.peripherals.cycleFormat",
+        "title": "Cycle Number Format (HEX / BIN / DEC)",
+        "icon": "$(symbol-numeric)"
+      },
+      {
+        "command": "mambo.peripherals.pin",
+        "title": "Pin Peripheral",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "mambo.peripherals.unpin",
+        "title": "Unpin Peripheral",
+        "icon": "$(pinned)"
+      },
+      {
+        "command": "mambo.peripherals.editValue",
+        "title": "Edit Register / Field Value",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "mambo.peripherals.copyValue",
+        "title": "Copy Value",
+        "icon": "$(copy)"
       }
     ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "mambo.peripherals.refresh",
+          "when": "view == mambo.peripherals",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mambo.peripherals.filter",
+          "when": "view == mambo.peripherals",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mambo.peripherals.cycleFormat",
+          "when": "view == mambo.peripherals",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "mambo.peripherals.pin",
+          "when": "view == mambo.peripherals && viewItem == mambo.svd.peripheral",
+          "group": "inline@1"
+        },
+        {
+          "command": "mambo.peripherals.unpin",
+          "when": "view == mambo.peripherals && viewItem == mambo.svd.peripheral.pinned",
+          "group": "inline@1"
+        },
+        {
+          "command": "mambo.peripherals.refresh",
+          "when": "view == mambo.peripherals && (viewItem == mambo.svd.peripheral || viewItem == mambo.svd.peripheral.pinned)",
+          "group": "inline@2"
+        },
+        {
+          "command": "mambo.peripherals.editValue",
+          "when": "view == mambo.peripherals && (viewItem == mambo.svd.register.writable || viewItem == mambo.svd.field.writable)",
+          "group": "inline@1"
+        },
+        {
+          "command": "mambo.peripherals.copyValue",
+          "when": "view == mambo.peripherals && (viewItem == mambo.svd.register.writable || viewItem == mambo.svd.register.readonly || viewItem == mambo.svd.field.writable || viewItem == mambo.svd.field.readonly)",
+          "group": "inline@2"
+        }
+      ]
+    },
     "terminal": {
       "profiles": [
         {

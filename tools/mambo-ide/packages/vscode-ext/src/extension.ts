@@ -12,6 +12,8 @@ import { MamboSidebarViewProvider } from './sidebar-view';
 import { CSymbolIndexer } from './c-symbol-indexer';
 import { MAMBO_MCP_TOOLS, MamboMcpRouter } from './agent-bridge';
 import { DefaultMamboCoreAdapter } from './default-core-adapter';
+import { MamboDebugAdapterFactory } from './gdb-debug-adapter';
+import { SvdPeripheralViewProvider, type SvdTreeNode } from './svd-peripheral-view';
 import {
   RepoWorkspaceManager,
   compareWestManifestWithSdk,
@@ -50,6 +52,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     board: deepLink.board ?? cfg.get<SupportedBoardId>('defaultBoard', 'robomaster_board_c'),
     runner: cfg.get<FlashRunnerId>('defaultRunner', 'stlink'),
     pristine: false,
+    debug: false,
     verbose: false,
     extraOverlay: '',
     extraConf: '',
@@ -213,6 +216,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const buildWestCommand = (): string => {
     const parts = ['west', 'build', '-b', state.board];
     if (state.pristine) parts.push('--pristine');
+    if (state.debug) parts.push('--debug');
     if (state.verbose) parts.push('-v');
     if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
     if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
@@ -228,6 +232,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       | 'dryRunBuild'
       | 'flash'
       | 'buildAndFlash'
+      | 'debug'
       | 'openPlotter'
       | 'faultDump'
       | 'precommit'
@@ -252,6 +257,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         if (buildRes.exitCode === 0) {
           await terminal.runCommand(buildFlashCommand(), true);
         }
+        break;
+      }
+      case 'debug': {
+        await startWebGdbDebugging();
         break;
       }
       case 'openPlotter':
@@ -324,6 +333,394 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     sidebar.pushState();
   };
 
+  // 4.5 Web GDB 内联调试适配器 (mambo-gdb) + CMSIS-SVD 外设寄存器树视图 (mambo.peripherals)
+  //     + 常驻底部状态栏 USB 探针占用/释放指示器
+  let svdViewRef: SvdPeripheralViewProvider | undefined;
+  let probeStatusItem: vscode.StatusBarItem | undefined;
+  let debugSessionActive = false;
+
+  const inspectOpenedWebProbes = async (): Promise<{
+    authorizedCount: number;
+    openedNames: string[];
+  }> => {
+    const openedNames: string[] = [];
+    let authorizedCount = 0;
+    const nav = globalThis.navigator as {
+      usb?: { getDevices?(): Promise<Array<{ vendorId: number; productName?: string; opened: boolean; close(): Promise<void> }>> };
+      hid?: { getDevices?(): Promise<Array<{ productName?: string; opened: boolean; close(): Promise<void> }>> };
+    } | undefined;
+    try {
+      if (typeof nav?.usb?.getDevices === 'function') {
+        const usbDevs = await nav.usb.getDevices();
+        for (const d of usbDevs) {
+          if (d.vendorId === 0x0483 || d.vendorId === 0x0d28 || d.vendorId === 0xc251) {
+            authorizedCount++;
+            if (d.opened) openedNames.push(d.productName || 'ST-Link (WebUSB)');
+          }
+        }
+      }
+      if (typeof nav?.hid?.getDevices === 'function') {
+        const hidDevs = await nav.hid.getDevices();
+        for (const d of hidDevs) {
+          authorizedCount++;
+          if (d.opened) openedNames.push(d.productName || 'CMSIS-DAP (WebHID)');
+        }
+      }
+    } catch {
+      // 非浏览器或无 WebUSB/WebHID 权限时忽略
+    }
+    return { authorizedCount, openedNames };
+  };
+
+  const updateProbeStatusBar = (mode: 'idle' | 'flashing' | 'debugging' | 'released', detail?: string): void => {
+    if (!probeStatusItem) return;
+    if (mode === 'debugging') {
+      probeStatusItem.text = `$(debug-alt) USB: Web GDB 占用中 (${state.runner})`;
+      probeStatusItem.tooltip =
+        detail ?? 'Web GDB 正在独占硬件调试探针；点击可停止调试并彻底释放 USB 给其他工具。';
+      probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else if (mode === 'flashing') {
+      probeStatusItem.text = `$(sync~spin) USB: 正在烧录 (${state.runner})...`;
+      probeStatusItem.tooltip = detail ?? '正在通过 WebUSB/WebHID 烧录固件，完成后自动释放接口。';
+      probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else if (mode === 'released') {
+      probeStatusItem.text = '$(plug) USB: 探针已释放';
+      probeStatusItem.tooltip =
+        detail ?? '调试探针 USB 接口已释放，本地工具（OpenOCD / STM32CubeProgrammer）或其他网页现可直接使用。点击检查或再次释放。';
+      probeStatusItem.backgroundColor = undefined;
+    } else {
+      probeStatusItem.text = '$(plug) USB: 探针空闲';
+      probeStatusItem.tooltip =
+        detail ?? '当前未占用 USB 调试探针；点击可查看实时占用状态、一键释放或启动 Web GDB 调试。';
+      probeStatusItem.backgroundColor = undefined;
+    }
+  };
+
+  if (typeof vscode.window.createStatusBarItem === 'function') {
+    probeStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+    probeStatusItem.command = 'mambo.releaseUsb';
+    updateProbeStatusBar('idle');
+    probeStatusItem.show();
+    context.subscriptions.push(probeStatusItem);
+  }
+
+  const releaseAllUsbProbes = async (): Promise<string> => {
+    const actions: string[] = [];
+    // 1. 若有活动 Web GDB 调试会话，先优雅停止
+    const dbg = vscode.debug as {
+      activeDebugSession?: vscode.DebugSession;
+      stopDebugging?: (session?: vscode.DebugSession) => PromiseLike<void>;
+    };
+    if (debugSessionActive || dbg?.activeDebugSession?.type === 'mambo-gdb') {
+      if (typeof dbg?.stopDebugging === 'function') {
+        await Promise.resolve(dbg.stopDebugging(dbg.activeDebugSession)).catch(() => undefined);
+      }
+      debugFactory.getActiveAdapter()?.dispose();
+      actions.push('已停止 Web GDB 会话');
+    }
+    // 2. 若 ARES Plotter 持有 RTT 探针，通知其暂停释放
+    const plotter = arbiter.getPlotterApi();
+    if (plotter?.suspendHardwareProbe) {
+      await plotter.suspendHardwareProbe().catch(() => undefined);
+      actions.push('已通知 ARES Plotter 暂停探针');
+    }
+    // 3. 兜底关闭当前页面所有仍处于 opened 状态的 ST-Link/CMSIS-DAP WebUSB/WebHID 句柄
+    const nav = globalThis.navigator as {
+      usb?: { getDevices?(): Promise<Array<{ vendorId: number; productName?: string; opened: boolean; close(): Promise<void> }>> };
+      hid?: { getDevices?(): Promise<Array<{ productName?: string; opened: boolean; close(): Promise<void> }>> };
+    } | undefined;
+    let closedCount = 0;
+    try {
+      if (typeof nav?.usb?.getDevices === 'function') {
+        for (const d of await nav.usb.getDevices()) {
+          if (d.opened) {
+            await d.close().catch(() => undefined);
+            closedCount++;
+          }
+        }
+      }
+      if (typeof nav?.hid?.getDevices === 'function') {
+        for (const d of await nav.hid.getDevices()) {
+          if (d.opened) {
+            await d.close().catch(() => undefined);
+            closedCount++;
+          }
+        }
+      }
+    } catch {
+      // 忽略环境限制
+    }
+    if (closedCount > 0) {
+      actions.push(`关闭了 ${closedCount} 个活动 USB/HID 句柄`);
+    }
+    debugSessionActive = false;
+    svdViewRef?.setDebugSessionActive(false);
+    updateProbeStatusBar('released');
+    const summary =
+      actions.length > 0
+        ? `USB 调试探针已彻底释放（${actions.join('，')}），其他网页或本地工具现可直接使用。`
+        : '确认无活动占用：ST-Link / CMSIS-DAP USB 接口当前已处于释放状态，其他网页或本地工具可直接使用。';
+    return summary;
+  };
+
+  const debugFactory = new MamboDebugAdapterFactory({
+    fs,
+    arbiter,
+    getDefaults: () => ({ app: state.app, board: state.board, runner: state.runner }),
+    hasJspi: () => getCoreAdapter()?.hasGdbJspi?.() ?? false,
+    ensureBuiltElf: async (opts) => {
+      ensurePrimaryTerminal();
+      const parts = ['west', 'build', '-b', opts.board];
+      if (opts.debug) parts.push('--debug');
+      if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
+      if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
+      parts.push(opts.app);
+      const buildRes = await terminal.runCommand(parts.join(' '), true);
+      if (buildRes.exitCode !== 0) {
+        throw new Error('调试前构建失败，请查看 Mambo West 终端错误输出。');
+      }
+      if (opts.flashBeforeDebug) {
+        updateProbeStatusBar('flashing');
+        try {
+          const flashRes = await terminal.runCommand(
+            `west flash --board ${opts.board} -r ${opts.runner}`,
+            true
+          );
+          if (flashRes.exitCode !== 0) {
+            const detail = (flashRes.output || '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
+            throw new Error(
+              detail
+                ? `调试前烧录失败: ${detail}`
+                : '调试前烧录失败，请检查 ST-Link / CMSIS-DAP 连接与授权状态。'
+            );
+          }
+        } finally {
+          updateProbeStatusBar(debugSessionActive ? 'debugging' : 'idle');
+        }
+      }
+      const elfPath = 'build/zephyr/zephyr.elf';
+      const elfBytes = terminal.getLastBuild()?.elfBytes ?? fs.readBinaryFile(elfPath);
+      return { elfBytes, elfPath };
+    },
+    openRspSession: async (opts) => {
+      const core = getCoreAdapter();
+      if (!core?.openGdbRspSession) {
+        throw new Error('当前运行时未启用 @mambo/core Web GDB 硬件探针驱动。');
+      }
+      const session = await core.openGdbRspSession(opts);
+      debugSessionActive = true;
+      updateProbeStatusBar('debugging');
+      return session;
+    },
+    startGdb: async (opts) => {
+      const core = getCoreAdapter();
+      if (!core?.startGdbSession) {
+        throw new Error('当前运行时未启用 arm-none-eabi-gdb-wasm 引擎。');
+      }
+      return core.startGdbSession(opts);
+    },
+    resolveExternalSource: async (board, rawPath) =>
+      getCoreAdapter()?.resolveExternalSource?.(board, rawPath) ?? null,
+    onTargetStopped: () => {
+      void svdViewRef?.refreshAllExpanded();
+    },
+    onSessionStateChange: (active) => {
+      debugSessionActive = active;
+      svdViewRef?.setDebugSessionActive(active);
+      if (active) {
+        updateProbeStatusBar('debugging');
+      } else {
+        updateProbeStatusBar('released');
+        if (typeof vscode.window.setStatusBarMessage === 'function') {
+          vscode.window.setStatusBarMessage('$(plug) Mambo: Web GDB 已退出，USB 调试探针已释放', 6000);
+        }
+      }
+    },
+  });
+  context.subscriptions.push(debugFactory);
+  if (typeof vscode.debug?.registerDebugAdapterDescriptorFactory === 'function') {
+    context.subscriptions.push(
+      vscode.debug.registerDebugAdapterDescriptorFactory('mambo-gdb', debugFactory)
+    );
+  }
+
+  // 注册 DebugConfigurationProvider：使 Run & Debug 面板蓝色「Run and Debug」按钮、F5 与 create launch.json 直接开箱可用
+  const buildDefaultLaunchConfig = (request: 'launch' | 'attach' = 'launch'): vscode.DebugConfiguration =>
+    request === 'attach'
+      ? {
+          type: 'mambo-gdb',
+          name: `Mambo Web GDB: Attach (${state.board})`,
+          request: 'attach',
+          board: state.board,
+          app: state.app,
+          runner: state.runner,
+          elfPath: 'build/zephyr/zephyr.elf',
+        }
+      : {
+          type: 'mambo-gdb',
+          name: `Mambo Web GDB: Launch (${state.board})`,
+          request: 'launch',
+          board: state.board,
+          app: state.app,
+          runner: state.runner,
+          elfPath: 'build/zephyr/zephyr.elf',
+          buildBeforeDebug: true,
+          flashBeforeDebug: true,
+          runToEntryPoint: 'main',
+        };
+
+  const debugConfigProvider: vscode.DebugConfigurationProvider = {
+    provideDebugConfigurations: () => [
+      buildDefaultLaunchConfig('launch'),
+      buildDefaultLaunchConfig('attach'),
+    ],
+    resolveDebugConfiguration: async (_folder, config) => {
+      // 点击 Run and Debug 蓝色按钮或按 F5 且无 launch.json 时，VS Code 传入空对象 {}：
+      // 严禁私自自动推断 App，显式弹窗请用户确认/选择要调试的目标 App。
+      if (!config || (!config.type && !config.request && !config.name)) {
+        const apps = Array.from(new Set([state.app, ...fs.listApps()])).filter(Boolean);
+        const picked = await vscode.window.showQuickPick(
+          apps.map((appPath) => ({
+            label: appPath,
+            description: appPath === state.app ? '当前 Mambo Control 已选中' : '工作区应用 (CMakeLists.txt)',
+          })),
+          {
+            title: `Mambo Web GDB: 选择要调试的目标应用 (${state.board} / ${state.runner})`,
+            placeHolder: '请显式选择目标 App（按 Enter 确认，Esc 取消）',
+          }
+        );
+        if (!picked) {
+          return undefined;
+        }
+        if (picked.label !== state.app) {
+          state.app = picked.label;
+          sidebarRef?.pushState();
+        }
+        return buildDefaultLaunchConfig('launch');
+      }
+      const req: 'launch' | 'attach' = config.request === 'attach' ? 'attach' : 'launch';
+      const base = buildDefaultLaunchConfig(req);
+      return {
+        ...base,
+        ...config,
+        type: 'mambo-gdb',
+        request: req,
+        board: config.board ?? state.board,
+        app: config.app ?? state.app,
+        runner: config.runner ?? state.runner,
+        elfPath: config.elfPath ?? 'build/zephyr/zephyr.elf',
+      };
+    },
+  };
+  if (typeof vscode.debug?.registerDebugConfigurationProvider === 'function') {
+    context.subscriptions.push(
+      vscode.debug.registerDebugConfigurationProvider('mambo-gdb', debugConfigProvider)
+    );
+    const dynamicKind = (vscode as { DebugConfigurationProviderTriggerKind?: { Dynamic?: number } })
+      .DebugConfigurationProviderTriggerKind?.Dynamic;
+    if (typeof dynamicKind === 'number') {
+      context.subscriptions.push(
+        vscode.debug.registerDebugConfigurationProvider('mambo-gdb', debugConfigProvider, dynamicKind)
+      );
+    }
+  }
+  if (typeof vscode.debug?.onDidTerminateDebugSession === 'function') {
+    context.subscriptions.push(
+      vscode.debug.onDidTerminateDebugSession((session) => {
+        if (session.type === 'mambo-gdb') {
+          debugSessionActive = false;
+          svdViewRef?.setDebugSessionActive(false);
+          updateProbeStatusBar('released');
+        }
+      })
+    );
+  }
+
+  const svdView = new SvdPeripheralViewProvider({
+    getBoard: () => state.board,
+    loadSvdText: async (board) => getCoreAdapter()?.loadSvdText?.(board) ?? null,
+    readMemoryU32: async (address) => {
+      const active = debugFactory.getActiveAdapter();
+      if (active?.isActive()) {
+        return active.readMemoryU32(address);
+      }
+      return null;
+    },
+    readMemoryBlock: async (address, length) => {
+      const active = debugFactory.getActiveAdapter();
+      if (active?.isActive()) {
+        return active.readMemoryBlock(address, length);
+      }
+      return null;
+    },
+    writeMemoryU32: async (address, value, label) => {
+      const active = debugFactory.getActiveAdapter();
+      if (!active?.isActive()) return false;
+      const gate = await arbiter.enforceSafetyGate(
+        2,
+        `SVD 写入外设寄存器 ${label} (0x${(address >>> 0).toString(16)}) = 0x${(value >>> 0).toString(16)}`,
+        'user',
+        false
+      );
+      if (!gate.allowed) return false;
+      await active.writeMemoryU32(address, value);
+      return true;
+    },
+  });
+  svdViewRef = svdView;
+  context.subscriptions.push(svdView);
+  if (typeof vscode.window.createTreeView === 'function') {
+    const svdTreeView = vscode.window.createTreeView(SvdPeripheralViewProvider.viewType, {
+      treeDataProvider: svdView,
+      showCollapseAll: true,
+    });
+    context.subscriptions.push(svdTreeView, svdView.bindTreeView(svdTreeView));
+  } else if (typeof vscode.window.registerTreeDataProvider === 'function') {
+    context.subscriptions.push(
+      vscode.window.registerTreeDataProvider(SvdPeripheralViewProvider.viewType, svdView)
+    );
+  }
+  void svdView.loadForBoard(state.board);
+
+  // 4.6 确保 DAP 虚拟只读源码（scheme=debug，如按需拉取的 Zephyr .c/.h 文件）自动获得 C/C++ 语法高亮
+  if (
+    typeof vscode.workspace?.onDidOpenTextDocument === 'function' &&
+    typeof vscode.languages?.setTextDocumentLanguage === 'function'
+  ) {
+    context.subscriptions.push(
+      vscode.workspace.onDidOpenTextDocument((doc) => {
+        if (doc.uri.scheme !== 'debug' || doc.languageId !== 'plaintext') return;
+        const lower = (doc.fileName || doc.uri.path || '').toLowerCase();
+        if (/\.(cpp|cc|cxx|hpp|hh|hxx)$/.test(lower)) {
+          void Promise.resolve(vscode.languages.setTextDocumentLanguage(doc, 'cpp')).catch(() => undefined);
+        } else if (/\.(c|h)$/.test(lower)) {
+          void Promise.resolve(vscode.languages.setTextDocumentLanguage(doc, 'c')).catch(() => undefined);
+        }
+      })
+    );
+  }
+
+  const startWebGdbDebugging = async (): Promise<void> => {
+    const dbg = vscode.debug as { startDebugging?: (folder: vscode.WorkspaceFolder | undefined, config: vscode.DebugConfiguration) => PromiseLike<boolean> };
+    if (typeof dbg?.startDebugging !== 'function') {
+      void vscode.window.showWarningMessage('当前宿主环境不支持 vscode.debug.startDebugging。');
+      return;
+    }
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    await dbg.startDebugging(folder, {
+      type: 'mambo-gdb',
+      name: `Mambo Web GDB (${state.board})`,
+      request: 'launch',
+      board: state.board,
+      app: state.app,
+      runner: state.runner,
+      elfPath: 'build/zephyr/zephyr.elf',
+      buildBeforeDebug: true,
+      flashBeforeDebug: true,
+      runToEntryPoint: 'main',
+    });
+  };
+
   // 5. 左侧 WebviewView (`mambo.sidebar`)
   const sidebar = new MamboSidebarViewProvider({
     getState: () => ({
@@ -332,9 +729,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       dirtyCount: fs.getDirtyFiles().length,
     }),
     onStateChange: (partial) => {
+      const prevBoard = state.board;
       Object.assign(state, partial);
       if (partial.authMode) {
         arbiter.setAuthMode(partial.authMode);
+      }
+      if (partial.board && partial.board !== prevBoard) {
+        void svdView.loadForBoard(partial.board);
       }
     },
     onAction: runAction,
@@ -355,11 +756,77 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     ['mambo.createPr', () => runAction('createPr')],
     ['mambo.openLocalFolder', () => runAction('openLocalFolder')],
     ['mambo.exportPatch', () => runAction('exportPatch')],
+    ['mambo.debug', () => runAction('debug')],
+    ['mambo.releaseUsb', async () => {
+      const probeState = await inspectOpenedWebProbes();
+      const statusDesc = debugSessionActive
+        ? `当前状态：Web GDB 正在占用 (${state.runner})`
+        : probeState.openedNames.length > 0
+          ? `当前状态：检测到打开的句柄 (${probeState.openedNames.join(', ')})`
+          : `当前状态：USB 探针已释放 / 空闲（已授权设备 ${probeState.authorizedCount} 台，0 个打开句柄）`;
+      const pick = await vscode.window.showQuickPick(
+        [
+          {
+            label: '$(plug) 立即释放全部 USB 调试探针',
+            description: '停止调试/暂停 RTT 并关闭所有 WebUSB/WebHID 句柄',
+            action: 'release',
+          },
+          {
+            label: '$(debug-alt) 启动 Web GDB 硬件调试 (F5)',
+            description: `${state.board} / ${state.runner}`,
+            action: 'debug',
+          },
+          {
+            label: '$(info) 仅刷新状态',
+            description: statusDesc,
+            action: 'status',
+          },
+        ],
+        { placeHolder: statusDesc }
+      );
+      if (!pick) return;
+      if (pick.action === 'release') {
+        const msg = await releaseAllUsbProbes();
+        void vscode.window.showInformationMessage(msg);
+      } else if (pick.action === 'debug') {
+        await runAction('debug');
+      } else {
+        const latest = await inspectOpenedWebProbes();
+        const isHeld = debugSessionActive || latest.openedNames.length > 0;
+        updateProbeStatusBar(isHeld ? 'debugging' : 'released');
+        void vscode.window.showInformationMessage(
+          isHeld
+            ? `USB 探针正在被占用：${latest.openedNames.join(', ') || 'Web GDB'}`
+            : `USB 探针已释放（0 个打开的 WebUSB/WebHID 句柄，本地工具和其他网页可直接连接）。`
+        );
+      }
+    }],
     ['mambo.newTerminal', async () => { openNewWestTerminal(); }],
   ];
   for (const [id, handler] of commands) {
     context.subscriptions.push(vscode.commands.registerCommand(id, handler));
   }
+
+  // 6.5 SVD 外设寄存器树视图命令
+  context.subscriptions.push(
+    vscode.commands.registerCommand('mambo.peripherals.refresh', (node?: SvdTreeNode) =>
+      node ? svdView.refreshNode(node) : svdView.refreshAllExpanded()
+    ),
+    vscode.commands.registerCommand('mambo.peripherals.filter', () => svdView.promptFilter()),
+    vscode.commands.registerCommand('mambo.peripherals.cycleFormat', () => svdView.cycleFormat()),
+    vscode.commands.registerCommand('mambo.peripherals.pin', (node?: SvdTreeNode) => {
+      if (node) svdView.togglePin(node);
+    }),
+    vscode.commands.registerCommand('mambo.peripherals.unpin', (node?: SvdTreeNode) => {
+      if (node) svdView.togglePin(node);
+    }),
+    vscode.commands.registerCommand('mambo.peripherals.editValue', (node?: SvdTreeNode) =>
+      node ? svdView.editNodeValue(node) : Promise.resolve()
+    ),
+    vscode.commands.registerCommand('mambo.peripherals.copyValue', (node?: SvdTreeNode) =>
+      node ? svdView.copyValue(node) : Promise.resolve()
+    )
+  );
 
   // 7. 统一 MCP Router (6 大域 27 工具 + 3 条通道)
   const mcpRouter = new MamboMcpRouter(

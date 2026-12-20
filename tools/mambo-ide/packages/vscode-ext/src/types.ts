@@ -19,6 +19,7 @@ export interface BuildOptions {
   app: string;
   board: SupportedBoardId;
   pristine?: boolean;
+  debug?: boolean;
   verbose?: boolean;
   dryRun?: boolean;
   extraOverlay?: string;
@@ -155,6 +156,37 @@ export interface MamboCoreAdapter {
   controlTarget?(action: 'reset' | 'halt' | 'resume', runner?: FlashRunnerId): Promise<void>;
   targetIo?(action: 'read' | 'write', payload?: string, elfBytes?: Uint8Array): Promise<{ output: string }>;
   getSdkMetadata?(board: SupportedBoardId): Promise<SdkMetadataSnapshot>;
+  hasGdbJspi?(): boolean;
+  loadSvdText?(board: SupportedBoardId): Promise<string | null>;
+  resolveExternalSource?(
+    board: SupportedBoardId,
+    rawPath: string
+  ): Promise<{ content: string; origin?: string; mimeType?: string } | null>;
+  readSwdBlock?(address: number, length: number, runner?: FlashRunnerId): Promise<Uint8Array | null>;
+  openGdbRspSession?(opts: {
+    board: SupportedBoardId;
+    runner: FlashRunnerId;
+    onReply: (bytes: Uint8Array) => void;
+    onLog?: (msg: string) => void;
+  }): Promise<{
+    feedBytes(bytes: Uint8Array): void;
+    readTargetMemory(addr: number, length: number): Promise<Uint8Array>;
+    writeTargetU32(addr: number, value: number): Promise<void>;
+    dispose(): Promise<void>;
+  }>;
+  startGdbSession?(opts: {
+    files: Record<string, Uint8Array>;
+    args: string[];
+    onStdout: (text: string) => void;
+    onStderr: (text: string) => void;
+    onRemote: (bytes: Uint8Array) => void;
+    onProgress?: (msg: string) => void;
+  }): Promise<{
+    stdin(text: string): void;
+    remote(bytes: Uint8Array): void;
+    exited: Promise<unknown>;
+    terminate?(): void;
+  }>;
 }
 
 export interface BoardMetadata {
@@ -198,6 +230,7 @@ export interface SidebarBuildState {
   board: SupportedBoardId;
   runner: FlashRunnerId;
   pristine: boolean;
+  debug: boolean;
   verbose: boolean;
   extraOverlay: string;
   extraConf: string;
