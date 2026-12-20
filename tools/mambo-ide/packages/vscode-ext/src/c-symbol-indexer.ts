@@ -362,8 +362,9 @@ export class CSymbolIndexer
 
     if (typeof this.fs.onDidChangeOverlayDecorations === 'function') {
       this.disposables.push(
-        this.fs.onDidChangeOverlayDecorations((uris) => {
-          this.refreshDecorations(uris);
+        this.fs.onDidChangeOverlayDecorations(() => {
+          // 传入 undefined 触发全量轻量重绘，避免工作区带 /mambo 前缀 URI 与内部规范路径不一致导致角标刷新延迟
+          this.refreshDecorations(undefined);
         })
       );
     }
