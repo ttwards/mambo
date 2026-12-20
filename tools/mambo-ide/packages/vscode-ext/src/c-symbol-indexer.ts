@@ -1164,6 +1164,9 @@ export class CSymbolIndexer
 
     if (!badge) return undefined;
 
+    // VS Code FileDecoration.badge 硬性限制长度 <= 2 字符（超长会被宿主丢弃并输出 INVALID decoration）
+    const shortBadge = badge === 'OVR' ? 'OV' : badge === 'SDK' ? 'SD' : 'RO';
+
     const tooltip =
       badge === 'OVR'
         ? '[OVR] 已解锁 SDK Override 覆写（仅生效于本地构建与独立 .patch，不污染 Mambo 主仓 PR）'
@@ -1185,17 +1188,13 @@ export class CSymbolIndexer
     const FileDecoCtor = (vscode as unknown as { FileDecoration?: typeof vscode.FileDecoration })
       .FileDecoration;
     if (typeof FileDecoCtor === 'function') {
-      try {
-        const deco = new FileDecoCtor(badge, tooltip, color);
-        deco.propagate = false;
-        return deco;
-      } catch {
-        // 若宿主 FileDecoration 构造器对 3 字符角标做严格校验，降级返回纯数据对象
-      }
+      const deco = new FileDecoCtor(shortBadge, tooltip, color);
+      deco.propagate = false;
+      return deco;
     }
 
     return {
-      badge,
+      badge: shortBadge,
       tooltip,
       color,
       propagate: false,

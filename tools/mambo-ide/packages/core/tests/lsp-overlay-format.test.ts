@@ -865,3 +865,25 @@ test('16. ClangFormatEngine 空格缩进 + Allman + IndentCaseLabels: true 风�
 
   assert.equal(formatted, expected);
 });
+
+test('17. ZephyrTreeOverlay 剥离 /workspace/ 容器前缀并杜绝 workspace/ 幻影顶层目录', () => {
+  assert.equal(normalizeSdkOverlayPath('/workspace/zephyr/include/zephyr/kernel.h'), 'zephyr/include/zephyr/kernel.h');
+  assert.equal(normalizeSdkOverlayPath('/workspace/modules/hal/stm32/stm32cube/stm32f4xx/drivers/src/stm32f4xx_hal_spi.c'), 'modules/hal/stm32/stm32cube/stm32f4xx/drivers/src/stm32f4xx_hal_spi.c');
+  assert.equal(normalizeSdkOverlayPath('/sdk/build/zephyr/include/generated/zephyr/autoconf.h'), 'sdk/generated/zephyr/autoconf.h');
+
+  const overlay = new ZephyrTreeOverlay();
+  overlay.mountSdkSources('robomaster_board_c', {
+    '/workspace/zephyr/include/zephyr/kernel.h': '/* kernel */',
+    '/workspace/modules/hal/stm32/hal.h': '/* hal */',
+    '/workspace/mambo/drivers/motor/dji/motor_dji.c': '/* workspace own file, must not leak into overlay */',
+    '/sdk/python/west/main.py': '# python internal, must not leak into overlay',
+    '/sdk/build/zephyr/zephyr.dts': '/ {};',
+  });
+
+  const rootNames = overlay.readDirectory('').map((e) => e.name).sort();
+  assert.deepEqual(rootNames, ['modules', 'sdk', 'zephyr']);
+  assert.equal(overlay.stat('workspace'), null);
+  assert.equal(overlay.stat('zephyr/include/zephyr/kernel.h')?.type, 'file');
+  assert.equal(overlay.stat('modules/hal/stm32/hal.h')?.type, 'file');
+  assert.equal(overlay.stat('sdk/generated/zephyr.dts')?.type, 'file');
+});

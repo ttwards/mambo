@@ -100,8 +100,8 @@ function cleanPosixSegments(rawPath: string): string[] {
 
 /**
  * 将 Tier-2 `sdk-sources` 原始路径统一归一化为顶层只读 Overlay 路径：
- * - `zephyr/...` / `/sdk/zephyr/...` -> `zephyr/...`
- * - `modules/...` / `/sdk/modules/...` -> `modules/...`
+ * - `zephyr/...` / `/sdk/zephyr/...` / `/workspace/zephyr/...` -> `zephyr/...`
+ * - `modules/...` / `/sdk/modules/...` / `/workspace/modules/...` -> `modules/...`
  * - `/sdk/build/zephyr/include/generated/...` / `build/zephyr/include/generated/...` -> `sdk/generated/...`
  * - `zephyr.dts` / `.../build/zephyr/zephyr.dts` -> `sdk/generated/zephyr.dts`
  * - `.config` / `.../build/zephyr/.config` -> `sdk/generated/.config`
@@ -110,48 +110,55 @@ export function normalizeSdkOverlayPath(rawPath: string): string {
   const norm = cleanPosixSegments(rawPath).join('/');
   if (!norm) return '';
 
+  // 0. 剥离构建导出常见的 `/workspace/` 或 `/sdk/workspace/` 容器前缀
+  const stripped = norm.startsWith('sdk/workspace/')
+    ? norm.slice('sdk/workspace/'.length)
+    : norm.startsWith('workspace/')
+      ? norm.slice('workspace/'.length)
+      : norm;
+
   // 1. 生成头文件目录
-  const genMatch = /^(?:sdk\/)?build\/zephyr\/include\/generated\/(.+)$/.exec(norm);
+  const genMatch = /^(?:sdk\/)?build\/zephyr\/include\/generated\/(.+)$/.exec(stripped);
   if (genMatch) {
     return `sdk/generated/${genMatch[1]}`;
   }
-  if (norm === 'build/zephyr/include/generated' || norm === 'sdk/build/zephyr/include/generated') {
+  if (stripped === 'build/zephyr/include/generated' || stripped === 'sdk/build/zephyr/include/generated') {
     return 'sdk/generated';
   }
 
   // 2. zephyr.dts 与 .config
-  if (norm === 'zephyr.dts' || norm === 'build/zephyr/zephyr.dts' || norm === 'sdk/build/zephyr/zephyr.dts') {
+  if (stripped === 'zephyr.dts' || stripped === 'build/zephyr/zephyr.dts' || stripped === 'sdk/build/zephyr/zephyr.dts') {
     return 'sdk/generated/zephyr.dts';
   }
-  if (norm === '.config' || norm === 'build/zephyr/.config' || norm === 'sdk/build/zephyr/.config') {
+  if (stripped === '.config' || stripped === 'build/zephyr/.config' || stripped === 'sdk/build/zephyr/.config') {
     return 'sdk/generated/.config';
   }
 
   // 3. 其他 build/zephyr/... 生成产物（如 linker.cmd 等）
-  const buildZephyrMatch = /^(?:sdk\/)?build\/zephyr\/(.+)$/.exec(norm);
+  const buildZephyrMatch = /^(?:sdk\/)?build\/zephyr\/(.+)$/.exec(stripped);
   if (buildZephyrMatch) {
     return `sdk/generated/${buildZephyrMatch[1]}`;
   }
 
   // 4. 已经是 sdk/generated/...
-  if (norm === 'sdk/generated' || norm.startsWith('sdk/generated/')) {
-    return norm;
+  if (stripped === 'sdk/generated' || stripped.startsWith('sdk/generated/')) {
+    return stripped;
   }
 
   // 5. sdk/zephyr/... 与 sdk/modules/... 去前缀归一化
-  if (norm === 'sdk/zephyr' || norm.startsWith('sdk/zephyr/')) {
-    return norm.slice('sdk/'.length);
+  if (stripped === 'sdk/zephyr' || stripped.startsWith('sdk/zephyr/')) {
+    return stripped.slice('sdk/'.length);
   }
-  if (norm === 'sdk/modules' || norm.startsWith('sdk/modules/')) {
-    return norm.slice('sdk/'.length);
+  if (stripped === 'sdk/modules' || stripped.startsWith('sdk/modules/')) {
+    return stripped.slice('sdk/'.length);
   }
 
   // 6. 顶层 zephyr/... 与 modules/...
-  if (norm === 'zephyr' || norm.startsWith('zephyr/') || norm === 'modules' || norm.startsWith('modules/')) {
-    return norm;
+  if (stripped === 'zephyr' || stripped.startsWith('zephyr/') || stripped === 'modules' || stripped.startsWith('modules/')) {
+    return stripped;
   }
 
-  return norm;
+  return stripped;
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -533,7 +540,8 @@ export class ZephyrTreeOverlay {
 
     for (const [rawPath, rawContent] of Object.entries(sdkFiles)) {
       const canon = normalizeSdkOverlayPath(rawPath);
-      if (!canon) continue;
+      // 仅挂载归属 zephyr/、modules/、sdk/generated/ 三棵只读树的条目，避免 workspace/mambo/ 或 sdk/python/ 污染顶层目录
+      if (!canon || !this.isOverlayPath(canon)) continue;
 
       const bytes = cloneBytes(toBytes(rawContent));
       const existing = this.sdkFiles.get(canon);
