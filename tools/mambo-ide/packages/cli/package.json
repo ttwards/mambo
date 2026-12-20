@@ -1,0 +1,27 @@
+{
+  "name": "@mambo/cli",
+  "version": "1.0.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Local stdio MCP server and loopback WebSocket bridge (127.0.0.1:17890) for Mambo Web IDE.",
+  "bin": {
+    "mambo-cli": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/mcp-server.d.ts",
+      "default": "./dist/mcp-server.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "^5.6.0"
+  }
+}

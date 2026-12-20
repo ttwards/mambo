@@ -1,0 +1,8 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist/node",
+    "types": ["node", "vscode"]
+  },
+  "include": ["src/**/*.ts"]
+}

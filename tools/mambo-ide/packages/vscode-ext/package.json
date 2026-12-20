@@ -1,0 +1,310 @@
+{
+  "name": "mambo-vscode",
+  "publisher": "ttwards",
+  "version": "1.0.0",
+  "displayName": "Mambo Zephyr Web IDE",
+  "description": "Universal VS Code extension for Mambo Zephyr robotics development: mambo-fs workspace, Wasm build/flash arbitration, C/DT indexing, and 27-tool MCP agent bridge.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ttwards/mambo.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other",
+    "Debuggers",
+    "Embedded"
+  ],
+  "main": "./dist/node/extension.js",
+  "browser": "./dist/web/extension.js",
+  "extensionDependencies": [
+    "captainkaz.serial-plotter-vscode"
+  ],
+  "activationEvents": [
+    "onView:mambo.sidebar",
+    "onFileSystem:mambo-fs",
+    "onCommand:mambo.build",
+    "onCommand:mambo.flash",
+    "onCommand:mambo.buildAndFlash",
+    "onCommand:mambo.openPlotter",
+    "onCommand:mambo.faultDump",
+    "onCommand:mambo.precommit",
+    "onCommand:mambo.createPr",
+    "onCommand:mambo.openLocalFolder",
+    "onCommand:mambo.exportPatch"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mambo-ide",
+          "title": "Mambo IDE",
+          "icon": "$(circuit-board)"
+        }
+      ]
+    },
+    "views": {
+      "mambo-ide": [
+        {
+          "id": "mambo.sidebar",
+          "name": "Mambo Control",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "mambo.build",
+        "title": "Mambo: West Build",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "mambo.flash",
+        "title": "Mambo: West Flash",
+        "icon": "$(zap)"
+      },
+      {
+        "command": "mambo.buildAndFlash",
+        "title": "Mambo: Build & Flash",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "mambo.openPlotter",
+        "title": "Mambo: Open RTT Plotter",
+        "icon": "$(graph-line)"
+      },
+      {
+        "command": "mambo.faultDump",
+        "title": "Mambo: Fault Dump",
+        "icon": "$(bug)"
+      },
+      {
+        "command": "mambo.precommit",
+        "title": "Mambo: Run Pre-commit",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "mambo.createPr",
+        "title": "Mambo: Commit & Create PR",
+        "icon": "$(git-pull-request-create)"
+      },
+      {
+        "command": "mambo.openLocalFolder",
+        "title": "Mambo: Open Local Folder",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "mambo.exportPatch",
+        "title": "Mambo: Export Unified Patch",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "mambo.newTerminal",
+        "title": "Mambo: New West Terminal",
+        "icon": "$(terminal)"
+      }
+    ],
+    "terminal": {
+      "profiles": [
+        {
+          "id": "mambo.westTerminal",
+          "title": "Mambo West",
+          "icon": "$(terminal)"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Mambo Zephyr Web IDE",
+      "properties": {
+        "mambo.defaultBoard": {
+          "type": "string",
+          "enum": [
+            "robomaster_board_c",
+            "dm_mc02",
+            "robomaster_board_a"
+          ],
+          "default": "robomaster_board_c",
+          "description": "Default Zephyr target board for west build and flash."
+        },
+        "mambo.defaultRunner": {
+          "type": "string",
+          "enum": [
+            "stlink",
+            "cmsis-dap"
+          ],
+          "default": "stlink",
+          "description": "Default flashing runner for west flash."
+        },
+        "mambo.agent.hardwareAuthMode": {
+          "type": "string",
+          "enum": [
+            "prompt",
+            "session_trust"
+          ],
+          "default": "prompt",
+          "description": "Agent hardware control policy: 'prompt' asks every time (default), 'session_trust' trusts Level 1 flash/reset during the current session."
+        },
+        "mambo.bridge.wsUrl": {
+          "type": "string",
+          "default": "ws://127.0.0.1:17890",
+          "description": "Loopback WebSocket URL for connecting to @mambo/cli MCP bridge."
+        },
+        "mambo.workspace.seedUrl": {
+          "type": "string",
+          "default": "./workspace-seed.json.gz",
+          "description": "Same-origin gzipped JSON workspace seed mounted by mambo-fs on first launch."
+        }
+      }
+    },
+    "languageModelTools": [
+      {
+        "name": "mambo_fs_tree",
+        "displayName": "mambo_fs_tree",
+        "modelDescription": "列出 mambo-fs 工作区目录树结构。"
+      },
+      {
+        "name": "mambo_fs_read_file",
+        "displayName": "mambo_fs_read_file",
+        "modelDescription": "读取工作区指定文本文件内容。"
+      },
+      {
+        "name": "mambo_fs_write_file",
+        "displayName": "mambo_fs_write_file",
+        "modelDescription": "创建或覆盖工作区指定文件内容。"
+      },
+      {
+        "name": "mambo_fs_edit_file",
+        "displayName": "mambo_fs_edit_file",
+        "modelDescription": "对工作区文件执行精确文本替换编辑。"
+      },
+      {
+        "name": "mambo_fs_move_or_delete",
+        "displayName": "mambo_fs_move_or_delete",
+        "modelDescription": "重命名/移动或删除工作区中的文件或目录。"
+      },
+      {
+        "name": "mambo_fs_search",
+        "displayName": "mambo_fs_search",
+        "modelDescription": "在工作区执行内存级文本或正则 grep 搜索。"
+      },
+      {
+        "name": "mambo_fs_export_patch",
+        "displayName": "mambo_fs_export_patch",
+        "modelDescription": "导出工作区相对基线的 unified diff 补丁。"
+      },
+      {
+        "name": "mambo_fs_apply_patch",
+        "displayName": "mambo_fs_apply_patch",
+        "modelDescription": "应用标准 unified diff 补丁到工作区。"
+      },
+      {
+        "name": "mambo_editor_get_context",
+        "displayName": "mambo_editor_get_context",
+        "modelDescription": "获取当前活动编辑器文件、光标位置、选区与已打开文档列表。"
+      },
+      {
+        "name": "mambo_editor_open_location",
+        "displayName": "mambo_editor_open_location",
+        "modelDescription": "在编辑器中打开指定文件并跳转到指定行列。"
+      },
+      {
+        "name": "mambo_editor_get_diagnostics",
+        "displayName": "mambo_editor_get_diagnostics",
+        "modelDescription": "获取当前 VS Code 诊断集合（含 Wasm -fsyntax-only C 诊断）。"
+      },
+      {
+        "name": "mambo_list_targets",
+        "displayName": "mambo_list_targets",
+        "modelDescription": "列出支持的开发板、烧录器与可用 Mambo 应用目录。"
+      },
+      {
+        "name": "mambo_west_build",
+        "displayName": "mambo_west_build",
+        "modelDescription": "在 Mambo West 终端回显并执行真实 west build 构建。"
+      },
+      {
+        "name": "mambo_terminal_run",
+        "displayName": "mambo_terminal_run",
+        "modelDescription": "在 Mambo West 交互终端执行命令并返回输出。"
+      },
+      {
+        "name": "mambo_hw_status",
+        "displayName": "mambo_hw_status",
+        "modelDescription": "查询硬件探针锁状态、授权模式、示波器连接与最近烧录结果（Level 0 只读）。"
+      },
+      {
+        "name": "mambo_west_flash",
+        "displayName": "mambo_west_flash",
+        "modelDescription": "原子化执行 west flash（暂停示波器探针 -> 烧录校验复位 -> loadElf -> 恢复探针，Level 1 安全门禁）。"
+      },
+      {
+        "name": "mambo_hw_control",
+        "displayName": "mambo_hw_control",
+        "modelDescription": "执行硬件控制指令（如 reset / halt / resume），受 Level 2 物理安全门禁保护。"
+      },
+      {
+        "name": "mambo_elf_query_symbols",
+        "displayName": "mambo_elf_query_symbols",
+        "modelDescription": "查询最近构建生成的 zephyr.elf 符号表（名称、地址、大小、段名，Level 0 只读）。"
+      },
+      {
+        "name": "mambo_swd_access_symbol",
+        "displayName": "mambo_swd_access_symbol",
+        "modelDescription": "通过 SWD 读取（Level 0）或写入（Level 2 强门禁）目标 SRAM 符号值。"
+      },
+      {
+        "name": "mambo_target_io",
+        "displayName": "mambo_target_io",
+        "modelDescription": "读取（Level 0）或写入（Level 2）目标板 UART/RTT 控制台 IO。"
+      },
+      {
+        "name": "mambo_plotter_session",
+        "displayName": "mambo_plotter_session",
+        "modelDescription": "跨插件代理给 serial-plotter-vscode：打开或查询 RTT/Serial 示波器会话。"
+      },
+      {
+        "name": "mambo_plotter_configure_math_views",
+        "displayName": "mambo_plotter_configure_math_views",
+        "modelDescription": "跨插件代理给 serial-plotter-vscode：配置示波器数学运算/波形视图。"
+      },
+      {
+        "name": "mambo_plotter_get_channel_stats",
+        "displayName": "mambo_plotter_get_channel_stats",
+        "modelDescription": "跨插件代理给 serial-plotter-vscode：读取通道统计指标（均值/极值/RMS/抖动）。"
+      },
+      {
+        "name": "mambo_plotter_get_fft_report",
+        "displayName": "mambo_plotter_get_fft_report",
+        "modelDescription": "跨插件代理给 serial-plotter-vscode：读取指定通道 FFT 频谱报告。"
+      },
+      {
+        "name": "mambo_diagnose_fault",
+        "displayName": "mambo_diagnose_fault",
+        "modelDescription": "读取并解码 Cortex-M Fault 寄存器 (CFSR/HFSR/MMFAR/BFAR) 输出排障建议。"
+      },
+      {
+        "name": "mambo_run_precommit",
+        "displayName": "mambo_run_precommit",
+        "modelDescription": "运行内置 pre-commit 静态规范检查（SPDX、LF 换行、尾随空白）。"
+      },
+      {
+        "name": "mambo_git_create_pr",
+        "displayName": "mambo_git_create_pr",
+        "modelDescription": "基于 SecretStorage Fine-grained PAT 直调 GitHub API Fork -> Tree -> PR。"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "npm run build:node && npm run build:web",
+    "build:node": "tsc -p tsconfig.json --outDir dist/node --module commonjs --moduleResolution node",
+    "build:web": "tsc -p tsconfig.json --outDir dist/web --module esnext --moduleResolution bundler",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.6.0"
+  }
+}
