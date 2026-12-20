@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+node_modules/
+dist/
+out/
+.pages-dist/
+.sdk-out/
+*.vsix
+*.wasm
+*.wasm.gz
+*.gz
+*.a
+*.o
+*.elf
+*.bin
+*.FLM
+*.flm
+*.log
+*.tsbuildinfo
+media/
