@@ -1,0 +1,31 @@
+{
+  "name": "mambo-ide-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Mambo Web IDE: Zero-install Wasm Zephyr/Mambo compiler, Universal VS Code extension, and MCP CLI bridge.",
+  "workspaces": [
+    "packages/core",
+    "packages/vscode-ext",
+    "packages/cli"
+  ],
+  "scripts": {
+    "build:core": "esbuild packages/core/src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --outfile=packages/core/dist/index.js",
+    "build:ext:node": "esbuild packages/vscode-ext/src/extension.ts --bundle --minify --format=cjs --platform=node --target=node18 --external:vscode --alias:sql.js=./packages/vscode-ext/src/just-bash-stubs/sql-js.ts --outfile=packages/vscode-ext/dist/node/extension.js",
+    "build:ext:web": "esbuild packages/vscode-ext/src/extension.ts --bundle --minify --format=cjs --platform=browser --target=es2022 --external:vscode --conditions=worker,browser,module,import,default --alias:sql.js=./packages/vscode-ext/src/just-bash-stubs/sql-js.ts --alias:node:zlib=./packages/vscode-ext/src/just-bash-stubs/node-zlib.ts --outfile=packages/vscode-ext/dist/web/extension.js",
+    "build:cli": "esbuild packages/cli/src/cli.ts --bundle --format=esm --platform=node --target=node18 --outfile=packages/cli/dist/cli.js",
+    "build": "npm run typecheck && npm run build:core && npm run build:ext:node && npm run build:ext:web && npm run build:cli",
+    "test": "node --test packages/core/tests/*.test.ts",
+    "verify:provenance": "node scripts/verify_clean_provenance.mjs",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "just-bash": "^3.6.5"
+  }
+}
