@@ -21,6 +21,7 @@ export interface BuildOptions {
   pristine?: boolean;
   debug?: boolean;
   verbose?: boolean;
+  tracing?: boolean;
   dryRun?: boolean;
   extraOverlay?: string;
   extraConf?: string;
@@ -187,6 +188,15 @@ export interface MamboCoreAdapter {
     exited: Promise<unknown>;
     terminate?(): void;
   }>;
+  openSwdTraceTransport?(
+    runner: FlashRunnerId,
+    board: SupportedBoardId
+  ): Promise<import('../../core/src/swd-profiler.ts').SwdTraceTransport>;
+  getSdkTraceMetadata?(
+    board: SupportedBoardId,
+    tracing?: boolean
+  ): Promise<{ dotConfig?: string; offsetsH?: string; cpuFreqHz?: number }>;
+  hasTracingSdk?(board: SupportedBoardId): Promise<boolean>;
 }
 
 export interface BoardMetadata {
@@ -232,6 +242,7 @@ export interface SidebarBuildState {
   pristine: boolean;
   debug: boolean;
   verbose: boolean;
+  tracing: boolean;
   extraOverlay: string;
   extraConf: string;
   authMode: HardwareAuthMode;

@@ -33,7 +33,11 @@
     "onCommand:mambo.precommit",
     "onCommand:mambo.createPr",
     "onCommand:mambo.openLocalFolder",
-    "onCommand:mambo.exportPatch"
+    "onCommand:mambo.exportPatch",
+    "onCommand:mambo.openPerfettoTrace",
+    "onCommand:mambo.startPerfettoCapture",
+    "onCommand:mambo.importTraceFile",
+    "onCommand:mambo.overlayPlotterCsv"
   ],
   "contributes": {
     "viewsContainers": {
@@ -221,6 +225,26 @@
         "command": "mambo.debug",
         "title": "Mambo: Start Web GDB Debug (F5)",
         "icon": "$(debug-alt)"
+      },
+      {
+        "command": "mambo.openPerfettoTrace",
+        "title": "Mambo: 打开 Perfetto 实时追踪",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "mambo.startPerfettoCapture",
+        "title": "Mambo: 启动 Perfetto 性能采集",
+        "icon": "$(record)"
+      },
+      {
+        "command": "mambo.importTraceFile",
+        "title": "Mambo: 导入 Perfetto / SystemView 追踪文件",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "mambo.overlayPlotterCsv",
+        "title": "Mambo: 叠加 ARES Plotter CSV 波形到 Perfetto",
+        "icon": "$(graph-line)"
       },
       {
         "command": "mambo.releaseUsb",

@@ -38,6 +38,7 @@ import {
   type GdbWasmAssets,
   type PipelineBoardManifest,
   type PipelineToolchainRunner,
+  type SwdTraceTransport,
   type ToolchainExecResult,
   type VirtualFileTree,
 } from '../../core/src/index.ts';
@@ -150,6 +151,149 @@ interface ClangResBundle {
   resourceDir?: string;
   resourceVersion?: string;
   files?: Record<string, string>;
+}
+
+type SdkVariant = 'standard' | 'tracing';
+type SdkCacheKey = `${SupportedBoardId}:${SdkVariant}`;
+
+interface LoadedBoardSdkBundle {
+  variant: SdkVariant;
+  manifest: PipelineBoardManifest;
+  rawManifest: RawManifest;
+  meta: SdkMetadataSnapshot;
+  sdkFiles: Record<string, string | Uint8Array>;
+  prewarmRawBytes?: Uint8Array;
+}
+
+const DEFAULT_BOARD_CPU_FREQ_HZ: Record<SupportedBoardId, number> = {
+  robomaster_board_c: 168_000_000,
+  robomaster_board_a: 180_000_000,
+  dm_mc02: 480_000_000,
+};
+
+function parseSdkIndexHasTracing(indexData: unknown, board: SupportedBoardId): boolean | null {
+  if (!indexData || typeof indexData !== 'object') return null;
+  const tracingSlug = `${board}-tracing`;
+
+  if (Array.isArray(indexData)) {
+    const names = indexData
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          return String(obj.id ?? obj.dir ?? obj.slug ?? obj.name ?? '');
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (names.includes(tracingSlug)) return true;
+    return names.length > 0 ? false : null;
+  }
+
+  const root = indexData as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(root, tracingSlug)) {
+    return Boolean(root[tracingSlug]);
+  }
+
+  const variantsObj = root.variants;
+  if (variantsObj && typeof variantsObj === 'object' && !Array.isArray(variantsObj)) {
+    const boardVariants = (variantsObj as Record<string, unknown>)[board];
+    if (Array.isArray(boardVariants)) {
+      return boardVariants.includes('tracing') || boardVariants.includes(tracingSlug);
+    }
+    if (boardVariants && typeof boardVariants === 'object') {
+      const bv = boardVariants as Record<string, unknown>;
+      if ('tracing' in bv) return Boolean(bv.tracing);
+    }
+  }
+
+  for (const field of ['directories', 'sdks', 'boards', 'entries'] as const) {
+    const col = root[field];
+    if (!col) continue;
+    if (Array.isArray(col)) {
+      let hasMatchedTracing = false;
+      for (const item of col) {
+        if (typeof item === 'string' && item === tracingSlug) {
+          hasMatchedTracing = true;
+          break;
+        }
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          const id = String(obj.id ?? obj.dir ?? obj.slug ?? obj.name ?? '');
+          if (
+            id === tracingSlug ||
+            (obj.board === board && (obj.variant === 'tracing' || obj.tracing === true))
+          ) {
+            hasMatchedTracing = true;
+            break;
+          }
+        }
+      }
+      if (hasMatchedTracing) return true;
+      if (col.length > 0) return false;
+    } else if (typeof col === 'object') {
+      const map = col as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(map, tracingSlug)) {
+        return Boolean(map[tracingSlug]);
+      }
+      const boardEntry = map[board];
+      if (boardEntry && typeof boardEntry === 'object') {
+        const be = boardEntry as Record<string, unknown>;
+        if ('tracing' in be) return Boolean(be.tracing);
+        if (Array.isArray(be.variants)) {
+          return be.variants.includes('tracing') || be.variants.includes(tracingSlug);
+        }
+      }
+      if (Object.keys(map).length > 0) return false;
+    }
+  }
+
+  const directBoard = root[board];
+  if (directBoard && typeof directBoard === 'object') {
+    const db = directBoard as Record<string, unknown>;
+    if ('tracing' in db) return Boolean(db.tracing);
+    if (Array.isArray(db.variants)) {
+      return db.variants.includes('tracing') || db.variants.includes(tracingSlug);
+    }
+    return false;
+  }
+
+  return null;
+}
+
+function parseCpuFreqHzFromDotConfig(
+  dotConfig: string | undefined,
+  board: SupportedBoardId
+): number {
+  if (dotConfig) {
+    const m = dotConfig.match(/^CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC=(\d+|0x[0-9a-fA-F]+)/m);
+    if (m?.[1]) {
+      const parsed = m[1].startsWith('0x') || m[1].startsWith('0X')
+        ? Number.parseInt(m[1], 16)
+        : Number.parseInt(m[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return DEFAULT_BOARD_CPU_FREQ_HZ[board];
+}
+
+async function readAlignedSwdMemory(
+  rawRead32: (alignedAddr: number, alignedLen: number) => Promise<Uint8Array>,
+  addr: number,
+  length: number
+): Promise<Uint8Array> {
+  if (length <= 0) return new Uint8Array(0);
+  const uAddr = addr >>> 0;
+  const alignedStart = (uAddr & ~3) >>> 0;
+  const lead = uAddr - alignedStart;
+  const alignedLen = ((lead + length + 3) & ~3) >>> 0;
+  const block = await rawRead32(alignedStart, alignedLen);
+  if (lead === 0 && alignedLen === length) {
+    return block;
+  }
+  return block.slice(lead, lead + length);
 }
 
 export interface DefaultCoreAdapterOptions {
@@ -354,19 +498,13 @@ function normalizeManifest(raw: RawManifest, board: SupportedBoardId): PipelineB
 export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
   private readonly assetsBaseUrl: string;
   private readonly fs: MamboFsProvider;
-  private readonly objectCache = new ObjectCache();
-  private readonly codegen = new PyodideConfigScheduler();
+  private readonly objectCaches = new Map<SdkVariant, ObjectCache>();
+  private readonly codegenByVariant = new Map<SdkVariant, PyodideConfigScheduler>();
   private wasmModulePromise?: Promise<WebAssembly.Module>;
   private clangResPromise?: Promise<{ resourceDir: string; files: Record<string, string> }>;
-  private readonly sdkCache = new Map<
-    SupportedBoardId,
-    Promise<{
-      manifest: PipelineBoardManifest;
-      meta: SdkMetadataSnapshot;
-      sdkFiles: Record<string, string | Uint8Array>;
-      prewarmRawBytes?: Uint8Array;
-    }>
-  >();
+  private readonly sdkCache = new Map<SdkCacheKey, Promise<LoadedBoardSdkBundle>>();
+  private readonly tracingSdkAvailability = new Map<SupportedBoardId, boolean>();
+  private sdkIndexPromise?: Promise<unknown>;
   private readonly pythonSyncedBoards = new Set<SupportedBoardId>();
 
   constructor(options: DefaultCoreAdapterOptions) {
@@ -374,6 +512,89 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       ? options.assetsBaseUrl
       : `${options.assetsBaseUrl}/`;
     this.fs = options.fs;
+  }
+
+  private getObjectCache(variant: SdkVariant): ObjectCache {
+    let cache = this.objectCaches.get(variant);
+    if (!cache) {
+      cache = new ObjectCache(
+        variant === 'tracing' ? { dbName: 'mambo-ide-object-cache-tracing' } : undefined
+      );
+      this.objectCaches.set(variant, cache);
+    }
+    return cache;
+  }
+
+  private getCodegen(variant: SdkVariant): PyodideConfigScheduler {
+    let cg = this.codegenByVariant.get(variant);
+    if (!cg) {
+      cg = new PyodideConfigScheduler();
+      this.codegenByVariant.set(variant, cg);
+    }
+    return cg;
+  }
+
+  private getLoadedSdkPromise(board: SupportedBoardId): Promise<LoadedBoardSdkBundle> | undefined {
+    return this.sdkCache.get(`${board}:tracing`) ?? this.sdkCache.get(`${board}:standard`);
+  }
+
+  private async fetchSdkIndex(): Promise<unknown> {
+    if (!this.sdkIndexPromise) {
+      this.sdkIndexPromise = (async () => {
+        try {
+          const url = joinUrl(this.assetsBaseUrl, 'sdk/index.json');
+          const resp = await fetch(url);
+          if (!resp.ok) return null;
+          const ct = resp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+          if (ct.includes('text/html')) return null;
+          const text = await resp.text();
+          if (!text.trim() || /^\s*<!doctype html/i.test(text)) return null;
+          return JSON.parse(text) as unknown;
+        } catch {
+          return null;
+        }
+      })();
+    }
+    return this.sdkIndexPromise;
+  }
+
+  async hasTracingSdk(board: SupportedBoardId): Promise<boolean> {
+    const cached = this.tracingSdkAvailability.get(board);
+    if (cached !== undefined) return cached;
+
+    const indexData = await this.fetchSdkIndex();
+    const fromIndex = parseSdkIndexHasTracing(indexData, board);
+    if (fromIndex !== null) {
+      this.tracingSdkAvailability.set(board, fromIndex);
+      return fromIndex;
+    }
+
+    const manifestUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}-tracing/manifest.json`);
+    let available = false;
+    try {
+      const headResp = await fetch(manifestUrl, { method: 'HEAD' });
+      if (headResp.ok) {
+        const ct = headResp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+        available = !ct.includes('text/html');
+      } else if (headResp.status === 405) {
+        const getResp = await fetch(manifestUrl);
+        if (getResp.ok) {
+          const ct = getResp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+          if (!ct.includes('text/html')) {
+            const text = await getResp.text();
+            if (text.trim() && !/^\s*<!doctype html/i.test(text)) {
+              const parsed = JSON.parse(text) as Record<string, unknown>;
+              available = Boolean(parsed && typeof parsed === 'object');
+            }
+          }
+        }
+      }
+    } catch {
+      available = false;
+    }
+
+    this.tracingSdkAvailability.set(board, available);
+    return available;
   }
 
   private async ensureWasmModule(onLog?: (line: string) => void): Promise<WebAssembly.Module> {
@@ -438,32 +659,35 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     return this.clangResPromise;
   }
 
-  private async ensureBoardSdk(
+  private async loadBoardSdkVariant(
     board: SupportedBoardId,
+    variant: SdkVariant,
     onLog?: (line: string) => void
-  ): Promise<{
-    manifest: PipelineBoardManifest;
-    meta: SdkMetadataSnapshot;
-    sdkFiles: Record<string, string | Uint8Array>;
-    prewarmRawBytes?: Uint8Array;
-  }> {
-    let cached = this.sdkCache.get(board);
+  ): Promise<LoadedBoardSdkBundle> {
+    const cacheKey: SdkCacheKey = `${board}:${variant}`;
+    let cached = this.sdkCache.get(cacheKey);
     if (!cached) {
-      onLog?.(`[sdk] 首次加载板卡 SDK (${board})...`);
+      const sdkDir = variant === 'tracing' ? `${board}-tracing` : board;
+      const variantLabel = variant === 'tracing' ? `${board}-tracing (SystemView)` : board;
+      onLog?.(`[sdk] 首次加载板卡 SDK (${variantLabel})...`);
       cached = runWithNotificationProgress(
-        `Mambo Web IDE: 加载 ${board} 板卡 SDK`,
+        `Mambo Web IDE: 加载 ${variantLabel} 板卡 SDK`,
         async (report) => {
           report('拉取清单 manifest.json...');
-          const manifestUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/manifest.json`);
+          const manifestUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/manifest.json`);
           const manifestResp = await fetch(manifestUrl);
           if (!manifestResp.ok) {
             throw new Error(`无法加载板卡清单 ${manifestUrl} (HTTP ${manifestResp.status})`);
           }
+          const ct = manifestResp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+          if (ct.includes('text/html')) {
+            throw new Error(`无法加载板卡清单 ${manifestUrl} (返回了 HTML 回退页)`);
+          }
           const rawManifest = (await manifestResp.json()) as RawManifest;
           const manifest = normalizeManifest(rawManifest, board);
 
-          const sourcesUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/sdk-sources.json.gz`);
-          const srcLogProg = makeProgressReporter(`${board}/sdk-sources.json.gz`, onLog);
+          const sourcesUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/sdk-sources.json.gz`);
+          const srcLogProg = makeProgressReporter(`${sdkDir}/sdk-sources.json.gz`, onLog);
           const bundle = await fetchGzipJson<SdkTextBundle & { pythonFileCount?: number }>(
             sourcesUrl,
             undefined,
@@ -492,7 +716,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
             await this.fs.writeReadonlyReferenceFiles(pythonEntries).catch(() => {});
           }
 
-          // 注入 SDK 基准配置，供未配置外部 Pyodide Worker 时走确定性增量合并
+          // 注入对应变体的 SDK 基准配置，供未配置外部 Pyodide Worker 时走确定性增量合并
           const baseCfg = rawManifest.baselineConfig;
           const dotConfigPath = (baseCfg?.dotConfig ?? 'sdk/build/zephyr/.config').replace(/^\/+/, '');
           const dtsPath = (baseCfg?.zephyrDts ?? 'sdk/build/zephyr/zephyr.dts').replace(/^\/+/, '');
@@ -509,7 +733,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           const devicetreeGeneratedH =
             typeof sdkFiles[dtGenPath] === 'string' ? (sdkFiles[dtGenPath] as string) : '';
           if (dotConfig || zephyrDts) {
-            this.codegen.seedBoardBaseline(board, {
+            this.getCodegen(variant).seedBoardBaseline(board, {
               dotConfig,
               zephyrDts,
               autoconfH,
@@ -518,18 +742,19 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
             });
           }
 
-          // Tier-3: prewarmed .o bundle (支持 MOB1 与 MSDK 容器，仅单次解压导入)
+          // Tier-3: prewarmed .o bundle (支持 MOB1 与 MSDK 容器，按 variant 独立导入避免互相污染)
           report('加载预热对象包 prewarmed-objs.bin.gz...');
+          const objectCache = this.getObjectCache(variant);
           let prewarmedObjectCount = rawManifest.tiers?.prewarmedObjs?.objectCount ?? 0;
           let prewarmRawBytes: Uint8Array | undefined;
           try {
-            const prewarmUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/prewarmed-objs.bin.gz`);
+            const prewarmUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/prewarmed-objs.bin.gz`);
             const bytes = await fetchGzipAndValidate(prewarmUrl, {
               expected: 'any',
-              onProgress: makeProgressReporter(`${board}/prewarmed-objs.bin.gz`, onLog),
+              onProgress: makeProgressReporter(`${sdkDir}/prewarmed-objs.bin.gz`, onLog),
             });
             prewarmRawBytes = bytes;
-            prewarmedObjectCount = await this.objectCache.importPrewarmedBundle(bytes);
+            prewarmedObjectCount = await objectCache.importPrewarmedBundle(bytes);
           } catch {
             // Graceful fallback: live compile via Wasm Clang
           }
@@ -538,10 +763,10 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           report('加载运行时静态库 isa-runtime.bin.gz...');
           const archiveNames: string[] = [...manifest.tier1Archives];
           try {
-            const isaUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/isa-runtime.bin.gz`);
+            const isaUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/isa-runtime.bin.gz`);
             const rawIsa = await fetchGzipAndValidate(isaUrl, {
               expected: 'any',
-              onProgress: makeProgressReporter(`${board}/isa-runtime.bin.gz`, onLog),
+              onProgress: makeProgressReporter(`${sdkDir}/isa-runtime.bin.gz`, onLog),
             });
             try {
               const unpacked = await decodeMsdkContainer(rawIsa);
@@ -572,22 +797,112 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           };
 
           onLog?.(
-            `[sdk] ${board} 就绪: ${meta.sourceCount} 个源码文件 (Python=${meta.pythonFileCount}), ${meta.prewarmedObjectCount} 个预热对象。`
+            `[sdk] ${variantLabel} 就绪: ${meta.sourceCount} 个源码文件 (Python=${meta.pythonFileCount}), ${meta.prewarmedObjectCount} 个预热对象。`
           );
-          return { manifest, meta, sdkFiles, prewarmRawBytes };
+          return { variant, manifest, rawManifest, meta, sdkFiles, prewarmRawBytes };
         }
       ).catch((err) => {
-        this.sdkCache.delete(board);
+        this.sdkCache.delete(cacheKey);
         throw err;
       });
-      this.sdkCache.set(board, cached);
+      this.sdkCache.set(cacheKey, cached);
     }
     return cached;
+  }
+
+  private async ensureBoardSdk(
+    board: SupportedBoardId,
+    options?: { tracing?: boolean; onLog?: (line: string) => void } | ((line: string) => void)
+  ): Promise<LoadedBoardSdkBundle> {
+    const opts = typeof options === 'function' ? { onLog: options } : (options ?? {});
+    const onLog = opts.onLog;
+    const fallbackLog = () => {
+      onLog?.(
+        `[sdk] 当前站点尚未部署 ${board}-tracing SystemView Board SDK，将自动回退标准 SDK（仍可使用 Mode A 零改动追踪与 Mode B mambo_trace.h 纳秒埋点；如需完整 SystemView 内核事件流，请在仓库运行 release-wasm-sdk.yml 生成 -tracing SDK）。`
+      );
+    };
+
+    if (opts.tracing) {
+      const available = await this.hasTracingSdk(board);
+      if (!available) {
+        fallbackLog();
+        return this.loadBoardSdkVariant(board, 'standard', onLog);
+      }
+      try {
+        return await this.loadBoardSdkVariant(board, 'tracing', onLog);
+      } catch {
+        this.tracingSdkAvailability.set(board, false);
+        fallbackLog();
+        return this.loadBoardSdkVariant(board, 'standard', onLog);
+      }
+    }
+
+    return this.loadBoardSdkVariant(board, 'standard', onLog);
   }
 
   async getSdkMetadata(board: SupportedBoardId): Promise<SdkMetadataSnapshot> {
     const bundle = await this.ensureBoardSdk(board);
     return bundle.meta;
+  }
+
+  async getSdkTraceMetadata(
+    board: SupportedBoardId,
+    tracing?: boolean
+  ): Promise<{ dotConfig?: string; offsetsH?: string; cpuFreqHz?: number }> {
+    let bundle: LoadedBoardSdkBundle | undefined;
+    try {
+      if (tracing === true) {
+        bundle = await this.ensureBoardSdk(board, { tracing: true });
+      } else if (tracing === false) {
+        bundle = await this.ensureBoardSdk(board, { tracing: false });
+      } else {
+        const cached = this.getLoadedSdkPromise(board);
+        bundle = cached ? await cached : await this.ensureBoardSdk(board, { tracing: false });
+      }
+    } catch {
+      bundle = undefined;
+    }
+
+    const readSdkText = (candidates: Array<string | undefined>): string | undefined => {
+      if (!bundle) return undefined;
+      for (const raw of candidates) {
+        if (!raw) continue;
+        const norm = raw.replace(/^\/+/, '');
+        const entry = bundle.sdkFiles[norm];
+        if (typeof entry === 'string' && entry.length > 0) return entry;
+        if (entry instanceof Uint8Array && entry.byteLength > 0) return textDecoder.decode(entry);
+      }
+      return undefined;
+    };
+
+    let dotConfig = readSdkText([
+      bundle?.rawManifest.baselineConfig?.dotConfig,
+      'sdk/build/zephyr/.config',
+      'build/zephyr/.config',
+    ]);
+    if (!dotConfig && this.fs.hasFile('build/zephyr/.config')) {
+      dotConfig = this.fs.readTextFile('build/zephyr/.config');
+    }
+
+    let offsetsH = readSdkText([
+      'sdk/build/zephyr/include/generated/zephyr/offsets.h',
+      'sdk/build/zephyr/include/generated/offsets.h',
+      'build/zephyr/include/generated/zephyr/offsets.h',
+    ]);
+    if (!offsetsH && bundle) {
+      const offsetKey = Object.keys(bundle.sdkFiles).find(
+        (k) => k === 'offsets.h' || k.endsWith('/offsets.h')
+      );
+      if (offsetKey) {
+        offsetsH = readSdkText([offsetKey]);
+      }
+    }
+    if (!offsetsH && this.fs.hasFile('build/zephyr/include/generated/zephyr/offsets.h')) {
+      offsetsH = this.fs.readTextFile('build/zephyr/include/generated/zephyr/offsets.h');
+    }
+
+    const cpuFreqHz = parseCpuFreqHzFromDotConfig(dotConfig, board);
+    return { dotConfig, offsetsH, cpuFreqHz };
   }
 
   private createToolchainRunner(
@@ -653,16 +968,23 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       const [wasmModule, clangRes, sdkBundle] = await Promise.all([
         this.ensureWasmModule(options.onLog),
         this.ensureClangRes(options.onLog),
-        this.ensureBoardSdk(options.board, options.onLog),
+        this.ensureBoardSdk(options.board, {
+          tracing: Boolean(options.tracing),
+          onLog: options.onLog,
+        }),
       ]);
 
+      // 按 SDK 变体使用隔离的 ObjectCache 与 Codegen，防止 standard / tracing 构建产物互相污染
+      const objectCache = this.getObjectCache(sdkBundle.variant);
+      const codegen = this.getCodegen(sdkBundle.variant);
+
       // 若跨会话或手动清理导致 IndexedDB 缺失预热基线，幂等重导 prewarmed-objs
-      const sampleKey = this.objectCache.getSamplePrewarmKey();
+      const sampleKey = objectCache.getSamplePrewarmKey();
       if (
         sdkBundle.prewarmRawBytes &&
-        (!sampleKey || !(await this.objectCache.has(sampleKey)))
+        (!sampleKey || !(await objectCache.has(sampleKey)))
       ) {
-        await this.objectCache.importPrewarmedBundle(sdkBundle.prewarmRawBytes);
+        await objectCache.importPrewarmedBundle(sdkBundle.prewarmRawBytes);
       }
 
       const rawApp = options.app.trim().replace(/^\/+|\/+$/g, '');
@@ -702,7 +1024,12 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         return appFiles[p] ?? fsFiles.get(p) ?? raw;
       };
       const extraOverlay = readOptFile(options.extraOverlay);
-      const extraConf = readOptFile(options.extraConf);
+      const rawExtraConf = readOptFile(options.extraConf);
+      // 将 SDK variant（tracing / standard）显式纳入配置指纹注释行（不影响 Kconfig 解析，却彻底隔离对象缓存键）
+      const extraConf =
+        sdkBundle.variant === 'tracing'
+          ? `${rawExtraConf ? `${rawExtraConf}\n` : ''}# mambo-sdk-variant=tracing`
+          : rawExtraConf;
 
       // 自动探测工作区中对底层 drivers/ / lib/ / boards/ 的脏文件修改，作为 sdkOverrides 现场重编
       const sdkOverrides: Record<string, string> = {};
@@ -724,8 +1051,8 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           PipelineBoardManifest
         >,
         toolchain: runner,
-        codegen: this.codegen,
-        objectCache: this.objectCache,
+        codegen,
+        objectCache,
       });
 
       const result = await pipeline.build(
@@ -1103,14 +1430,15 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
   async syntaxCheckFile(filePath: string, content: string, board: SupportedBoardId) {
     if (!/\.(c|h|cpp|hpp)$/i.test(filePath)) return [];
-    if (!this.wasmModulePromise || !this.clangResPromise || !this.sdkCache.has(board)) {
+    const loadedSdk = this.getLoadedSdkPromise(board);
+    if (!this.wasmModulePromise || !this.clangResPromise || !loadedSdk) {
       return [];
     }
     try {
       const [wasmModule, clangRes, sdkBundle] = await Promise.all([
         this.wasmModulePromise,
         this.clangResPromise,
-        this.sdkCache.get(board)!,
+        loadedSdk,
       ]);
       const runner = this.createToolchainRunner(wasmModule, clangRes);
       const spec = BOARD_SPECS[board];
@@ -1232,7 +1560,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
     // 2. 查已缓存的 Board SDK 源码包（零网络开销）
     let zephyrCommit: string | null = null;
-    const sdkPromise = this.sdkCache.get(board);
+    const sdkPromise = this.getLoadedSdkPromise(board);
     if (sdkPromise) {
       try {
         const bundle = await sdkPromise;
@@ -1383,6 +1711,122 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       await driver.exitDebugMode().catch(() => {});
       await driver.close().catch(() => {});
     }
+  }
+
+  /**
+   * 打开非停核实时 SWD 内存追踪通道（绝不 halt CPU，供 Perfetto / SystemView / Mode A 采样复用）。
+   * 调用方在结束或异常后必须调用 `close()`，以彻底释放 USB/HID 接口与设备句柄。
+   */
+  async openSwdTraceTransport(
+    runner: FlashRunnerId,
+    board: SupportedBoardId
+  ): Promise<SwdTraceTransport> {
+    if (runner === 'dfu') {
+      throw new Error(
+        `DFU 模式不支持实时 SWD 性能追踪 (${board})，请将烧录器切换为 stlink (WebUSB) 或 cmsis-dap (WebHID)。`
+      );
+    }
+
+    let opChain: Promise<unknown> = Promise.resolve();
+    const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+      const next = opChain.then(fn, fn);
+      opChain = next.catch(() => {});
+      return next;
+    };
+
+    if (runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      await dap.open();
+      try {
+        // 仅连接 SWD DP/MEM-AP，不写 DHCSR.C_HALT，保持目标芯片全速运行
+        await dap.connectSwd();
+      } catch (err) {
+        await dap.close().catch(() => {});
+        throw err;
+      }
+
+      let closed = false;
+      const assertOpen = (): void => {
+        if (closed) throw new Error('SWD 追踪通道已关闭');
+      };
+
+      return {
+        probeName: dap.probeName,
+        readMemory: (addr: number, length: number) =>
+          enqueue(async () => {
+            assertOpen();
+            return readAlignedSwdMemory(
+              (a, l) => dap.readMem32Block(a, l),
+              addr,
+              length
+            );
+          }),
+        readMem32: (addr: number) =>
+          enqueue(async () => {
+            assertOpen();
+            return dap.readMemU32(addr >>> 0);
+          }),
+        writeMem32: (addr: number, value: number) =>
+          enqueue(async () => {
+            assertOpen();
+            await dap.writeMemU32(addr >>> 0, value >>> 0);
+          }),
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          await opChain.catch(() => {});
+          await dap.close().catch(() => {});
+        },
+      };
+    }
+
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      // 仅使用非停核 SWD 连接 (ENTER_SWD)，严禁调用 haltCore 或发送 DHCSR.C_HALT
+      await driver.enterSwd();
+    } catch (err) {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close().catch(() => {});
+      throw err;
+    }
+
+    let closed = false;
+    const assertOpen = (): void => {
+      if (closed) throw new Error('SWD 追踪通道已关闭');
+    };
+
+    return {
+      probeName: driver.probeName,
+      readMemory: (addr: number, length: number) =>
+        enqueue(async () => {
+          assertOpen();
+          return readAlignedSwdMemory(
+            (a, l) => driver.readMem32(a, l),
+            addr,
+            length
+          );
+        }),
+      readMem32: (addr: number) =>
+        enqueue(async () => {
+          assertOpen();
+          return driver.readU32(addr >>> 0);
+        }),
+      writeMem32: (addr: number, value: number) =>
+        enqueue(async () => {
+          assertOpen();
+          await driver.writeU32(addr >>> 0, value >>> 0);
+        }),
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await opChain.catch(() => {});
+        await driver.exitDebugMode().catch(() => {});
+        await driver.close().catch(() => {});
+      },
+    };
   }
 
   async openGdbRspSession(opts: {

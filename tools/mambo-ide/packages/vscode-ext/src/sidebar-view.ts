@@ -14,6 +14,7 @@ export interface SidebarActionHandlers {
       | 'buildAndFlash'
       | 'debug'
       | 'openPlotter'
+      | 'openPerfettoTrace'
       | 'faultDump'
       | 'precommit'
       | 'createPr'
@@ -67,6 +68,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         if (typeof msg.pristine === 'boolean') partial.pristine = msg.pristine;
         if (typeof msg.debug === 'boolean') partial.debug = msg.debug;
         if (typeof msg.verbose === 'boolean') partial.verbose = msg.verbose;
+        if (typeof msg.tracing === 'boolean') partial.tracing = msg.tracing;
         if (typeof msg.extraOverlay === 'string') partial.extraOverlay = msg.extraOverlay;
         if (typeof msg.extraConf === 'string') partial.extraConf = msg.extraConf;
         if (msg.authMode === 'prompt' || msg.authMode === 'session_trust') {
@@ -84,6 +86,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
           'buildAndFlash',
           'debug',
           'openPlotter',
+          'openPerfettoTrace',
           'faultDump',
           'precommit',
           'createPr',
@@ -144,7 +147,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     }
     .row {
       display: flex;
-      gap: 10px;
+      flex-wrap: wrap;
+      gap: 6px 10px;
       margin-top: 8px;
       align-items: center;
     }
@@ -185,6 +189,18 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       opacity: 0.8;
       margin-top: 6px;
     }
+    .motto {
+      margin-top: 12px;
+      font-size: 10.5px;
+      line-height: 1.45;
+      font-style: italic;
+      opacity: 0.42;
+      transition: opacity 0.2s ease;
+      user-select: text;
+    }
+    .motto:hover {
+      opacity: 0.82;
+    }
   </style>
 </head>
 <body>
@@ -209,6 +225,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <label title="纯净重编：清空增量编译缓存后从头编译（保留板卡 SDK 预热基线）"><input type="checkbox" id="pristine" /> --pristine</label>
       <label title="调试模式：对用户源码使用 -Og -g 优化，保留完整局部变量、行号与单步调试信息"><input type="checkbox" id="debug" /> --debug</label>
       <label title="详细模式：打印每个编译单元与链接步骤的完整命令行"><input type="checkbox" id="verbose" /> -v</label>
+      <label title="开启后优先使用 -tracing Board SDK 编译 SystemView 内核事件追踪"><input type="checkbox" id="tracing" /> Tracing (SystemView SDK)</label>
     </div>
 
     <label for="extraOverlay">Extra Overlay (.overlay)</label>
@@ -224,6 +241,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <button data-action="build">West Build</button>
       <button data-action="flash">West Flash</button>
       <button data-action="debug" title="启动 Web GDB 硬件单步断点调试 (F5)">Debug (F5)</button>
+      <button data-action="openPerfettoTrace" title="打开 Perfetto 实时追踪面板，采集 Cortex-M 线程调度、热点与变量曲线">Perfetto Trace</button>
       <button data-action="openPlotter">RTT Plotter</button>
       <button data-action="faultDump">Fault 诊断</button>
       <button data-action="precommit">Pre-commit</button>
@@ -241,6 +259,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <option value="session_trust">会话信任自动烧录 (仅 Level 1)</option>
     </select>
     <div class="badge" id="statusBadge">Workspace: - | Dirty: 0</div>
+    <p class="motto">You launch a thousand Chromium instances every day &mdash; how about you make sure this is one of them?</p>
   </div>
 
   <script nonce="${nonce}">
@@ -252,6 +271,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       pristine: document.getElementById('pristine'),
       debug: document.getElementById('debug'),
       verbose: document.getElementById('verbose'),
+      tracing: document.getElementById('tracing'),
       extraOverlay: document.getElementById('extraOverlay'),
       extraConf: document.getElementById('extraConf'),
       authMode: document.getElementById('authMode'),
@@ -267,6 +287,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         pristine: els.pristine.checked,
         debug: els.debug.checked,
         verbose: els.verbose.checked,
+        tracing: els.tracing.checked,
         extraOverlay: els.extraOverlay.value,
         extraConf: els.extraConf.value,
         authMode: els.authMode.value,
@@ -286,7 +307,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         els.runner.value = els.board.value === 'dm_mc02' ? 'cmsis-dap' : 'stlink';
       }
     });
-    ['app', 'board', 'runner', 'pristine', 'debug', 'verbose', 'authMode'].forEach((k) => {
+    ['app', 'board', 'runner', 'pristine', 'debug', 'verbose', 'tracing', 'authMode'].forEach((k) => {
       els[k].addEventListener('change', sendUpdate);
     });
 
@@ -316,6 +337,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       els.pristine.checked = Boolean(st.pristine);
       els.debug.checked = Boolean(st.debug);
       els.verbose.checked = Boolean(st.verbose);
+      els.tracing.checked = Boolean(st.tracing);
       if (document.activeElement !== els.extraOverlay) els.extraOverlay.value = st.extraOverlay || '';
       if (document.activeElement !== els.extraConf) els.extraConf.value = st.extraConf || '';
       els.authMode.value = st.authMode;
