@@ -351,6 +351,84 @@ function basenamePosix(path: string): string {
   return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
 }
 
+/**
+ * 从 GDB DWARF 返回的 `fullname` / `file` 中提取剥离 CI / 容器前缀后的
+ * `zephyr/...`、`modules/...`、`sdk/generated/...` 候选相对路径列表。
+ */
+function extractOverlaySourceCandidates(rawPaths: Array<string | undefined>): string[] {
+  const out: string[] = [];
+  const push = (candidate: string | undefined) => {
+    if (!candidate) return;
+    const cleaned = candidate.replace(/^\/+/, '').replace(/\/+/g, '/');
+    if (cleaned && !out.includes(cleaned)) {
+      out.push(cleaned);
+    }
+  };
+
+  const prefixStrippers: RegExp[] = [
+    /^\/+__w\/[^/]+\/[^/]+\//i,
+    /^\/+__w\/[^/]+\//i,
+    /^\/+home\/runner\/work\/[^/]+\/[^/]+\//i,
+    /^\/+home\/runner\/work\/[^/]+\//i,
+    /^\/+workspace\/sdk\//i,
+    /^\/+workspace\//i,
+    /^\/+workdir\//i,
+    /^\/+sdk\//i,
+  ];
+
+  const anchorRe = /(?:^|\/)((?:zephyr|modules|sdk\/generated|build\/zephyr)\/.+)$/i;
+
+  for (const raw of rawPaths) {
+    if (!raw) continue;
+    // 统一 POSIX 风格并清理 `.` / `..` 与盘符
+    const normalizedSlashes = raw
+      .replace(/\\/g, '/')
+      .replace(/^mambo-fs:\/\/[^/]*/i, '')
+      .replace(/^mambo-fs:/i, '')
+      .replace(/^[A-Za-z]:/, '')
+      .replace(/\/+/g, '/');
+
+    const leadingSlash = normalizedSlashes.startsWith('/');
+    const stack: string[] = [];
+    for (const seg of normalizedSlashes.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (stack.length > 0) stack.pop();
+      } else {
+        stack.push(seg);
+      }
+    }
+    const posix = `${leadingSlash ? '/' : ''}${stack.join('/')}`;
+    if (!posix || posix === '/') continue;
+
+    // 1. 尝试显式剥离已知 CI / 工作区前缀
+    for (const re of prefixStrippers) {
+      if (re.test(posix)) {
+        const stripped = posix.replace(re, '');
+        if (/^(?:zephyr|modules|sdk\/generated|build\/zephyr)\//i.test(stripped)) {
+          push(stripped);
+        }
+      }
+    }
+
+    // 2. 扫描路径内所有 zephyr/、modules/、sdk/generated/、build/zephyr/ 锚点
+    //    （兼容如 `/__w/zephyr/zephyr/include/zephyr/kernel.h` 多重嵌套）
+    let scan = posix;
+    let guard = 0;
+    while (scan && guard++ < 8) {
+      const m = anchorRe.exec(scan);
+      if (!m) break;
+      const tail = m[1];
+      push(tail);
+      const nextSlash = tail.indexOf('/');
+      if (nextSlash < 0) break;
+      scan = tail.slice(nextSlash + 1);
+    }
+  }
+
+  return out;
+}
+
 function shouldCreateVarObj(type: string | undefined, value: string | undefined): boolean {
   const t = (type ?? '').trim();
   const v = (value ?? '').trim();
@@ -2232,6 +2310,25 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
           name: basenamePosix(rel),
           path: uriStr,
         };
+      }
+    }
+
+    // 其次匹配已挂载的 ZephyrTreeOverlay（剥离 CI / 容器绝对路径前缀后映射到统一的 mambo-fs:/zephyr/... 或 mambo-fs:/modules/...）
+    const overlay = this.deps.fs.getZephyrOverlay?.();
+    if (overlay) {
+      const overlayCandidates = extractOverlaySourceCandidates([fullname, file, ...candidates]);
+      for (const candidate of overlayCandidates) {
+        const st = overlay.stat(candidate);
+        if (st && st.type === 'file') {
+          const canonical = st.path || candidate;
+          const uriStr =
+            this.sourceUriCache.get(canonical) ?? this.deps.fs.toUri(canonical).toString();
+          return {
+            name: basenamePosix(canonical),
+            path: uriStr,
+            presentationHint: 'normal',
+          };
+        }
       }
     }
 
