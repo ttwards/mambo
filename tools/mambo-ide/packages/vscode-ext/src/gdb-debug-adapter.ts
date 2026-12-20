@@ -63,6 +63,7 @@ export interface MamboGdbDebugDeps {
     board: SupportedBoardId;
     runner: FlashRunnerId;
     swdSpeedKhz?: number;
+    elfBytes?: Uint8Array;
     onReply: (bytes: Uint8Array) => void;
     onLog?: (msg: string) => void;
   }): Promise<RspSessionHandle>;
@@ -798,6 +799,7 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
         board,
         runner,
         swdSpeedKhz,
+        elfBytes,
         onReply: (bytes) => {
           if (this.gdbProcess) {
             this.gdbProcess.remote(bytes);
@@ -1243,11 +1245,15 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
           if (!tup) continue;
           const id = miNumber(tup.id);
           if (id === undefined) continue;
-          const name =
-            miString(tup.name) ||
-            miString(tup['target-id']) ||
-            miString(tup.details) ||
-            `Thread #${id}`;
+          const rawName = miString(tup.name);
+          const rawDetails = miString(tup.details);
+          const rawTargetId = miString(tup['target-id']);
+          let name: string;
+          if (rawName && rawDetails) {
+            name = rawDetails.includes(rawName) ? rawDetails : `${rawName} (${rawDetails})`;
+          } else {
+            name = rawDetails || rawName || rawTargetId || `Thread #${id}`;
+          }
           threads.push({ id, name });
         }
         const cur = miNumber(res.results['current-thread-id']);

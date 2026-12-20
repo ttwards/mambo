@@ -1959,6 +1959,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     board: SupportedBoardId;
     runner: FlashRunnerId;
     swdSpeedKhz?: number;
+    elfBytes?: Uint8Array;
     onReply: (bytes: Uint8Array) => void;
     onLog?: (msg: string) => void;
   }): Promise<{
@@ -1971,6 +1972,37 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       opts.swdSpeedKhz !== undefined && Number.isFinite(opts.swdSpeedKhz) && opts.swdSpeedKhz > 0
         ? opts.swdSpeedKhz
         : undefined;
+    // 在拉起探针前提前提取 Zephyr RTOS 线程感知所需的 ELF 符号与 SDK offsets.h/.config（失败不影响纯裸机调试）
+    let zephyrRtos:
+      | {
+          symbols: Array<{ name: string; address: number; size: number; type?: string }>;
+          dotConfig?: string;
+          offsetsH?: string;
+        }
+      | undefined;
+    if (opts.elfBytes && opts.elfBytes.byteLength > 64) {
+      try {
+        const [elfSymbols, traceMeta] = await Promise.all([
+          this.queryElfSymbols(opts.elfBytes).catch(() => []),
+          this.getSdkTraceMetadata(opts.board).catch(() => undefined),
+        ]);
+        if (elfSymbols.some((s) => s.name === '_kernel')) {
+          zephyrRtos = {
+            symbols: elfSymbols.map((s) => ({
+              name: s.name,
+              address: s.address >>> 0,
+              size: s.size >>> 0,
+              type: s.type,
+            })),
+            dotConfig: traceMeta?.dotConfig,
+            offsetsH: traceMeta?.offsetsH,
+          };
+        }
+      } catch {
+        zephyrRtos = undefined;
+      }
+    }
+
     let closeProbe: () => Promise<void>;
     let transport;
     if (opts.runner === 'cmsis-dap') {
@@ -1999,11 +2031,12 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       board: opts.board,
       onReply: opts.onReply,
       onLog: opts.onLog,
+      zephyrRtos,
     });
     try {
       const info = await server.attach();
       opts.onLog?.(
-        `[Mambo GDB] SWD 已连接 ${info.board.id} (${info.probeName}): FPB v${info.fpbRev} (${info.fpbNumCode} 硬件断点), DWT (${info.dwtNumComp} 观察点)`
+        `[Mambo GDB] SWD 已连接 ${info.board.id} (${info.probeName}): FPB v${info.fpbRev} (${info.fpbNumCode} 硬件断点), DWT (${info.dwtNumComp} 观察点)${zephyrRtos ? ', Zephyr RTOS 多线程感知已启用' : ''}`
       );
     } catch (err) {
       await closeProbe();

@@ -48,6 +48,9 @@ export interface ZephyrKernelLayout {
   kernelThreadsOffset: number;
   threadPrioOffset: number;
   threadStateOffset: number;
+  threadCalleeSavedOffset: number;
+  threadArchModeExcReturnOffset: number | null;
+  hasFpuSharing: boolean;
   threadEntryOffset: number;
   threadNextOffset: number;
   threadNameOffset: number | null;
@@ -314,7 +317,7 @@ function resolveIrqName(irqNum: number, isrNameMap?: Record<number, string>): st
   }
 }
 
-function decodeZephyrThreadState(stateByte: number, isCurrent: boolean): string {
+export function decodeZephyrThreadState(stateByte: number, isCurrent: boolean): string {
   if (isCurrent) return 'RUNNING';
   if ((stateByte & 0x08) !== 0) return 'DEAD';
   if ((stateByte & 0x20) !== 0) return 'ABORTING';
@@ -476,6 +479,15 @@ export function resolveZephyrKernelLayout(opts: {
     threadBaseOffset +
     (offsets.get('___thread_base_t_thread_state_OFFSET') ?? (schedScalable ? 0x14 : 0x10));
 
+  const threadCalleeSavedOffset = offsets.get('___thread_t_callee_saved_OFFSET') ?? 0x40;
+  const threadArchOff = offsets.get('___thread_t_arch_OFFSET');
+  const modeExcRetOff = offsets.get('___thread_arch_t_mode_exc_return_OFFSET');
+  const threadArchModeExcReturnOffset =
+    threadArchOff !== undefined && modeExcRetOff !== undefined
+      ? threadArchOff + modeExcRetOff
+      : null;
+  const hasFpuSharing = cfg.get('CONFIG_FPU_SHARING') === 'y';
+
   const threadEntryOffset = offsets.get('___thread_t_entry_OFFSET') ?? 0x78;
 
   const parsedNameMaxLen = Number.parseInt(cfg.get('CONFIG_THREAD_MAX_NAME_LEN') ?? '', 10);
@@ -531,6 +543,9 @@ export function resolveZephyrKernelLayout(opts: {
     kernelThreadsOffset,
     threadPrioOffset,
     threadStateOffset,
+    threadCalleeSavedOffset,
+    threadArchModeExcReturnOffset,
+    hasFpuSharing,
     threadEntryOffset,
     threadNextOffset,
     threadNameOffset,

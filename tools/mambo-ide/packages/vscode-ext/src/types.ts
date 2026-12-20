@@ -179,6 +179,7 @@ export interface MamboCoreAdapter {
     board: SupportedBoardId;
     runner: FlashRunnerId;
     swdSpeedKhz?: number;
+    elfBytes?: Uint8Array;
     onReply: (bytes: Uint8Array) => void;
     onLog?: (msg: string) => void;
   }): Promise<{
