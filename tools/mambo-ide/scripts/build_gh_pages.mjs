@@ -9,6 +9,7 @@
  *     --mambo-ext-dir <dir> \
  *     --plotter-ext-dir <dir> \
  *     --assets-dir <dir> \
+ *     [--perfetto-dir <dir>] \
  *     --repo-root <dir> \
  *     --out-dir <dir>
  */
@@ -789,6 +790,96 @@ function copyAssetsTree(assetsDir, outAssetsDir) {
   }
 }
 
+function writeSdkIndex(outAssetsDir) {
+  const sdkDir = path.join(outAssetsDir, 'sdk');
+  fs.mkdirSync(sdkDir, { recursive: true });
+
+  const directories = [];
+  const variantMap = new Map();
+  const variantOrder = { standard: 0, tracing: 1 };
+
+  for (const ent of fs.readdirSync(sdkDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const dirName = ent.name;
+    const dirPath = path.join(sdkDir, dirName);
+    if (!fs.existsSync(path.join(dirPath, 'manifest.json'))) continue;
+
+    directories.push(dirName);
+    const isTracing = dirName.endsWith('-tracing');
+    const baseBoard = isTracing ? dirName.slice(0, -'-tracing'.length) : dirName;
+    const variant = isTracing ? 'tracing' : 'standard';
+    if (!variantMap.has(baseBoard)) {
+      variantMap.set(baseBoard, new Set());
+    }
+    variantMap.get(baseBoard).add(variant);
+  }
+
+  directories.sort();
+  const boards = Array.from(variantMap.keys()).sort();
+  const variants = {};
+  for (const board of boards) {
+    variants[board] = Array.from(variantMap.get(board)).sort(
+      (a, b) => (variantOrder[a] ?? 99) - (variantOrder[b] ?? 99) || a.localeCompare(b),
+    );
+  }
+
+  const index = {
+    schemaVersion: 1,
+    boards,
+    directories,
+    variants,
+  };
+  fs.writeFileSync(path.join(sdkDir, 'index.json'), JSON.stringify(index, null, 2) + '\n', 'utf8');
+  return index;
+}
+
+function copyPerfettoUiBundle(perfettoDir, outDir) {
+  const skipped = { available: false, path: null, fileCount: 0, totalBytes: 0, maxFileBytes: 0 };
+  if (!perfettoDir) return skipped;
+
+  const indexPath = path.join(perfettoDir, 'index.html');
+  if (!fs.existsSync(indexPath)) {
+    console.warn(`[build_gh_pages] WARNING: Skipping Perfetto UI (missing index.html in ${perfettoDir})`);
+    return skipped;
+  }
+
+  const targetDir = path.join(outDir, 'perfetto');
+  copyDirRecursive(perfettoDir, targetDir);
+
+  let fileCount = 0;
+  let totalBytes = 0;
+  let maxFileBytes = 0;
+
+  function walk(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        const stat = fs.statSync(full);
+        const rel = path.relative(outDir, full).split(path.sep).join('/');
+        if (stat.size >= MAX_STATIC_FILE_BYTES) {
+          throw new Error(
+            `Perfetto UI file exceeds 25 MB limit: ${rel} (${(stat.size / 1024 / 1024).toFixed(2)} MB)`,
+          );
+        }
+        fileCount++;
+        totalBytes += stat.size;
+        if (stat.size > maxFileBytes) maxFileBytes = stat.size;
+      }
+    }
+  }
+  walk(targetDir);
+
+  return {
+    available: true,
+    path: 'perfetto/index.html',
+    fileCount,
+    totalBytes,
+    maxFileBytes,
+  };
+}
+
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
@@ -902,6 +993,8 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
     },
     svd: meta.svdResult.svdPaths,
     svdMeta: meta.svdResult.svdMeta,
+    sdkIndex: 'assets/sdk/index.json',
+    perfettoUi: meta.perfettoMeta?.available ? meta.perfettoMeta.path : null,
   };
 
   const assetsManifest = {
@@ -922,6 +1015,8 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
     },
     svd: meta.svdResult.svdPaths,
     svdMeta: meta.svdResult.svdMeta,
+    sdkIndex: 'sdk/index.json',
+    perfettoUi: meta.perfettoMeta?.available ? `../${meta.perfettoMeta.path}` : null,
   };
 
   fs.writeFileSync(path.join(outDir, 'assets-manifest.json'), JSON.stringify(rootManifest, null, 2) + '\n', 'utf8');
@@ -943,7 +1038,10 @@ function verifyStaticLimits(outDir) {
         const stat = fs.statSync(full);
         const rel = path.relative(outDir, full).split(path.sep).join('/');
         const limit =
-          rel.startsWith('assets/') || rel.startsWith('toolchain/') || rel.startsWith('svd/')
+          rel.startsWith('assets/') ||
+          rel.startsWith('toolchain/') ||
+          rel.startsWith('svd/') ||
+          rel.startsWith('perfetto/')
             ? MAX_STATIC_FILE_BYTES
             : MAX_PAGES_FILE_BYTES;
         if (stat.size >= limit) {
@@ -974,6 +1072,7 @@ function main() {
   const mamboExtDir = path.resolve(args['mambo-ext-dir']);
   const plotterExtDir = path.resolve(args['plotter-ext-dir']);
   const assetsDir = path.resolve(args['assets-dir']);
+  const perfettoDir = args['perfetto-dir'] ? path.resolve(args['perfetto-dir']) : null;
   const toolchainDir = args['toolchain-dir']
     ? path.resolve(args['toolchain-dir'])
     : path.join(assetsDir, 'toolchain');
@@ -1100,14 +1199,17 @@ function main() {
   }
 
   // 6. Generate workspace seed archive, copy toolchain/sdk/pyodide assets,
-  //    mirror optional GDB Wasm assets, package per-board gzipped SVDs, and emit assets-manifest.json
+  //    write assets/sdk/index.json, mirror optional GDB Wasm & Perfetto UI assets,
+  //    package per-board gzipped SVDs, and emit assets-manifest.json
   const outAssetsDir = path.join(outDir, 'assets');
   fs.mkdirSync(outAssetsDir, { recursive: true });
   const seedMeta = buildWorkspaceSeed(repoRoot, path.join(outAssetsDir, 'workspace-seed.json.gz'));
   copyAssetsTree(assetsDir, outAssetsDir);
+  const sdkIndex = writeSdkIndex(outAssetsDir);
   const gdbMeta = copyGdbToolchainAssets(toolchainDir, outDir, outAssetsDir);
+  const perfettoMeta = copyPerfettoUiBundle(perfettoDir, outDir);
   const svdResult = packageCompressedSvds(repoRoot, outDir, outAssetsDir);
-  writeAssetsManifest(outDir, outAssetsDir, { seedMeta, gdbMeta, svdResult });
+  writeAssetsManifest(outDir, outAssetsDir, { seedMeta, gdbMeta, svdResult, perfettoMeta });
 
   // 7. Enforce <25 MB single-file limit across static assets and <100 MB across entire bundle
   verifyStaticLimits(outDir);
@@ -1115,8 +1217,13 @@ function main() {
   const svdSummary = Object.entries(svdResult.svdMeta)
     .map(([board, info]) => `${board}=${(info.size / 1024).toFixed(1)}KB`)
     .join(', ');
+  const perfettoSummary = perfettoMeta.available
+    ? `${perfettoMeta.fileCount} files (${(perfettoMeta.totalBytes / 1024 / 1024).toFixed(2)} MB)`
+    : 'skipped';
+  const sdkSummary =
+    sdkIndex.directories.length > 0 ? sdkIndex.directories.join(', ') : 'none';
   console.log(
-    `[build_gh_pages] Assembled ${outDir}: extensions=[${plotterId}, ${mamboId}], seed=${seedMeta.fileCount} files (${(seedMeta.size / 1024).toFixed(1)} KB, commit=${seedMeta.commit.slice(0, 12)}), gdb=${gdbMeta.available ? 'bundled' : 'skipped'}, svd=[${svdSummary}]`,
+    `[build_gh_pages] Assembled ${outDir}: extensions=[${plotterId}, ${mamboId}], seed=${seedMeta.fileCount} files (${(seedMeta.size / 1024).toFixed(1)} KB, commit=${seedMeta.commit.slice(0, 12)}), gdb=${gdbMeta.available ? 'bundled' : 'skipped'}, perfetto=${perfettoSummary}, sdk=[${sdkSummary}], svd=[${svdSummary}]`,
   );
 }
 

@@ -9,6 +9,7 @@
  *  2. npm: arm-none-eabi-gdb-wasm (GDB 17+ JSPI Wasm)
  *  3. VS Code Web standalone (official update.code.visualstudio.com API)
  *  4. web-serial-plotter (pinned branch HEAD via GitHub API)
+ *  5. Perfetto UI (official GitHub Release perfetto-ui.zip)
  */
 
 import { execFileSync } from 'node:child_process';
@@ -112,6 +113,7 @@ async function main() {
   const current = JSON.parse(fs.readFileSync(pinsPath, 'utf8'));
   const updated = JSON.parse(JSON.stringify(current));
   const changes = [];
+  let hasThirdPartyWasmUpdates = false;
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mambo-roll-'));
 
   try {
@@ -125,6 +127,7 @@ async function main() {
       );
       updated.llvmArm.version = latestLlvm;
       updated.llvmArm.files = files;
+      hasThirdPartyWasmUpdates = true;
       changes.push(`- \`${current.llvmArm.package}\`: \`${current.llvmArm.version}\` -> \`${latestLlvm}\``);
     }
 
@@ -139,6 +142,7 @@ async function main() {
         );
         updated.gdbWasm.version = latestGdb;
         updated.gdbWasm.files = files;
+        hasThirdPartyWasmUpdates = true;
         changes.push(`- \`${current.gdbWasm.package}\`: \`${current.gdbWasm.version}\` -> \`${latestGdb}\``);
       }
     }
@@ -171,10 +175,50 @@ async function main() {
       );
     }
 
+    // 5. Perfetto UI static release bundle (google/perfetto)
+    if (current.perfettoUi?.repo) {
+      const release = await fetchJson(
+        `https://api.github.com/repos/${current.perfettoUi.repo}/releases/latest`,
+        ghHeaders
+      );
+      const latestTag = release?.tag_name;
+      const assetName = current.perfettoUi.asset || 'perfetto-ui.zip';
+      if (latestTag && latestTag !== current.perfettoUi.version) {
+        const assets = Array.isArray(release.assets) ? release.assets : [];
+        const asset = assets.find((a) => a && a.name === assetName);
+        if (!asset?.browser_download_url) {
+          throw new Error(
+            `Perfetto release ${latestTag} (${current.perfettoUi.repo}) missing expected asset "${assetName}"`
+          );
+        }
+        const zipDest = path.join(tmpRoot, assetName);
+        execFileSync('curl', [
+          '-fsSL',
+          '--retry',
+          '3',
+          '-H',
+          'User-Agent: mambo-upstream-roller',
+          '-o',
+          zipDest,
+          asset.browser_download_url,
+        ]);
+        const sha256 = sha256File(zipDest);
+        updated.perfettoUi.version = latestTag;
+        updated.perfettoUi.url = asset.browser_download_url;
+        updated.perfettoUi.sha256 = sha256;
+        changes.push(
+          `- \`perfetto-ui\` (\`${current.perfettoUi.repo}\`): \`${current.perfettoUi.version}\` -> \`${latestTag}\``
+        );
+      }
+    }
+
     if (changes.length === 0) {
       console.log('[check_upstream_updates] All upstream pins are already up to date.');
     } else {
-      console.log('[check_upstream_updates] Detected upstream updates:\n' + changes.join('\n'));
+      console.log(
+        `[check_upstream_updates] Detected upstream updates (has_third_party_wasm_updates=${hasThirdPartyWasmUpdates}):\n` +
+          changes.join('\n')
+      );
       if (write) {
         fs.writeFileSync(pinsPath, JSON.stringify(updated, null, 2) + '\n', 'utf8');
         console.log(`[check_upstream_updates] Updated ${pinsPath}`);
@@ -188,7 +232,8 @@ async function main() {
     if (process.env.GITHUB_OUTPUT) {
       fs.appendFileSync(
         process.env.GITHUB_OUTPUT,
-        `has_updates=${changes.length > 0 ? 'true' : 'false'}\n`
+        `has_updates=${changes.length > 0 ? 'true' : 'false'}\n` +
+          `has_third_party_wasm_updates=${hasThirdPartyWasmUpdates ? 'true' : 'false'}\n`
       );
     }
   } finally {

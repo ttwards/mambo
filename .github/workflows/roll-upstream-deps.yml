@@ -74,12 +74,13 @@ jobs:
           fi
           npm run build
 
-      - name: Gate 2 - Fetch verified upstream LLVM + GDB Wasm & run M4/M7/LLD smoke test
+      - name: Gate 2 - Fetch verified upstream LLVM + GDB Wasm + Perfetto UI & run smoke test
         if: steps.check.outputs.has_updates == 'true'
         run: |
           node mambo/tools/mambo-ide/scripts/fetch_upstream_toolchains.mjs \
             --pins "${{ github.workspace }}/mambo/tools/mambo-ide/upstream-pins.json" \
             --out-dir "${{ runner.temp }}/assets/toolchain" \
+            --perfetto-out-dir "${{ runner.temp }}/perfetto-ui" \
             --smoke-test
 
       - name: Gate 3 - Run full unit test suite (including live GDB 17 JSPI integration test)
@@ -110,6 +111,7 @@ jobs:
             --mambo-ext-dir "${{ github.workspace }}/mambo/tools/mambo-ide/packages/vscode-ext" \
             --plotter-ext-dir "${{ github.workspace }}/web-serial-plotter/packages/vscode-ext" \
             --assets-dir "${{ runner.temp }}/assets" \
+            --perfetto-dir "${{ runner.temp }}/perfetto-ui" \
             --repo-root "${{ github.workspace }}/mambo" \
             --out-dir "${{ runner.temp }}/pages-dist"
 
@@ -119,6 +121,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_merge || true }}
+          HAS_THIRD_PARTY_WASM_UPDATES: ${{ steps.check.outputs.has_third_party_wasm_updates }}
         run: |
           base_branch="${{ github.ref_name }}"
           roll_branch="chore/roll-upstream-pins-${base_branch//\//-}"
@@ -145,10 +148,18 @@ jobs:
           - Clean supply-chain provenance check
           - Full extension build (\`@mambo/core\`, \`mambo-vscode\`, \`@mambo/cli\`)
           - Upstream SHA-256 verification + Cortex-M4F/M7DP compile + \`ld.lld\` + \`llvm-objcopy\` + \`llvm-size\` smoke test
+          - Upstream Perfetto UI SHA-256 verification, \`trace_processor.wasm\` validation, and <25 MB static limit check
           - Full unit test suite (including live \`arm-none-eabi-gdb-wasm\` JSPI test)
-          - Full \`vscode-web\` + \`web-serial-plotter\` + \`build_gh_pages.mjs\` static bundle assembly
+          - Full \`vscode-web\` + \`web-serial-plotter\` + same-origin \`/perfetto/\` + \`build_gh_pages.mjs\` static bundle assembly
           EOF
           )"
+
+          if [ "${HAS_THIRD_PARTY_WASM_UPDATES}" = "true" ]; then
+            pr_body="$(printf '%s\n%s\n\n%s' \
+              '> [!IMPORTANT]' \
+              '> 本次滚动包含第三方社区 Wasm 工具链（alpha）更新，全部编译/调试/打包门禁已通过，按安全策略暂不自动合并，请审阅上游 release notes 后手动合并。' \
+              "${pr_body}")"
+          fi
 
           existing_pr="$(gh pr list --repo "${{ github.repository }}" --head "${roll_branch}" --base "${base_branch}" --state open --json number --jq '.[0].number // empty')"
           if [ -n "${existing_pr}" ]; then
@@ -160,7 +171,9 @@ jobs:
           fi
           echo "Rolling PR #${pr_num} ready."
 
-          if [ "${AUTO_MERGE}" = "true" ]; then
+          if [ "${HAS_THIRD_PARTY_WASM_UPDATES}" = "true" ]; then
+            echo "Third-party alpha Wasm toolchain update detected; skipping auto-merge pending maintainer review."
+          elif [ "${AUTO_MERGE}" = "true" ]; then
             if ! gh pr merge "${pr_num}" --repo "${{ github.repository }}" --squash --delete-branch; then
               gh pr merge "${pr_num}" --repo "${{ github.repository }}" --auto --squash --delete-branch || true
             fi
