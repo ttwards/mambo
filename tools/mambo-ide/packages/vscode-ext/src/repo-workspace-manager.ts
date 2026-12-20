@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * 开放式多仓库工作区管理器（无框架拓扑限制）
+ *
+ * 支持：
+ * - 独立兵种仓（T2 Application 拓扑）、Fork Mambo 仓、任意多模块驱动仓；
+ * - 零后端直连 GitHub REST API（公开仓 raw 免限流 + 私有仓 SecretStorage PAT）；
+ * - 解析 `west.yml`（remotes / projects / self.west-commands）并与当前预编译 SDK 版本比对；
+ * - 按最长 `mountPrefix` 自动路由 `git status` / `git diff` / `gh pr create` 并剥离路径前缀。
+ */
+
+import type { MamboFsProvider } from './mambo-fs-provider';
+import type { SdkMetadataSnapshot } from './types';
+
+export interface ParsedWestRemote {
+  name: string;
+  urlBase: string;
+}
+
+export interface ParsedWestProject {
+  name: string;
+  remote?: string;
+  url?: string;
+  revision?: string;
+  path?: string;
+  importFlag?: boolean;
+}
+
+export interface ParsedWestManifest {
+  selfWestCommands?: string;
+  selfPath?: string;
+  remotes: ParsedWestRemote[];
+  projects: ParsedWestProject[];
+}
+
+export interface MountedRepoInfo {
+  id: string;
+  repo: string;
+  ref: string;
+  mountPrefix: string;
+  defaultBranch: string;
+  isPrivate: boolean;
+  fileCount: number;
+  westManifest?: ParsedWestManifest;
+  source: 'github' | 'local-folder' | 'seed';
+}
+
+export interface ImportRepoOptions {
+  repoSpec: string;
+  ref?: string;
+  mountPrefix?: string;
+  token?: string;
+  fs: MamboFsProvider;
+  onProgress?: (msg: string) => void;
+  maxFiles?: number;
+}
+
+export interface ImportRepoResult {
+  ok: boolean;
+  info?: MountedRepoInfo;
+  detectedApps: string[];
+  message: string;
+  needsAuth?: boolean;
+}
+
+export interface SdkRevisionComparison {
+  aligned: boolean;
+  notes: string[];
+  mamboMismatch?: { expected: string; actual: string | null };
+  zephyrMismatch?: { expected: string; actual: string | null };
+}
+
+export interface RepoDirtyRoute {
+  repo: string;
+  baseBranch: string;
+  mountPrefix: string;
+  files: Array<{ workspacePath: string; repoRelativePath: string; status: 'added' | 'modified' | 'deleted' }>;
+}
+
+const SKIP_SEGMENTS = new Set(['.git', 'node_modules', 'build', 'dist', '__pycache__']);
+const MAX_SINGLE_FILE_BYTES = 1024 * 1024;
+const BINARY_EXT_RE = /\.(png|jpe?g|gif|webp|ico|bmp|pdf|zip|tar|gz|xz|7z|wasm|elf|bin|hex|a|o|obj|pyc|so|dll|exe|mp4|wav|ttf|woff2?)$/i;
+
+export function parseRepoSpec(
+  rawSpec: string,
+  explicitRef?: string
+): { owner: string; name: string; repo: string; ref?: string } | null {
+  const trimmed = rawSpec.trim();
+  if (!trimmed) return null;
+
+  // https://github.com/owner/repo(.git)?(/tree/ref)?
+  const urlMatch = trimmed.match(
+    /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s#?]+?)(?:\.git)?(?:\/tree\/([^/\s#?]+))?\/?$/i
+  );
+  if (urlMatch) {
+    const owner = urlMatch[1];
+    const name = urlMatch[2];
+    return {
+      owner,
+      name,
+      repo: `${owner}/${name}`,
+      ref: explicitRef?.trim() || urlMatch[3] || undefined,
+    };
+  }
+
+  // owner/repo(@ref)?
+  const shortMatch = trimmed.match(/^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?(?:@([^\s]+))?$/);
+  if (shortMatch) {
+    const owner = shortMatch[1];
+    const name = shortMatch[2];
+    return {
+      owner,
+      name,
+      repo: `${owner}/${name}`,
+      ref: explicitRef?.trim() || shortMatch[3] || undefined,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 轻量解析 Zephyr `west.yml`（不引入重型 YAML 依赖，覆盖最常见的 manifest 结构）。
+ */
+export function parseWestYml(yamlText: string): ParsedWestManifest {
+  const remotes: ParsedWestRemote[] = [];
+  const projects: ParsedWestProject[] = [];
+  let selfWestCommands: string | undefined;
+  let selfPath: string | undefined;
+
+  const lines = yamlText.replace(/\r\n/g, '\n').split('\n');
+  let section: 'none' | 'self' | 'remotes' | 'projects' = 'none';
+  let sectionIndent = -1;
+  let currentRemote: ParsedWestRemote | null = null;
+  let currentProject: ParsedWestProject | null = null;
+
+  const flushRemote = () => {
+    if (currentRemote && currentRemote.name) {
+      remotes.push(currentRemote);
+    }
+    currentRemote = null;
+  };
+  const flushProject = () => {
+    if (currentProject && currentProject.name) {
+      projects.push(currentProject);
+    }
+    currentProject = null;
+  };
+
+  for (const rawLine of lines) {
+    const withoutComment = rawLine.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+    if (!withoutComment.trim()) continue;
+    const indent = withoutComment.search(/\S/);
+    const trimmed = withoutComment.trim();
+
+    if (/^self\s*:/.test(trimmed)) {
+      flushRemote();
+      flushProject();
+      section = 'self';
+      sectionIndent = indent;
+      continue;
+    }
+    if (/^remotes\s*:/.test(trimmed)) {
+      flushRemote();
+      flushProject();
+      section = 'remotes';
+      sectionIndent = indent;
+      continue;
+    }
+    if (/^projects\s*:/.test(trimmed)) {
+      flushRemote();
+      flushProject();
+      section = 'projects';
+      sectionIndent = indent;
+      continue;
+    }
+    if (indent <= sectionIndent && !trimmed.startsWith('-')) {
+      flushRemote();
+      flushProject();
+      section = 'none';
+      sectionIndent = -1;
+      continue;
+    }
+
+    const unquote = (v: string) => v.trim().replace(/^['"]|['"]$/g, '');
+
+    if (section === 'self') {
+      const mCmd = trimmed.match(/^west-commands\s*:\s*(.+)$/);
+      if (mCmd) selfWestCommands = unquote(mCmd[1]);
+      const mPath = trimmed.match(/^path\s*:\s*(.+)$/);
+      if (mPath) selfPath = unquote(mPath[1]);
+      continue;
+    }
+
+    if (section === 'remotes') {
+      const mStart = trimmed.match(/^-\s*name\s*:\s*(.+)$/);
+      if (mStart) {
+        flushRemote();
+        currentRemote = { name: unquote(mStart[1]), urlBase: '' };
+        continue;
+      }
+      if (currentRemote) {
+        const mUrl = trimmed.match(/^url-base\s*:\s*(.+)$/);
+        if (mUrl) currentRemote.urlBase = unquote(mUrl[1]);
+      }
+      continue;
+    }
+
+    if (section === 'projects') {
+      const mStart = trimmed.match(/^-\s*name\s*:\s*(.+)$/);
+      if (mStart) {
+        flushProject();
+        currentProject = { name: unquote(mStart[1]) };
+        continue;
+      }
+      if (currentProject) {
+        const mRemote = trimmed.match(/^remote\s*:\s*(.+)$/);
+        if (mRemote) currentProject.remote = unquote(mRemote[1]);
+        const mUrl = trimmed.match(/^url\s*:\s*(.+)$/);
+        if (mUrl) currentProject.url = unquote(mUrl[1]);
+        const mRev = trimmed.match(/^revision\s*:\s*(.+)$/);
+        if (mRev) currentProject.revision = unquote(mRev[1]);
+        const mPath = trimmed.match(/^path\s*:\s*(.+)$/);
+        if (mPath) currentProject.path = unquote(mPath[1]);
+        const mImport = trimmed.match(/^import\s*:\s*(true|false)?$/);
+        if (mImport) currentProject.importFlag = mImport[1] !== 'false';
+      }
+    }
+  }
+  flushRemote();
+  flushProject();
+
+  return { selfWestCommands, selfPath, remotes, projects };
+}
+
+export function resolveProjectGitHubUrl(
+  project: ParsedWestProject,
+  remotes: readonly ParsedWestRemote[]
+): string | null {
+  if (project.url) return project.url;
+  const remote = remotes.find((r) => r.name === project.remote);
+  if (remote && remote.urlBase) {
+    return `${remote.urlBase.replace(/\/+$/, '')}/${project.name}`;
+  }
+  return null;
+}
+
+export function compareWestManifestWithSdk(
+  manifest: ParsedWestManifest | undefined,
+  sdkMeta: SdkMetadataSnapshot | undefined
+): SdkRevisionComparison {
+  if (!manifest || !sdkMeta) {
+    return { aligned: true, notes: [] };
+  }
+  const notes: string[] = [];
+  let mamboMismatch: SdkRevisionComparison['mamboMismatch'];
+  let zephyrMismatch: SdkRevisionComparison['zephyrMismatch'];
+
+  const sameCommit = (expected: string, actual: string | null | undefined): boolean => {
+    if (!actual) return false;
+    const e = expected.toLowerCase();
+    const a = actual.toLowerCase();
+    return a === e || a.startsWith(e) || e.startsWith(a);
+  };
+
+  for (const proj of manifest.projects) {
+    const rev = proj.revision?.trim();
+    if (!rev) continue;
+    const lower = proj.name.toLowerCase();
+    if (lower === 'mambo' && sdkMeta.mamboCommit && !sameCommit(rev, sdkMeta.mamboCommit)) {
+      mamboMismatch = { expected: rev, actual: sdkMeta.mamboCommit };
+      notes.push(
+        `[版本差异] west.yml 指定 mambo=${rev.slice(0, 12)}，当前预编译 SDK 基于 ${sdkMeta.mamboCommit.slice(0, 12)}（可执行 \`west update --project mambo\` 拉取覆盖源码）。`
+      );
+    }
+    if (lower === 'zephyr' && sdkMeta.zephyrCommit && !sameCommit(rev, sdkMeta.zephyrCommit)) {
+      zephyrMismatch = { expected: rev, actual: sdkMeta.zephyrCommit };
+      notes.push(
+        `[版本差异] west.yml 指定 zephyr=${rev.slice(0, 12)}，当前预编译 SDK 基于 ${sdkMeta.zephyrCommit.slice(0, 12)}。`
+      );
+    }
+  }
+
+  return {
+    aligned: notes.length === 0,
+    notes,
+    mamboMismatch,
+    zephyrMismatch,
+  };
+}
+
+function shouldSkipPath(repoPath: string): boolean {
+  const parts = repoPath.replace(/\\/g, '/').split('/');
+  if (parts.some((p) => SKIP_SEGMENTS.has(p))) return true;
+  if (BINARY_EXT_RE.test(repoPath)) return true;
+  return false;
+}
+
+function decodeGitHubBase64(b64: string): string {
+  const clean = b64.replace(/\s+/g, '');
+  if (typeof globalThis.atob === 'function') {
+    const bin = globalThis.atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+  return Buffer.from(clean, 'base64').toString('utf8');
+}
+
+/**
+ * 零后端直调 GitHub API 拉取任意公开或私有仓库并挂载到 `mambo-fs:`
+ */
+export async function importGitHubRepo(options: ImportRepoOptions): Promise<ImportRepoResult> {
+  const parsed = parseRepoSpec(options.repoSpec, options.ref);
+  if (!parsed) {
+    return {
+      ok: false,
+      detectedApps: [],
+      message: `无法解析仓库地址: ${options.repoSpec}（支持 owner/repo、owner/repo@ref 或 https://github.com/owner/repo）`,
+    };
+  }
+
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+
+  const repoApiUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.name}`;
+  const repoResp = await fetch(repoApiUrl, { headers });
+  if (repoResp.status === 401 || repoResp.status === 404) {
+    if (!options.token) {
+      return {
+        ok: false,
+        detectedApps: [],
+        needsAuth: true,
+        message: `无法访问仓库 ${parsed.repo} (HTTP ${repoResp.status})。若是实验室私有仓库，请先运行 \`gh auth login\` 将 Fine-grained PAT 加密存入浏览器 SecretStorage 后重试。`,
+      };
+    }
+    return {
+      ok: false,
+      detectedApps: [],
+      message: `访问仓库 ${parsed.repo} 失败: HTTP ${repoResp.status}（请检查仓库名或 PAT 权限）`,
+    };
+  }
+  if (!repoResp.ok) {
+    return {
+      ok: false,
+      detectedApps: [],
+      message: `读取仓库元数据失败: HTTP ${repoResp.status}`,
+    };
+  }
+
+  const repoMeta = (await repoResp.json()) as {
+    default_branch?: string;
+    private?: boolean;
+    full_name?: string;
+  };
+  const defaultBranch = repoMeta.default_branch || 'main';
+  const targetRef = parsed.ref || defaultBranch;
+  const isPrivate = Boolean(repoMeta.private);
+
+  const treeUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.name}/git/trees/${encodeURIComponent(targetRef)}?recursive=1`;
+  const treeResp = await fetch(treeUrl, { headers });
+  if (!treeResp.ok) {
+    return {
+      ok: false,
+      detectedApps: [],
+      message: `读取文件树 (${targetRef}) 失败: HTTP ${treeResp.status}`,
+    };
+  }
+  const treeData = (await treeResp.json()) as {
+    tree?: Array<{ path: string; type: string; size?: number; sha?: string }>;
+    truncated?: boolean;
+  };
+
+  const blobs = (treeData.tree ?? []).filter(
+    (entry) =>
+      entry.type === 'blob' &&
+      !shouldSkipPath(entry.path) &&
+      (entry.size === undefined || entry.size <= MAX_SINGLE_FILE_BYTES)
+  );
+  const maxFiles = options.maxFiles ?? 400;
+  const selectedBlobs = blobs.slice(0, maxFiles);
+  if (blobs.length > maxFiles) {
+    options.onProgress?.(`[west import] 仓库包含 ${blobs.length} 个文本文件，本次截取前 ${maxFiles} 个关键源码。`);
+  }
+
+  const mountPrefix = (options.mountPrefix ?? `apps/${parsed.name}`)
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+
+  const fetchedEntries: Record<string, string> = {};
+  const batchSize = 12;
+  let loadedCount = 0;
+
+  for (let i = 0; i < selectedBlobs.length; i += batchSize) {
+    const batch = selectedBlobs.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (blob) => {
+        try {
+          let content: string | null = null;
+          if (!isPrivate) {
+            const rawUrl = `https://raw.githubusercontent.com/${parsed.owner}/${parsed.name}/${encodeURIComponent(targetRef)}/${blob.path
+              .split('/')
+              .map(encodeURIComponent)
+              .join('/')}`;
+            const rawResp = await fetch(rawUrl);
+            if (rawResp.ok) {
+              content = await rawResp.text();
+            }
+          }
+          if (content === null && options.token) {
+            const contentUrl = `https://api.github.com/repos/${parsed.owner}/${parsed.name}/contents/${blob.path
+              .split('/')
+              .map(encodeURIComponent)
+              .join('/')}?ref=${encodeURIComponent(targetRef)}`;
+            const cResp = await fetch(contentUrl, { headers });
+            if (cResp.ok) {
+              const cJson = (await cResp.json()) as { content?: string; encoding?: string };
+              if (cJson.content && cJson.encoding === 'base64') {
+                content = decodeGitHubBase64(cJson.content);
+              }
+            }
+          }
+          if (content !== null) {
+            const destPath = mountPrefix ? `${mountPrefix}/${blob.path}` : blob.path;
+            fetchedEntries[destPath] = content;
+            loadedCount++;
+          }
+        } catch {
+          // 跳过单个瞬时失败文件，尽量保留完整仓
+        }
+      })
+    );
+  }
+
+  await options.fs.writeReadonlyReferenceFiles(fetchedEntries);
+
+  const westYmlKey = mountPrefix ? `${mountPrefix}/west.yml` : 'west.yml';
+  const westManifest = fetchedEntries[westYmlKey] ? parseWestYml(fetchedEntries[westYmlKey]) : undefined;
+
+  // 检测新挂载目录下的所有可编译 App
+  const detectedApps: string[] = [];
+  for (const [p, text] of Object.entries(fetchedEntries)) {
+    if (p !== 'CMakeLists.txt' && !p.endsWith('/CMakeLists.txt')) continue;
+    const looksLikeApp =
+      /find_package\s*\(\s*Zephyr/i.test(text) ||
+      /\bproject\s*\(/i.test(text) ||
+      /target_sources\s*\(\s*app\b/i.test(text);
+    if (!looksLikeApp) continue;
+    const dir = p === 'CMakeLists.txt' ? '.' : p.slice(0, -'/CMakeLists.txt'.length);
+    detectedApps.push(dir);
+  }
+  detectedApps.sort();
+
+  const info: MountedRepoInfo = {
+    id: `${parsed.repo}@${targetRef}`,
+    repo: repoMeta.full_name || parsed.repo,
+    ref: targetRef,
+    mountPrefix,
+    defaultBranch,
+    isPrivate,
+    fileCount: loadedCount,
+    westManifest,
+    source: 'github',
+  };
+
+  return {
+    ok: true,
+    info,
+    detectedApps,
+    message: `已导入 ${info.repo}@${targetRef} -> /${mountPrefix || ''} (${loadedCount} 个文件, 发现 ${detectedApps.length} 个应用)`,
+  };
+}
+
+export class RepoWorkspaceManager {
+  private readonly mounted = new Map<string, MountedRepoInfo>();
+
+  registerRepo(info: MountedRepoInfo): void {
+    this.mounted.set(info.mountPrefix || '.', info);
+  }
+
+  getMountedRepos(): MountedRepoInfo[] {
+    return Array.from(this.mounted.values()).sort((a, b) => a.mountPrefix.localeCompare(b.mountPrefix));
+  }
+
+  findRepoForPath(workspacePath: string): MountedRepoInfo | undefined {
+    const norm = workspacePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    let best: MountedRepoInfo | undefined;
+    for (const info of this.mounted.values()) {
+      const p = info.mountPrefix;
+      if (!p) {
+        if (!best) best = info;
+        continue;
+      }
+      if (norm === p || norm.startsWith(`${p}/`)) {
+        if (!best || p.length > best.mountPrefix.length) {
+          best = info;
+        }
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 按最长 `mountPrefix` 将脏文件分组到各自对应的仓库，并剥离前缀用于直提 PR。
+   */
+  resolveRepoForDirtyFiles(
+    dirtyFiles: Array<{ path: string; status: 'added' | 'modified' | 'deleted' }>,
+    fallbackRepo: string,
+    fallbackBase = 'master',
+    preferredApp?: string
+  ): RepoDirtyRoute[] {
+    const groups = new Map<string, RepoDirtyRoute>();
+    const preferredRepo = preferredApp ? this.findRepoForPath(preferredApp) : undefined;
+
+    for (const item of dirtyFiles) {
+      const matched = this.findRepoForPath(item.path) ?? preferredRepo;
+      const repo = matched?.repo || fallbackRepo;
+      const baseBranch = matched?.defaultBranch || fallbackBase;
+      const mountPrefix = matched?.mountPrefix ?? '';
+      const repoRelativePath =
+        mountPrefix && item.path.startsWith(`${mountPrefix}/`)
+          ? item.path.slice(mountPrefix.length + 1)
+          : item.path;
+
+      const key = `${repo}::${mountPrefix}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { repo, baseBranch, mountPrefix, files: [] };
+        groups.set(key, group);
+      }
+      group.files.push({
+        workspacePath: item.path,
+        repoRelativePath,
+        status: item.status,
+      });
+    }
+
+    return Array.from(groups.values());
+  }
+
+  /**
+   * 将自定义 `west-commands.yml` 映射到仓库中的 Python 脚本路径（便于 `west which` 与按需 Pyodide 执行）。
+   */
+  parseWestCommandsYml(yamlText: string): Array<{ name: string; file: string; className?: string; help?: string }> {
+    const out: Array<{ name: string; file: string; className?: string; help?: string }> = [];
+    const lines = yamlText.replace(/\r\n/g, '\n').split('\n');
+    let curFile = '';
+    let curItem: { name: string; file: string; className?: string; help?: string } | null = null;
+    const flush = () => {
+      if (curItem && curItem.name && curItem.file) out.push(curItem);
+      curItem = null;
+    };
+    const unquote = (s: string) => s.trim().replace(/^['"]|['"]$/g, '');
+    for (const raw of lines) {
+      const line = raw.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+      if (!line.trim()) continue;
+      const t = line.trim();
+      const mFile = t.match(/^(?:-\s*)?file\s*:\s*(.+)$/);
+      if (mFile) {
+        flush();
+        curFile = unquote(mFile[1]);
+        continue;
+      }
+      const mName = t.match(/^-\s*name\s*:\s*(.+)$/);
+      if (mName) {
+        flush();
+        curItem = { name: unquote(mName[1]), file: curFile };
+        continue;
+      }
+      if (curItem) {
+        const mCls = t.match(/^class\s*:\s*(.+)$/);
+        if (mCls) curItem.className = unquote(mCls[1]);
+        const mHelp = t.match(/^help\s*:\s*(.+)$/);
+        if (mHelp) curItem.help = unquote(mHelp[1]);
+      }
+    }
+    flush();
+    return out;
+  }
+}

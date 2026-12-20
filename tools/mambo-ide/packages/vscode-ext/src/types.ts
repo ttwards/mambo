@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+
+export type SupportedBoardId = 'robomaster_board_c' | 'dm_mc02' | 'robomaster_board_a';
+
+export type FlashRunnerId = 'stlink' | 'cmsis-dap' | 'dfu';
+
+export type HardwareAuthMode = 'prompt' | 'session_trust';
+
+export type SafetyLevel = 0 | 1 | 2;
+
+export interface DeepLinkParams {
+  app?: string;
+  board?: SupportedBoardId;
+  repo?: string;
+  ref?: string;
+}
+
+export interface BuildOptions {
+  app: string;
+  board: SupportedBoardId;
+  pristine?: boolean;
+  verbose?: boolean;
+  dryRun?: boolean;
+  extraOverlay?: string;
+  extraConf?: string;
+  externalRepoInfo?: { repo: string; ref?: string; mountPrefix?: string };
+  onLog?: (line: string) => void;
+}
+
+export interface SdkMetadataSnapshot {
+  board: SupportedBoardId;
+  fullName?: string;
+  mcu?: string;
+  mamboCommit?: string | null;
+  zephyrCommit?: string | null;
+  tier1Archives: string[];
+  sourceCount: number;
+  pythonFileCount: number;
+  prewarmedObjectCount: number;
+  linkerScript: string;
+  linkerFlags: string[];
+  baselineConfig?: {
+    dotConfig: string;
+    zephyrDts: string;
+    autoconfH: string;
+    devicetreeGeneratedH: string;
+  };
+}
+
+export interface BuildArtifactResult {
+  success: boolean;
+  board: SupportedBoardId;
+  app: string;
+  elfBytes?: Uint8Array;
+  binBytes?: Uint8Array;
+  elfPath?: string;
+  binPath?: string;
+  durationMs: number;
+  flashUsedBytes?: number;
+  flashTotalBytes?: number;
+  sramUsedBytes?: number;
+  sramTotalBytes?: number;
+  diagnostics: Array<{
+    file: string;
+    line: number;
+    column: number;
+    severity: 'error' | 'warning' | 'info';
+    message: string;
+    stage?: string;
+  }>;
+  stdout: string;
+}
+
+export interface FlashResult {
+  success: boolean;
+  runner: FlashRunnerId;
+  board: SupportedBoardId;
+  bytesWritten: number;
+  verified: boolean;
+  resetIssued: boolean;
+  durationMs: number;
+  message: string;
+  troubleshooting?: string[];
+}
+
+export interface ElfSymbolEntry {
+  name: string;
+  address: number;
+  addressHex: string;
+  size: number;
+  section: string;
+  type?: 'function' | 'object' | 'other';
+}
+
+export interface TargetFaultSnapshot {
+  cfsr?: number;
+  hfsr?: number;
+  dfsr?: number;
+  afsr?: number;
+  mmfar?: number;
+  bfar?: number;
+  pc?: number;
+  lr?: number;
+  sp?: number;
+  psr?: number;
+  source: 'swd' | 'rtt-log' | 'mock';
+  rawText?: string;
+}
+
+export interface SerialPlotterExtensionApi {
+  suspendHardwareProbe(): Promise<void>;
+  resumeHardwareProbe(): Promise<void>;
+  loadElf(elfBytes: Uint8Array, fileName?: string): Promise<void>;
+  openSession?(options?: { mode?: 'rtt' | 'serial' | 'swd'; board?: string; baudRate?: number }): Promise<unknown>;
+  configureMathViews?(config: Record<string, unknown>): Promise<unknown>;
+  getChannelStats?(channels?: string[]): Promise<unknown>;
+  getFftReport?(channel: string, options?: Record<string, unknown>): Promise<unknown>;
+  getStatus?(): Promise<{ connected: boolean; mode?: string; probeLocked?: boolean; elfLoaded?: string }>;
+}
+
+export interface MamboCoreAdapter {
+  buildFirmware?(options: BuildOptions, fsFiles: Map<string, string>): Promise<BuildArtifactResult>;
+  flashFirmware?(options: {
+    board: SupportedBoardId;
+    runner: FlashRunnerId;
+    binBytes?: Uint8Array;
+    elfBytes?: Uint8Array;
+    verify?: boolean;
+    reset?: boolean;
+    onProgress?: (line: string) => void;
+  }): Promise<FlashResult>;
+  syntaxCheckFile?(filePath: string, content: string, board: SupportedBoardId): Promise<
+    Array<{
+      file: string;
+      line: number;
+      column: number;
+      severity: 'error' | 'warning' | 'info';
+      message: string;
+    }>
+  >;
+  queryElfSymbols?(elfBytes: Uint8Array, filter?: string): Promise<ElfSymbolEntry[]>;
+  runBinutil?(
+    tool: string,
+    args: string[],
+    extraFiles?: Record<string, Uint8Array>
+  ): Promise<{
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+    outputFiles: Record<string, Uint8Array>;
+  }>;
+  readSwdSymbol?(address: number, size: number, type?: string, runner?: FlashRunnerId): Promise<unknown>;
+  writeSwdSymbol?(address: number, value: number | string, type?: string, runner?: FlashRunnerId): Promise<unknown>;
+  readFaultRegisters?(runner?: FlashRunnerId): Promise<TargetFaultSnapshot>;
+  controlTarget?(action: 'reset' | 'halt' | 'resume', runner?: FlashRunnerId): Promise<void>;
+  targetIo?(action: 'read' | 'write', payload?: string, elfBytes?: Uint8Array): Promise<{ output: string }>;
+  getSdkMetadata?(board: SupportedBoardId): Promise<SdkMetadataSnapshot>;
+}
+
+export interface BoardMetadata {
+  id: SupportedBoardId;
+  displayName: string;
+  mcu: string;
+  flashBytes: number;
+  sramBytes: number;
+  defaultRunner: FlashRunnerId;
+}
+
+export const SUPPORTED_BOARDS: Record<SupportedBoardId, BoardMetadata> = {
+  robomaster_board_c: {
+    id: 'robomaster_board_c',
+    displayName: 'DJI RoboMaster Board C (STM32F407IG)',
+    mcu: 'STM32F407IGH6',
+    flashBytes: 1024 * 1024,
+    sramBytes: 128 * 1024,
+    defaultRunner: 'stlink',
+  },
+  dm_mc02: {
+    id: 'dm_mc02',
+    displayName: 'Damiao DM-MC02 (STM32H723VG)',
+    mcu: 'STM32H723VGT6',
+    flashBytes: 1024 * 1024,
+    sramBytes: 320 * 1024,
+    defaultRunner: 'cmsis-dap',
+  },
+  robomaster_board_a: {
+    id: 'robomaster_board_a',
+    displayName: 'DJI RoboMaster Board A (STM32F427II)',
+    mcu: 'STM32F427IIH6',
+    flashBytes: 2048 * 1024,
+    sramBytes: 192 * 1024,
+    defaultRunner: 'stlink',
+  },
+};
+
+export interface SidebarBuildState {
+  app: string;
+  board: SupportedBoardId;
+  runner: FlashRunnerId;
+  pristine: boolean;
+  verbose: boolean;
+  extraOverlay: string;
+  extraConf: string;
+  authMode: HardwareAuthMode;
+  apps: string[];
+  workspaceMode: 'memory' | 'indexeddb' | 'local-folder';
+  dirtyCount: number;
+  mountedRepos?: Array<{ repo: string; ref: string; mountPrefix: string }>;
+}

@@ -1,0 +1,1172 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Default @mambo/core adapter wired automatically by mambo-vscode on activation.
+ * Resolves all toolchain/SDK assets relative to the same-origin site root so both
+ * localhost testing and GitHub Pages subpath deployments work cleanly.
+ */
+
+import * as vscode from 'vscode';
+import {
+  BOARD_SPECS,
+  MamboCompilerPipeline,
+  ObjectCache,
+  PyodideConfigScheduler,
+  WebUsbStLinkDriver,
+  WebHidCmsisDapDriver,
+  createWasiLlvmApplication,
+  decodeMsdkContainer,
+  fetchGzipAndValidate,
+  fetchGzipJson,
+  fetchGzipWasmModule,
+  fileTreeToFlatMap,
+  flatMapToFileTree,
+  parseCMakeLists,
+  parseCompilerDiagnostics,
+  parseDotConfig,
+  requestCmsisDapHidDevice,
+  requestStLinkUsbDevice,
+  textDecoder,
+  textEncoder,
+  validateFirmwareImage,
+  type DownloadProgressCallback,
+  type PipelineBoardManifest,
+  type PipelineToolchainRunner,
+  type ToolchainExecResult,
+  type VirtualFileTree,
+} from '../../core/src/index.ts';
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function makeProgressReporter(
+  label: string,
+  onLog?: (line: string) => void
+): DownloadProgressCallback {
+  let lastPct = -10;
+  let lastMb = -2;
+  return (loaded, total) => {
+    const mb = loaded / (1024 * 1024);
+    if (total && total > 0) {
+      const pct = Math.min(100, Math.round((loaded / total) * 100));
+      if (pct - lastPct >= 20 || pct === 100) {
+        lastPct = pct;
+        onLog?.(`[download] ${label}: ${pct}% (${formatBytesMb(loaded)} / ${formatBytesMb(total)})`);
+      }
+    } else if (mb - lastMb >= 2) {
+      lastMb = mb;
+      onLog?.(`[download] ${label}: ${formatBytesMb(loaded)}`);
+    }
+  };
+}
+
+async function runWithNotificationProgress<T>(
+  title: string,
+  task: (report: (message: string, increment?: number) => void) => Promise<T>
+): Promise<T> {
+  const win = vscode.window as unknown as {
+    withProgress?: <R>(
+      options: { location: number; title: string; cancellable?: boolean },
+      cb: (progress: { report(v: { message?: string; increment?: number }): void }) => Promise<R>
+    ) => PromiseLike<R>;
+  };
+  const loc = (vscode as { ProgressLocation?: { Notification?: number } }).ProgressLocation?.Notification ?? 15;
+  if (typeof win?.withProgress === 'function') {
+    return win.withProgress({ location: loc, title, cancellable: false }, (progress) =>
+      task((message, increment) => progress.report({ message, increment }))
+    );
+  }
+  return task(() => {});
+}
+import type {
+  BuildArtifactResult,
+  BuildOptions,
+  ElfSymbolEntry,
+  FlashResult,
+  FlashRunnerId,
+  MamboCoreAdapter,
+  SdkMetadataSnapshot,
+  SupportedBoardId,
+  TargetFaultSnapshot,
+} from './types';
+import type { MamboFsProvider } from './mambo-fs-provider';
+
+interface SdkTextBundle {
+  board?: string;
+  files: Record<string, string>;
+}
+
+interface RawManifest {
+  board?: string;
+  fullName?: string;
+  mcu?: string;
+  mamboCommit?: string | null;
+  zephyrCommit?: string | null;
+  pythonFileCount?: number;
+  tier1Archives?: string[];
+  staticArchives?: string[];
+  tiers?: {
+    isaRuntime?: { archives?: string[] };
+    sdkSources?: { fileCount?: number; pythonFileCount?: number };
+    prewarmedObjs?: { objectCount?: number };
+  };
+  commonFlags?: string[];
+  commonDefines?: string[];
+  commonIncludes?: string[];
+  includeDirs?: string[];
+  includes?: string[];
+  linkerScriptPath?: string;
+  linkerScript?: string;
+  linkerFlags?: string[];
+  baselineConfig?: {
+    dotConfig: string;
+    zephyrDts: string;
+    autoconfH: string;
+    devicetreeGeneratedH: string;
+  };
+  sourceRules?: Array<{
+    source: string;
+    flags?: string[];
+    defines?: string[];
+    includes?: string[];
+  }>;
+  sources?: Array<{
+    path: string;
+    tier?: 'tier2-sdk' | 'user' | 'override';
+    extraFlags?: string[];
+    extraIncludes?: string[];
+    extraDefines?: string[];
+  }>;
+}
+
+interface ClangResBundle {
+  resourceDir?: string;
+  resourceVersion?: string;
+  files?: Record<string, string>;
+}
+
+export interface DefaultCoreAdapterOptions {
+  /** Base URL ending with `/` pointing to the same-origin `assets/` directory. */
+  assetsBaseUrl: string;
+  fs: MamboFsProvider;
+}
+
+const BINUTIL_ALIAS_MAP: Record<string, string> = {
+  objdump: 'llvm-objdump',
+  'llvm-objdump': 'llvm-objdump',
+  readelf: 'llvm-readelf',
+  'llvm-readelf': 'llvm-readelf',
+  readobj: 'llvm-readobj',
+  'llvm-readobj': 'llvm-readobj',
+  addr2line: 'llvm-addr2line',
+  'llvm-addr2line': 'llvm-addr2line',
+  symbolizer: 'llvm-symbolizer',
+  'llvm-symbolizer': 'llvm-symbolizer',
+  nm: 'llvm-nm',
+  'llvm-nm': 'llvm-nm',
+  size: 'llvm-size',
+  'llvm-size': 'llvm-size',
+  objcopy: 'llvm-objcopy',
+  'llvm-objcopy': 'llvm-objcopy',
+  strip: 'llvm-strip',
+  'llvm-strip': 'llvm-strip',
+  ar: 'llvm-ar',
+  'llvm-ar': 'llvm-ar',
+  ranlib: 'llvm-ranlib',
+  'llvm-ranlib': 'llvm-ranlib',
+  'c++filt': 'llvm-cxxfilt',
+  cxxfilt: 'llvm-cxxfilt',
+  'llvm-cxxfilt': 'llvm-cxxfilt',
+};
+
+export function resolveLlvmBinutilName(tool: string): string {
+  const base = tool.trim().replace(/^.*\//, '').replace(/^.*\\/, '').toLowerCase();
+  const stripped = base.replace(/^arm-(?:zephyr|none)-eabi-/, '');
+  return BINUTIL_ALIAS_MAP[stripped] ?? BINUTIL_ALIAS_MAP[base] ?? stripped;
+}
+
+function normalizeVirtualPath(rawPath: string): string {
+  const segs = rawPath.replace(/\\/g, '/').split('/');
+  const out: string[] = [];
+  for (const s of segs) {
+    if (!s || s === '.') continue;
+    if (s === '..') {
+      out.pop();
+    } else {
+      out.push(s);
+    }
+  }
+  return out.join('/');
+}
+
+function decodeChunks(chunks: Uint8Array[]): string {
+  if (chunks.length === 0) return '';
+  if (chunks.length === 1) return textDecoder.decode(chunks[0]);
+  const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  return textDecoder.decode(merged);
+}
+
+function joinUrl(base: string, rel: string): string {
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  return `${normalizedBase}${rel.replace(/^\/+/, '')}`;
+}
+
+function parseElfSymtab(elfBytes: Uint8Array, filter?: string): ElfSymbolEntry[] {
+  if (elfBytes.byteLength < 52) return [];
+  const view = new DataView(elfBytes.buffer, elfBytes.byteOffset, elfBytes.byteLength);
+  if (view.getUint32(0, true) !== 0x464c457f) return [];
+
+  const eShoff = view.getUint32(32, true);
+  const eShentsize = view.getUint16(46, true);
+  const eShnum = view.getUint16(48, true);
+  if (eShoff === 0 || eShentsize < 40 || eShnum === 0) return [];
+
+  const readCStr = (tableOff: number, tableSize: number, strOff: number): string => {
+    const start = tableOff + strOff;
+    if (start >= tableOff + tableSize || start >= elfBytes.byteLength) return '';
+    let end = start;
+    while (end < elfBytes.byteLength && end < tableOff + tableSize && elfBytes[end] !== 0) {
+      end++;
+    }
+    return textDecoder.decode(elfBytes.subarray(start, end));
+  };
+
+  let symOff = 0;
+  let symSize = 0;
+  let symEntSize = 16;
+  let strOff = 0;
+  let strSize = 0;
+
+  for (let i = 0; i < eShnum; i++) {
+    const sh = eShoff + i * eShentsize;
+    if (sh + 40 > elfBytes.byteLength) break;
+    const shType = view.getUint32(sh + 4, true);
+    if (shType === 2 /* SHT_SYMTAB */) {
+      symOff = view.getUint32(sh + 16, true);
+      symSize = view.getUint32(sh + 20, true);
+      const linkIdx = view.getUint32(sh + 24, true);
+      symEntSize = Math.max(16, view.getUint32(sh + 36, true));
+      const strSh = eShoff + linkIdx * eShentsize;
+      if (strSh + 40 <= elfBytes.byteLength) {
+        strOff = view.getUint32(strSh + 16, true);
+        strSize = view.getUint32(strSh + 20, true);
+      }
+      break;
+    }
+  }
+
+  if (symOff === 0 || symSize === 0 || strOff === 0) return [];
+
+  const q = filter?.trim().toLowerCase() ?? '';
+  const entries: ElfSymbolEntry[] = [];
+  const count = Math.floor(symSize / symEntSize);
+
+  for (let i = 0; i < count; i++) {
+    const off = symOff + i * symEntSize;
+    if (off + 16 > elfBytes.byteLength) break;
+    const stName = view.getUint32(off, true);
+    const stValue = view.getUint32(off + 4, true);
+    const stSize = view.getUint32(off + 8, true);
+    const stInfo = elfBytes[off + 12];
+    const stType = stInfo & 0x0f;
+    if (stName === 0 || stValue === 0) continue;
+
+    const name = readCStr(strOff, strSize, stName);
+    if (!name || name.startsWith('$')) continue;
+    if (q && !name.toLowerCase().includes(q)) continue;
+
+    const section =
+      stValue >= 0x20000000 && stValue < 0x30000000
+        ? '.ram'
+        : stValue >= 0x10000000 && stValue < 0x10020000
+          ? '.ccm'
+          : stValue >= 0x08000000 && stValue < 0x08200000
+            ? '.flash'
+            : '.other';
+
+    entries.push({
+      name,
+      address: stValue,
+      addressHex: `0x${stValue.toString(16).toUpperCase().padStart(8, '0')}`,
+      size: stSize,
+      section,
+      type: stType === 2 ? 'function' : stType === 1 ? 'object' : 'other',
+    });
+  }
+
+  return entries;
+}
+
+function normalizeManifest(raw: RawManifest, board: SupportedBoardId): PipelineBoardManifest {
+  const tier1 =
+    raw.tier1Archives && raw.tier1Archives.length > 0
+      ? raw.tier1Archives
+      : raw.tiers?.isaRuntime?.archives && raw.tiers.isaRuntime.archives.length > 0
+        ? raw.tiers.isaRuntime.archives
+        : (raw.staticArchives ?? []).filter((a) => /lib(c|m|gcc)\.a$/i.test(a));
+
+  const sourcesFromRules = (raw.sourceRules ?? []).map((r) => ({
+    path: r.source.replace(/^\/+/, ''),
+    tier: 'tier2-sdk' as const,
+    extraFlags: r.flags,
+    extraIncludes: r.includes?.map((p) => p.replace(/^\/+/, '')),
+    extraDefines: r.defines,
+  }));
+
+  const normalizedSources =
+    raw.sources && raw.sources.length > 0
+      ? raw.sources.map((s) => ({
+          path: s.path.replace(/^\/+/, ''),
+          tier: s.tier ?? 'tier2-sdk',
+          extraFlags: s.extraFlags,
+          extraIncludes: s.extraIncludes?.map((p) => p.replace(/^\/+/, '')),
+          extraDefines: s.extraDefines,
+        }))
+      : sourcesFromRules;
+
+  const rawIncludes = raw.includeDirs ?? raw.commonIncludes ?? raw.includes ?? [];
+
+  return {
+    board,
+    tier1Archives: tier1.map((a) => a.replace(/^\/+/, '')),
+    commonFlags: raw.commonFlags ?? ['-Os', '-ffunction-sections', '-fdata-sections'],
+    commonDefines: raw.commonDefines ?? [],
+    includeDirs: rawIncludes.map((p) => p.replace(/^\/+/, '')),
+    linkerScriptPath: (raw.linkerScriptPath ?? raw.linkerScript ?? 'reference/linker.cmd').replace(/^\/+/, ''),
+    linkerFlags: raw.linkerFlags ?? ['--gc-sections', '-Map=build/zephyr/zephyr.map'],
+    sources: normalizedSources,
+  };
+}
+
+export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
+  private readonly assetsBaseUrl: string;
+  private readonly fs: MamboFsProvider;
+  private readonly objectCache = new ObjectCache();
+  private readonly codegen = new PyodideConfigScheduler();
+  private wasmModulePromise?: Promise<WebAssembly.Module>;
+  private clangResPromise?: Promise<{ resourceDir: string; files: Record<string, string> }>;
+  private readonly sdkCache = new Map<
+    SupportedBoardId,
+    Promise<{
+      manifest: PipelineBoardManifest;
+      meta: SdkMetadataSnapshot;
+      sdkFiles: Record<string, string | Uint8Array>;
+      prewarmRawBytes?: Uint8Array;
+    }>
+  >();
+  private readonly pythonSyncedBoards = new Set<SupportedBoardId>();
+
+  constructor(options: DefaultCoreAdapterOptions) {
+    this.assetsBaseUrl = options.assetsBaseUrl.endsWith('/')
+      ? options.assetsBaseUrl
+      : `${options.assetsBaseUrl}/`;
+    this.fs = options.fs;
+  }
+
+  private async ensureWasmModule(onLog?: (line: string) => void): Promise<WebAssembly.Module> {
+    if (!this.wasmModulePromise) {
+      const url = joinUrl(this.assetsBaseUrl, 'toolchain/llvm-arm.wasm.gz');
+      onLog?.('[toolchain] 首次下载 Wasm ARM 编译器 (llvm-arm.wasm.gz, ~20 MB)...');
+      this.wasmModulePromise = runWithNotificationProgress(
+        'Mambo Web IDE: 加载 Wasm ARM 编译器',
+        async (report) => {
+          let lastPct = 0;
+          const logProg = makeProgressReporter('llvm-arm.wasm.gz', onLog);
+          const mod = await fetchGzipWasmModule(url, undefined, (loaded, total) => {
+            logProg(loaded, total);
+            if (total && total > 0) {
+              const pct = Math.min(100, Math.round((loaded / total) * 100));
+              const inc = Math.max(0, pct - lastPct);
+              lastPct = pct;
+              report(`${pct}% (${formatBytesMb(loaded)} / ${formatBytesMb(total)})`, inc);
+            } else {
+              report(`已下载 ${formatBytesMb(loaded)}`);
+            }
+          });
+          onLog?.('[toolchain] Wasm 编译器加载与 JIT 编译完成。');
+          return mod;
+        }
+      ).catch((err) => {
+        this.wasmModulePromise = undefined;
+        throw err;
+      });
+    }
+    return this.wasmModulePromise;
+  }
+
+  private async ensureClangRes(
+    onLog?: (line: string) => void
+  ): Promise<{ resourceDir: string; files: Record<string, string> }> {
+    if (!this.clangResPromise) {
+      const url = joinUrl(this.assetsBaseUrl, 'toolchain/clang-res-bundle.json.gz');
+      this.clangResPromise = fetchGzipJson<ClangResBundle & Record<string, unknown>>(
+        url,
+        undefined,
+        makeProgressReporter('clang-res-bundle.json.gz', onLog)
+      )
+        .then((b) => {
+          const rawDir = (b.resourceDir ?? (b.resourceVersion ? `/clang/${b.resourceVersion}` : '/clang/22')).replace(/\/+$/, '');
+          const cleanPrefix = rawDir.replace(/^\/+/, '');
+          const rawFiles =
+            b.files && typeof b.files === 'object' ? b.files : (b as unknown as Record<string, string>);
+          const files: Record<string, string> = {};
+          for (const [rel, text] of Object.entries(rawFiles)) {
+            if (typeof text !== 'string') continue;
+            const cleanRel = rel.replace(/^clang-res\//, '').replace(/^\/+/, '');
+            files[`${cleanPrefix}/${cleanRel}`] = text;
+          }
+          return { resourceDir: `/${cleanPrefix}`, files };
+        })
+        .catch((err) => {
+          this.clangResPromise = undefined;
+          throw err;
+        });
+    }
+    return this.clangResPromise;
+  }
+
+  private async ensureBoardSdk(
+    board: SupportedBoardId,
+    onLog?: (line: string) => void
+  ): Promise<{
+    manifest: PipelineBoardManifest;
+    meta: SdkMetadataSnapshot;
+    sdkFiles: Record<string, string | Uint8Array>;
+    prewarmRawBytes?: Uint8Array;
+  }> {
+    let cached = this.sdkCache.get(board);
+    if (!cached) {
+      onLog?.(`[sdk] 首次加载板卡 SDK (${board})...`);
+      cached = runWithNotificationProgress(
+        `Mambo Web IDE: 加载 ${board} 板卡 SDK`,
+        async (report) => {
+          report('拉取清单 manifest.json...');
+          const manifestUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/manifest.json`);
+          const manifestResp = await fetch(manifestUrl);
+          if (!manifestResp.ok) {
+            throw new Error(`无法加载板卡清单 ${manifestUrl} (HTTP ${manifestResp.status})`);
+          }
+          const rawManifest = (await manifestResp.json()) as RawManifest;
+          const manifest = normalizeManifest(rawManifest, board);
+
+          const sourcesUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/sdk-sources.json.gz`);
+          const srcLogProg = makeProgressReporter(`${board}/sdk-sources.json.gz`, onLog);
+          const bundle = await fetchGzipJson<SdkTextBundle & { pythonFileCount?: number }>(
+            sourcesUrl,
+            undefined,
+            (loaded, total) => {
+              srcLogProg(loaded, total);
+              report(
+                total
+                  ? `下载源码包 ${Math.round((loaded / total) * 100)}% (${formatBytesMb(loaded)} / ${formatBytesMb(total)})`
+                  : `下载源码包 ${formatBytesMb(loaded)}`
+              );
+            }
+          );
+          const sdkFiles: Record<string, string | Uint8Array> = {};
+          const pythonEntries: Record<string, string> = {};
+          for (const [k, v] of Object.entries(bundle.files ?? {})) {
+            const norm = k.replace(/^\/+/, '');
+            sdkFiles[norm] = v;
+            if (norm.startsWith('sdk/python/')) {
+              pythonEntries[norm] = v;
+            }
+          }
+
+          // 将 /sdk/python/ 以只读参考树写入 mambo-fs，供用户直接查阅 west 与 Zephyr Python 源码
+          if (!this.pythonSyncedBoards.has(board) && Object.keys(pythonEntries).length > 0) {
+            this.pythonSyncedBoards.add(board);
+            await this.fs.writeReadonlyReferenceFiles(pythonEntries).catch(() => {});
+          }
+
+          // 注入 SDK 基准配置，供未配置外部 Pyodide Worker 时走确定性增量合并
+          const baseCfg = rawManifest.baselineConfig;
+          const dotConfigPath = (baseCfg?.dotConfig ?? 'sdk/build/zephyr/.config').replace(/^\/+/, '');
+          const dtsPath = (baseCfg?.zephyrDts ?? 'sdk/build/zephyr/zephyr.dts').replace(/^\/+/, '');
+          const autoconfPath = (
+            baseCfg?.autoconfH ?? 'sdk/build/zephyr/include/generated/zephyr/autoconf.h'
+          ).replace(/^\/+/, '');
+          const dtGenPath = (
+            baseCfg?.devicetreeGeneratedH ?? 'sdk/build/zephyr/include/generated/zephyr/devicetree_generated.h'
+          ).replace(/^\/+/, '');
+
+          const dotConfig = typeof sdkFiles[dotConfigPath] === 'string' ? (sdkFiles[dotConfigPath] as string) : '';
+          const zephyrDts = typeof sdkFiles[dtsPath] === 'string' ? (sdkFiles[dtsPath] as string) : '';
+          const autoconfH = typeof sdkFiles[autoconfPath] === 'string' ? (sdkFiles[autoconfPath] as string) : '';
+          const devicetreeGeneratedH =
+            typeof sdkFiles[dtGenPath] === 'string' ? (sdkFiles[dtGenPath] as string) : '';
+          if (dotConfig || zephyrDts) {
+            this.codegen.seedBoardBaseline(board, {
+              dotConfig,
+              zephyrDts,
+              autoconfH,
+              devicetreeGeneratedH,
+              kconfigValues: parseDotConfig(dotConfig),
+            });
+          }
+
+          // Tier-3: prewarmed .o bundle (支持 MOB1 与 MSDK 容器，仅单次解压导入)
+          report('加载预热对象包 prewarmed-objs.bin.gz...');
+          let prewarmedObjectCount = rawManifest.tiers?.prewarmedObjs?.objectCount ?? 0;
+          let prewarmRawBytes: Uint8Array | undefined;
+          try {
+            const prewarmUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/prewarmed-objs.bin.gz`);
+            const bytes = await fetchGzipAndValidate(prewarmUrl, {
+              expected: 'any',
+              onProgress: makeProgressReporter(`${board}/prewarmed-objs.bin.gz`, onLog),
+            });
+            prewarmRawBytes = bytes;
+            prewarmedObjectCount = await this.objectCache.importPrewarmedBundle(bytes);
+          } catch {
+            // Graceful fallback: live compile via Wasm Clang
+          }
+
+          // Tier-1: ISA runtime archive bundle (单次流式拉取并解包 MSDK 提取 libc.a / libm.a / libgcc.a)
+          report('加载运行时静态库 isa-runtime.bin.gz...');
+          const archiveNames: string[] = [...manifest.tier1Archives];
+          try {
+            const isaUrl = joinUrl(this.assetsBaseUrl, `sdk/${board}/isa-runtime.bin.gz`);
+            const rawIsa = await fetchGzipAndValidate(isaUrl, {
+              expected: 'any',
+              onProgress: makeProgressReporter(`${board}/isa-runtime.bin.gz`, onLog),
+            });
+            try {
+              const unpacked = await decodeMsdkContainer(rawIsa);
+              for (const item of unpacked) {
+                sdkFiles[item.name.replace(/^\/+/, '')] = item.bytes;
+                if (!archiveNames.includes(item.name)) archiveNames.push(item.name);
+              }
+            } catch {
+              sdkFiles['__tier1__/isa-runtime.bin'] = rawIsa;
+            }
+          } catch {
+            // Optional during early bootstrap
+          }
+
+          const meta: SdkMetadataSnapshot = {
+            board,
+            fullName: rawManifest.fullName,
+            mcu: rawManifest.mcu,
+            mamboCommit: rawManifest.mamboCommit ?? null,
+            zephyrCommit: rawManifest.zephyrCommit ?? null,
+            tier1Archives: archiveNames,
+            sourceCount: Object.keys(sdkFiles).length,
+            pythonFileCount: Object.keys(pythonEntries).length || rawManifest.pythonFileCount || 0,
+            prewarmedObjectCount,
+            linkerScript: manifest.linkerScriptPath,
+            linkerFlags: [...(manifest.linkerFlags ?? [])],
+            baselineConfig: baseCfg,
+          };
+
+          onLog?.(
+            `[sdk] ${board} 就绪: ${meta.sourceCount} 个源码文件 (Python=${meta.pythonFileCount}), ${meta.prewarmedObjectCount} 个预热对象。`
+          );
+          return { manifest, meta, sdkFiles, prewarmRawBytes };
+        }
+      ).catch((err) => {
+        this.sdkCache.delete(board);
+        throw err;
+      });
+      this.sdkCache.set(board, cached);
+    }
+    return cached;
+  }
+
+  async getSdkMetadata(board: SupportedBoardId): Promise<SdkMetadataSnapshot> {
+    const bundle = await this.ensureBoardSdk(board);
+    return bundle.meta;
+  }
+
+  private createToolchainRunner(
+    wasmModule: WebAssembly.Module,
+    clangRes: { resourceDir: string; files: Record<string, string> }
+  ): PipelineToolchainRunner {
+    const baseFilesystem = flatMapToFileTree(clangRes.files);
+    const runTool = async (
+      toolName: string,
+      args: string[],
+      files: Record<string, Uint8Array>
+    ): Promise<ToolchainExecResult> => {
+      const app = createWasiLlvmApplication({ wasmModule, baseFilesystem });
+      const outChunks: string[] = [];
+      const errChunks: string[] = [];
+      const inTree = flatMapToFileTree(files);
+      const effectiveArgs =
+        toolName === 'clang' && !args.includes('-resource-dir')
+          ? ['-resource-dir', clangRes.resourceDir, '-isystem', `${clangRes.resourceDir}/include`, ...args]
+          : args;
+      try {
+        const outTree = await app.run([toolName, ...effectiveArgs], inTree, {
+          stdout: (b) => {
+            if (b) outChunks.push(textDecoder.decode(b));
+          },
+          stderr: (b) => {
+            if (b) errChunks.push(textDecoder.decode(b));
+          },
+        });
+        return {
+          exitCode: 0,
+          stdout: outChunks.join(''),
+          stderr: errChunks.join(''),
+          files: fileTreeToFlatMap(outTree),
+        };
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err ? Number((err as { code: unknown }).code) : 1;
+        return {
+          exitCode: Number.isFinite(code) ? code : 1,
+          stdout: outChunks.join(''),
+          stderr: errChunks.join('') + (err instanceof Error ? `\n${err.message}` : ''),
+          files: {},
+        };
+      }
+    };
+
+    return {
+      maxWorkers: 1,
+      runClang: (args, files) => runTool('clang', args, files),
+      runLld: (args, files) => runTool('ld.lld', args, files),
+      runObjcopy: (args, files) => runTool('llvm-objcopy', args, files),
+      runSize: (args, files) => runTool('llvm-size', args, files),
+    };
+  }
+
+  async buildFirmware(
+    options: BuildOptions,
+    fsFiles: Map<string, string>
+  ): Promise<BuildArtifactResult> {
+    const startMs = Date.now();
+    try {
+      const [wasmModule, clangRes, sdkBundle] = await Promise.all([
+        this.ensureWasmModule(options.onLog),
+        this.ensureClangRes(options.onLog),
+        this.ensureBoardSdk(options.board, options.onLog),
+      ]);
+
+      // 若跨会话或手动清理导致 IndexedDB 缺失预热基线，幂等重导 prewarmed-objs
+      const sampleKey = this.objectCache.getSamplePrewarmKey();
+      if (
+        sdkBundle.prewarmRawBytes &&
+        (!sampleKey || !(await this.objectCache.has(sampleKey)))
+      ) {
+        await this.objectCache.importPrewarmedBundle(sdkBundle.prewarmRawBytes);
+      }
+
+      const rawApp = options.app.trim().replace(/^\/+|\/+$/g, '');
+      const isRootApp = rawApp === '' || rawApp === '.';
+      const appPrefix = isRootApp ? '' : rawApp;
+      const appFiles: Record<string, string> = {};
+      for (const [path, content] of fsFiles.entries()) {
+        const rel = path.replace(/^\/+/, '');
+        if (isRootApp) {
+          if (!rel.startsWith('build/') && !rel.startsWith('sdk/')) {
+            appFiles[rel] = content;
+          }
+        } else if (rel.startsWith(`${appPrefix}/`)) {
+          // 剥离应用目录前缀，使 src/*.c、prj.conf、app.overlay 位于构建工作区根目录
+          appFiles[rel.slice(appPrefix.length + 1)] = content;
+        }
+      }
+
+      // 递归解析 CMakeLists.txt（支持 add_subdirectory / include / compile_definitions / compile_options）
+      const cmakeResult = appFiles['CMakeLists.txt']
+        ? parseCMakeLists(appFiles['CMakeLists.txt'], {
+            baseDir: '',
+            availableFiles: Object.keys(appFiles),
+            readFile: (posixPath) => {
+              const norm = posixPath.replace(/^\/+/, '');
+              return appFiles[norm] ?? fsFiles.get(norm);
+            },
+          })
+        : undefined;
+
+      // 自动读取板卡级应用 overlay 与 conf
+      const boardOverlay = appFiles[`boards/${options.board}.overlay`];
+      const boardConf = appFiles[`boards/${options.board}.conf`];
+      const readOptFile = (raw?: string): string | undefined => {
+        if (!raw?.trim()) return undefined;
+        const p = raw.trim().replace(/^\/+/, '');
+        return appFiles[p] ?? fsFiles.get(p) ?? raw;
+      };
+      const extraOverlay = readOptFile(options.extraOverlay);
+      const extraConf = readOptFile(options.extraConf);
+
+      // 自动探测工作区中对底层 drivers/ / lib/ / boards/ 的脏文件修改，作为 sdkOverrides 现场重编
+      const sdkOverrides: Record<string, string> = {};
+      for (const d of this.fs.getDirtyFiles()) {
+        if (d.status === 'deleted') continue;
+        if (/^(?:mambo\/)?(?:drivers|lib|boards)\//.test(d.path) && fsFiles.has(d.path)) {
+          const text = fsFiles.get(d.path)!;
+          sdkOverrides[d.path] = text;
+          if (!d.path.startsWith('workspace/')) {
+            sdkOverrides[`workspace/${d.path.startsWith('mambo/') ? d.path : `mambo/${d.path}`}`] = text;
+          }
+        }
+      }
+
+      const runner = this.createToolchainRunner(wasmModule, clangRes);
+      const pipeline = new MamboCompilerPipeline({
+        manifests: { [options.board]: sdkBundle.manifest } as Record<
+          SupportedBoardId,
+          PipelineBoardManifest
+        >,
+        toolchain: runner,
+        codegen: this.codegen,
+        objectCache: this.objectCache,
+      });
+
+      const result = await pipeline.build(
+        {
+          board: options.board,
+          appFiles,
+          sdkFiles: sdkBundle.sdkFiles,
+          sdkOverrides,
+          verbose: options.verbose,
+          pristine: options.pristine,
+          dryRun: options.dryRun,
+          extraOverlay,
+          extraConf,
+          boardOverlay,
+          boardConf,
+          cmakeResult,
+          appRootPath: appPrefix || '.',
+          externalRepoInfo: options.externalRepoInfo,
+        },
+        options.onLog
+      );
+
+      // Persist all transparent build outputs back into mambo-fs
+      for (const [outRelPath, data] of Object.entries(result.buildOutputs)) {
+        const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
+        await this.fs.writeFile(
+          { scheme: 'mambo-fs', path: `/mambo/${outRelPath}` } as never,
+          bytes,
+          { create: true, overwrite: true }
+        );
+      }
+
+      const elfBytes = result.buildOutputs['build/zephyr/zephyr.elf'];
+      const binBytes = result.buildOutputs['build/zephyr/zephyr.bin'];
+      const elfBuf = elfBytes instanceof Uint8Array ? elfBytes : undefined;
+      const binBuf = binBytes instanceof Uint8Array ? binBytes : undefined;
+
+      const boardSpec = BOARD_SPECS[options.board];
+      const mem = result.memoryUsage;
+      return {
+        success: result.success,
+        board: options.board,
+        app: options.app,
+        elfBytes: elfBuf,
+        binBytes: binBuf,
+        elfPath: elfBuf ? 'build/zephyr/zephyr.elf' : undefined,
+        binPath: binBuf ? 'build/zephyr/zephyr.bin' : undefined,
+        durationMs: Date.now() - startMs,
+        flashUsedBytes: mem?.flashUsedBytes,
+        flashTotalBytes: mem?.flashTotalBytes ?? boardSpec.flashSizeBytes,
+        sramUsedBytes: mem?.ramUsedBytes,
+        sramTotalBytes: mem?.ramTotalBytes ?? boardSpec.sramSizeBytes,
+        diagnostics: result.diagnostics,
+        stdout: result.logs.join('\n'),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        board: options.board,
+        app: options.app,
+        durationMs: Date.now() - startMs,
+        diagnostics: [
+          {
+            file: options.app,
+            line: 1,
+            column: 1,
+            severity: 'error',
+            message: msg,
+            stage: 'wasm-build',
+          },
+        ],
+        stdout: `[mambo-build] ${msg}`,
+      };
+    }
+  }
+
+  async flashFirmware(options: {
+    board: SupportedBoardId;
+    runner: FlashRunnerId;
+    binBytes?: Uint8Array;
+    elfBytes?: Uint8Array;
+    verify?: boolean;
+    reset?: boolean;
+    onProgress?: (line: string) => void;
+  }): Promise<FlashResult> {
+    const t0 = Date.now();
+    if (!options.binBytes || options.binBytes.byteLength === 0) {
+      return {
+        success: false,
+        runner: options.runner,
+        board: options.board,
+        bytesWritten: 0,
+        verified: false,
+        resetIssued: false,
+        durationMs: Date.now() - t0,
+        message: '未找到待烧录的 build/zephyr/zephyr.bin，请先执行 west build。',
+      };
+    }
+
+    const validation = validateFirmwareImage(
+      options.binBytes,
+      options.elfBytes,
+      BOARD_SPECS[options.board]
+    );
+    if (!validation.valid) {
+      return {
+        success: false,
+        runner: options.runner,
+        board: options.board,
+        bytesWritten: 0,
+        verified: false,
+        resetIssued: false,
+        durationMs: Date.now() - t0,
+        message: `固件静态安全校验未通过: ${validation.errors.join('; ')}`,
+      };
+    }
+
+    let lastPhase = '';
+    let lastPct = -20;
+    const onFlashProgress = (ev: { phase: string; percent: number; message: string }) => {
+      if (
+        ev.phase !== lastPhase ||
+        ev.percent === 100 ||
+        ev.percent - lastPct >= 20
+      ) {
+        lastPhase = ev.phase;
+        lastPct = ev.percent;
+        options.onProgress?.(`[${options.runner}] ${ev.percent}% ${ev.message}`);
+      }
+    };
+
+    if (options.runner === 'cmsis-dap') {
+      const hidDevice = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hidDevice);
+      await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress);
+      return {
+        success: true,
+        runner: 'cmsis-dap',
+        board: options.board,
+        bytesWritten: options.binBytes.byteLength,
+        verified: true,
+        resetIssued: true,
+        durationMs: Date.now() - t0,
+        message: `CMSIS-DAP 烧录并 100% 回读校验成功 (${options.binBytes.byteLength} B)`,
+      };
+    }
+
+    if (options.runner === 'dfu') {
+      return {
+        success: false,
+        runner: 'dfu',
+        board: options.board,
+        bytesWritten: 0,
+        verified: false,
+        resetIssued: false,
+        durationMs: Date.now() - t0,
+        message: '当前浏览器端仅支持 stlink (WebUSB) 与 cmsis-dap (WebHID)；DFU 模式请使用本地 dfu-util 或 STM32CubeProgrammer。',
+      };
+    }
+
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress);
+
+    return {
+      success: true,
+      runner: 'stlink',
+      board: options.board,
+      bytesWritten: options.binBytes.byteLength,
+      verified: true,
+      resetIssued: true,
+      durationMs: Date.now() - t0,
+      message: `ST-Link 烧录并 100% 回读校验成功 (${options.binBytes.byteLength} B)`,
+    };
+  }
+
+  async queryElfSymbols(elfBytes: Uint8Array, filter?: string): Promise<ElfSymbolEntry[]> {
+    return parseElfSymtab(elfBytes, filter);
+  }
+
+  async runBinutil(
+    tool: string,
+    args: string[],
+    extraFiles: Record<string, Uint8Array> = {}
+  ): Promise<{
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+    outputFiles: Record<string, Uint8Array>;
+  }> {
+    const llvmTool = resolveLlvmBinutilName(tool);
+    if (!Object.values(BINUTIL_ALIAS_MAP).includes(llvmTool)) {
+      return {
+        exitCode: 127,
+        stdout: '',
+        stderr: `不支持的 binutils 工具: ${tool}（支持: objdump, readelf, readobj, addr2line, symbolizer, nm, size, objcopy, strip, ar, ranlib, c++filt）\n`,
+        outputFiles: {},
+      };
+    }
+
+    let wasmModule: WebAssembly.Module;
+    let clangRes: { resourceDir: string; files: Record<string, string> };
+    try {
+      [wasmModule, clangRes] = await Promise.all([this.ensureWasmModule(), this.ensureClangRes()]);
+    } catch (err) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `[${llvmTool}] 无法加载 Wasm LLVM 工具链: ${err instanceof Error ? err.message : String(err)}\n`,
+        outputFiles: {},
+      };
+    }
+
+    const baseFilesystem = flatMapToFileTree(clangRes.files);
+    const normalizedInputs: Record<string, Uint8Array> = {};
+    for (const [rawPath, bytes] of Object.entries(extraFiles)) {
+      const norm = normalizeVirtualPath(rawPath);
+      if (norm) normalizedInputs[norm] = bytes;
+    }
+    const inTree = flatMapToFileTree(normalizedInputs);
+
+    const app = createWasiLlvmApplication({ wasmModule, baseFilesystem });
+    const outChunks: Uint8Array[] = [];
+    const errChunks: Uint8Array[] = [];
+
+    try {
+      const outTree = await app.run([llvmTool, ...args], inTree, {
+        stdout: (b) => {
+          if (b && b.byteLength > 0) outChunks.push(b);
+        },
+        stderr: (b) => {
+          if (b && b.byteLength > 0) errChunks.push(b);
+        },
+      });
+      return {
+        exitCode: 0,
+        stdout: decodeChunks(outChunks),
+        stderr: decodeChunks(errChunks),
+        outputFiles: fileTreeToFlatMap(outTree),
+      };
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? Number((err as { code: unknown }).code) : 1;
+      const errFiles =
+        err && typeof err === 'object' && 'files' in err
+          ? ((err as { files?: VirtualFileTree }).files ?? {})
+          : {};
+      const stderrText = decodeChunks(errChunks);
+      const isWasiExit = err instanceof Error && err.name === 'WasiExitError';
+      return {
+        exitCode: Number.isFinite(code) ? code : 1,
+        stdout: decodeChunks(outChunks),
+        stderr: isWasiExit ? stderrText : `${stderrText}${err instanceof Error ? `${stderrText ? '\n' : ''}${err.message}` : ''}`,
+        outputFiles: fileTreeToFlatMap(errFiles),
+      };
+    }
+  }
+
+  async readFaultRegisters(runner: FlashRunnerId = 'stlink'): Promise<TargetFaultSnapshot> {
+    if (runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      const report = await dap.readFaultDiagnostics();
+      return {
+        cfsr: report.cfsr,
+        hfsr: report.hfsr,
+        mmfar: report.mmfar,
+        bfar: report.bfar,
+        source: 'swd',
+        rawText: report.summary,
+      };
+    }
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      await driver.enterSwd();
+      const report = await driver.readFaultDiagnostics();
+      return {
+        cfsr: report.cfsr,
+        hfsr: report.hfsr,
+        mmfar: report.mmfar,
+        bfar: report.bfar,
+        source: 'swd',
+        rawText: report.summary,
+      };
+    } finally {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close();
+    }
+  }
+
+  async readSwdSymbol(
+    address: number,
+    size: number,
+    type?: string,
+    runner: FlashRunnerId = 'stlink'
+  ): Promise<unknown> {
+    const scalarType =
+      type === 'u8' || type === 'i8' || type === 'u16' || type === 'i16' || type === 'u32' || type === 'i32' || type === 'f32'
+        ? type
+        : size === 1
+          ? 'u8'
+          : size === 2
+            ? 'u16'
+            : 'u32';
+    if (runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      return await dap.readWriteMemorySymbol(address, scalarType);
+    }
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      await driver.enterSwd();
+      return await driver.readWriteMemorySymbol(address, scalarType);
+    } finally {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close();
+    }
+  }
+
+  async writeSwdSymbol(
+    address: number,
+    value: number | string,
+    type?: string,
+    runner: FlashRunnerId = 'stlink'
+  ): Promise<unknown> {
+    const numVal = typeof value === 'string' ? Number(value) : value;
+    const scalarType =
+      type === 'u8' || type === 'i8' || type === 'u16' || type === 'i16' || type === 'u32' || type === 'i32' || type === 'f32'
+        ? type
+        : 'f32';
+    if (runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      return await dap.readWriteMemorySymbol(address, scalarType, numVal);
+    }
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      await driver.enterSwd();
+      return await driver.readWriteMemorySymbol(address, scalarType, numVal);
+    } finally {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close();
+    }
+  }
+
+  async controlTarget(
+    action: 'reset' | 'halt' | 'resume',
+    runner: FlashRunnerId = 'stlink'
+  ): Promise<void> {
+    if (runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      await dap.controlTarget(action);
+      return;
+    }
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      await driver.enterSwd();
+      await driver.controlTarget(action);
+    } finally {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close();
+    }
+  }
+
+  async syntaxCheckFile(filePath: string, content: string, board: SupportedBoardId) {
+    if (!/\.(c|h|cpp|hpp)$/i.test(filePath)) return [];
+    if (!this.wasmModulePromise || !this.clangResPromise || !this.sdkCache.has(board)) {
+      return [];
+    }
+    try {
+      const [wasmModule, clangRes, sdkBundle] = await Promise.all([
+        this.wasmModulePromise,
+        this.clangResPromise,
+        this.sdkCache.get(board)!,
+      ]);
+      const runner = this.createToolchainRunner(wasmModule, clangRes);
+      const spec = BOARD_SPECS[board];
+      const files: Record<string, Uint8Array> = {};
+      for (const [k, v] of Object.entries(sdkBundle.sdkFiles)) {
+        files[k] = typeof v === 'string' ? textEncoder.encode(v) : v;
+      }
+      const normPath = normalizeVirtualPath(filePath);
+      files[normPath] = textEncoder.encode(content);
+      const args = [
+        `--target=${spec.targetTriple}`,
+        ...spec.cpuFlags,
+        ...sdkBundle.manifest.commonFlags,
+        ...sdkBundle.manifest.commonDefines.map((d) => (d.startsWith('-D') ? d : `-D${d}`)),
+        ...sdkBundle.manifest.includeDirs.flatMap((d) => ['-I', normalizeVirtualPath(d)]),
+        '-fsyntax-only',
+        normPath,
+      ];
+      const res = await runner.runClang(args, files);
+      if (!res.stderr) return [];
+      return parseCompilerDiagnostics(res.stderr, 'compile').map((d) => ({
+        file: d.file || filePath,
+        line: d.line,
+        column: d.column,
+        severity: d.severity,
+        message: d.message,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async targetIo(
+    action: 'read' | 'write',
+    payload?: string,
+    elfBytes?: Uint8Array
+  ): Promise<{ output: string }> {
+    if (!elfBytes || elfBytes.byteLength === 0) {
+      throw new Error(
+        '未找到当前构建的 zephyr.elf，无法定位 _SEGGER_RTT 控制块；请先执行 west build（启用 CONFIG_USE_SEGGER_RTT）。'
+      );
+    }
+    const rttSyms = parseElfSymtab(elfBytes, '_SEGGER_RTT');
+    const rttSym = rttSyms.find((s) => s.name === '_SEGGER_RTT') ?? rttSyms[0];
+    if (!rttSym) {
+      throw new Error(
+        '未在当前 zephyr.elf 中找到 _SEGGER_RTT 符号；请先启用 CONFIG_USE_SEGGER_RTT 构建固件，或使用 mambo_swd_access_symbol 读写参数。'
+      );
+    }
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      await driver.enterSwd();
+      if (action === 'write') {
+        const bytes = textEncoder.encode(payload ?? '');
+        const written = await driver.writeRttDownBuffer(rttSym.address, bytes);
+        return { output: `written ${written}/${bytes.byteLength} bytes to _SEGGER_RTT @ ${rttSym.addressHex}` };
+      }
+      const snap = await driver.readRttSnapshot(rttSym.address, 150);
+      return { output: snap.text };
+    } finally {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close();
+    }
+  }
+}
