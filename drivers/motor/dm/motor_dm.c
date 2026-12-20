@@ -13,7 +13,7 @@
 #include "../common/motor_link.h"
 #include "../common/motor_can_sched.h"
 #include "motor_dm.h"
-#include "syscalls/kernel.h"
+#include <zephyr/syscalls/kernel.h>
 #include "zephyr/drivers/can.h"
 #include "zephyr/drivers/motor.h"
 #include "zephyr/kernel.h"
