@@ -244,6 +244,43 @@ export class HardwareArbiter {
     return { allowed: false, reason: '用户拒绝本次硬件操作授权。' };
   }
 
+  /**
+   * 专用目标板硬件写入安全门禁（Live Watch 变量写入 / Hex Memory 写入 / SVD 外设寄存器写入）：
+   * 无论发起者为 `user` 还是 `agent`，凡未处于 `withPowerDisconnectedConfirmed` 作用域内且
+   * `explicitPowerConfirmed !== true`，一律强制弹出带 24V 动力电安全提醒的原生模态确认框。
+   */
+  async enforceHardwareWriteGate(
+    actionLabel: string,
+    initiator: 'user' | 'agent',
+    explicitPowerConfirmed = false
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    if (explicitPowerConfirmed === true || this.scopedPowerConfirmedDepth > 0) {
+      return { allowed: true };
+    }
+
+    if (typeof vscode.window?.showWarningMessage !== 'function') {
+      return {
+        allowed: false,
+        reason: `已阻断硬件写入（${actionLabel}）：当前宿主不支持模态安全确认框，无法确认已断开 24V 动力电。`,
+      };
+    }
+
+    const confirmBtn = '已断开 24V 动力电，确认写入';
+    const actor = initiator === 'agent' ? 'Agent' : '用户';
+    const choice = await vscode.window.showWarningMessage(
+      `[安全写门禁 Level 2] ${actor}请求写入目标板硬件（${actionLabel}）。修改 SRAM 变量、内存或外设寄存器可能直接影响电机/执行器控制环，请确认已断开 24V 动力电或架空车轮，是否继续写入？`,
+      { modal: true },
+      confirmBtn
+    );
+    if (choice !== confirmBtn) {
+      return {
+        allowed: false,
+        reason: `用户取消硬件写入（${actionLabel}）：未确认已断开 24V 动力电或落实物理防护。`,
+      };
+    }
+    return { allowed: true };
+  }
+
   private async acquireLock(): Promise<void> {
     if (!this.locked) {
       this.locked = true;

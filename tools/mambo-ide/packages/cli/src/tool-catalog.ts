@@ -12,7 +12,7 @@ export interface CliMcpToolDefinition {
 }
 
 /**
- * 与 mambo-vscode MamboMcpRouter 严格一致的 6 大域 27 个 MCP 工具清单
+ * 与 mambo-vscode MamboMcpRouter 严格一致的 6 大域 35 个 MCP 工具清单
  */
 export const MAMBO_CLI_TOOLS: readonly CliMcpToolDefinition[] = [
   // 域 1: 文件系统 (8)
@@ -349,6 +349,131 @@ export const MAMBO_CLI_TOOLS: readonly CliMcpToolDefinition[] = [
         body: { type: 'string' },
       },
       required: ['title'],
+    },
+  },
+
+  // 扩展能力: LSP / 构建与引脚分析 / Kconfig / Live Watch / 探针与复现包 (7)
+  {
+    name: 'mambo_lsp_query',
+    description: '通过内置 Clangd/Wasm LSP 与符号引擎查询定义、声明、实现、悬停文档、补全、签名提示、文档/工作区符号与引用（Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'definition',
+            'declaration',
+            'implementation',
+            'hover',
+            'completion',
+            'signatureHelp',
+            'documentSymbols',
+            'workspaceSymbols',
+            'references',
+          ],
+        },
+        path: { type: 'string' },
+        line: { type: 'number', description: '0-based line index' },
+        column: { type: 'number', description: '0-based column index' },
+        query: { type: 'string' },
+        limit: { type: 'number' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_build_analyze',
+    description: '分析最近构建的 zephyr.elf 内存占用（Flash/RAM 分区、段分布与 Top-N 体积符号排行，Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        board: { type: 'string', enum: ['robomaster_board_c', 'dm_mc02', 'robomaster_board_a'] },
+        topN: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'mambo_dts_pinout',
+    description: '查询目标开发板 DeviceTree 引脚复用映射、外设分类与引脚冲突检测结果（Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        board: { type: 'string' },
+        category: { type: 'string' },
+        conflictsOnly: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'mambo_kconfig_edit',
+    description: '浏览、搜索或修改应用 Kconfig (prj.conf) 配置项，并支持按需重新生成构建配置（Level 0）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'search', 'apply'] },
+        app: { type: 'string' },
+        query: { type: 'string' },
+        edits: { type: 'object' },
+        regenerate: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_live_watch',
+    description: '管理非停核 SWD Live Watch 实时监视变量：列表/增删/采样（Level 0 只读）或在线改写目标变量值（Level 2 物理安全强门禁）。',
+    safetyLevel: 2,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'remove', 'sample', 'write'] },
+        expression: { type: 'string' },
+        type: {
+          type: 'string',
+          enum: ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f32', 'f64', 'bool', 'hex32'],
+        },
+        value: { type: ['string', 'number', 'boolean'] },
+        runner: { type: 'string', enum: ['stlink', 'cmsis-dap'] },
+        board: { type: 'string' },
+        powerDisconnectedConfirmed: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_probe_manage',
+    description: '枚举、切换或别名标记已授权的 ST-Link / CMSIS-DAP 调试探针（Level 0）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'select', 'alias'] },
+        kind: { type: 'string', enum: ['stlink', 'cmsis-dap'] },
+        probeId: { type: 'string' },
+        alias: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_repro_bundle',
+    description: '导出或解析一键可复现现场分享包（含补丁、构建与诊断摘要及可选追踪数据，Level 0）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['export', 'inspect'] },
+        title: { type: 'string' },
+        notes: { type: 'string' },
+        includeTrace: { type: 'boolean' },
+        bundleJson: { type: 'string' },
+      },
+      required: ['action'],
     },
   },
 ];

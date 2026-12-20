@@ -180,6 +180,7 @@ export interface UsbDeviceLike {
   vendorId: number;
   productId: number;
   productName?: string;
+  manufacturerName?: string;
   serialNumber?: string;
   opened: boolean;
   configuration: UsbConfigurationLike | null;
@@ -425,6 +426,162 @@ function getF4Sectors(totalBytes: number, isDualBank2MB: boolean): F4SectorRange
 
 export const HW_BRIDGE_CHANNEL = 'mambo-hw-bridge';
 
+export interface AuthorizedStLinkDeviceInfo {
+  vendorId: number;
+  productId: number;
+  serialNumber?: string;
+  productName?: string;
+  manufacturerName?: string;
+}
+
+export interface UsbDeviceEnumLike {
+  vendorId: number;
+  productId: number;
+  serialNumber?: string;
+  productName?: string;
+  manufacturerName?: string;
+}
+
+export interface WebUsbListLike {
+  getDevices?(): Promise<readonly UsbDeviceEnumLike[]>;
+}
+
+function normalizeAuthorizedStLink(d: UsbDeviceEnumLike): AuthorizedStLinkDeviceInfo {
+  const out: AuthorizedStLinkDeviceInfo = {
+    vendorId: typeof d.vendorId === 'number' ? d.vendorId : 0,
+    productId: typeof d.productId === 'number' ? d.productId : 0,
+  };
+  const sn = typeof d.serialNumber === 'string' ? d.serialNumber.trim() : '';
+  const prod = typeof d.productName === 'string' ? d.productName.trim() : '';
+  const mfr = typeof d.manufacturerName === 'string' ? d.manufacturerName.trim() : '';
+  if (sn) out.serialNumber = sn;
+  if (prod) out.productName = prod;
+  if (mfr) out.manufacturerName = mfr;
+  return out;
+}
+
+function mergeAuthorizedStLinkDevices(
+  lists: readonly (readonly AuthorizedStLinkDeviceInfo[])[]
+): AuthorizedStLinkDeviceInfo[] {
+  const merged: AuthorizedStLinkDeviceInfo[] = [];
+  const byKey = new Map<string, AuthorizedStLinkDeviceInfo>();
+  for (const list of lists) {
+    for (const item of list) {
+      const key = item.serialNumber
+        ? `${item.vendorId}:${item.productId}:sn:${item.serialNumber}`
+        : `${item.vendorId}:${item.productId}:name:${item.productName ?? ''}:${item.manufacturerName ?? ''}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        if (!existing.productName && item.productName) existing.productName = item.productName;
+        if (!existing.manufacturerName && item.manufacturerName) {
+          existing.manufacturerName = item.manufacturerName;
+        }
+      } else {
+        const copy: AuthorizedStLinkDeviceInfo = { ...item };
+        byKey.set(key, copy);
+        merged.push(copy);
+      }
+    }
+  }
+  return merged;
+}
+
+async function listBridgedStLinkDevices(timeoutMs = 1500): Promise<AuthorizedStLinkDeviceInfo[]> {
+  if (typeof BroadcastChannel !== 'function') return [];
+  const id = `usb-list-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<AuthorizedStLinkDeviceInfo[]>((resolve) => {
+    let ch: BroadcastChannel | null = null;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (list: AuthorizedStLinkDeviceInfo[]) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (ch) {
+        try {
+          ch.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+      resolve(list);
+    };
+    try {
+      ch = new BroadcastChannel(HW_BRIDGE_CHANNEL);
+      timer = setTimeout(() => finish([]), timeoutMs);
+      ch.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+        const msg = ev.data;
+        if (!msg || msg.id !== id || msg.type !== 'usb.listed') return;
+        if (!msg.ok || !Array.isArray(msg.devices)) {
+          finish([]);
+          return;
+        }
+        const out: AuthorizedStLinkDeviceInfo[] = [];
+        for (const raw of msg.devices) {
+          if (!raw || typeof raw !== 'object') continue;
+          const item = raw as Partial<UsbDeviceEnumLike>;
+          if (item.vendorId !== ST_VENDOR_ID) continue;
+          out.push(
+            normalizeAuthorizedStLink({
+              vendorId: item.vendorId,
+              productId: typeof item.productId === 'number' ? item.productId : 0,
+              serialNumber: typeof item.serialNumber === 'string' ? item.serialNumber : undefined,
+              productName: typeof item.productName === 'string' ? item.productName : undefined,
+              manufacturerName: typeof item.manufacturerName === 'string' ? item.manufacturerName : undefined,
+            })
+          );
+        }
+        finish(out);
+      };
+      ch.postMessage({
+        type: 'usb.list',
+        id,
+        filters: [{ vendorId: ST_VENDOR_ID }],
+      });
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+/**
+ * 枚举当前环境已授权的 ST-Link USB 设备（不弹窗，安全捕获异常永不抛出）。
+ * - 若显式传入 `usbImpl` 或存在 `navigator.usb.getDevices`，读取并过滤 ST-Link VID (`0x0483`)；
+ * - 若处于 Worker 桥接环境且支持 `BroadcastChannel('mambo-hw-bridge')`，发送 `usb.list`（1500ms 超时）合并返回。
+ */
+export async function listAuthorizedStLinkDevices(
+  usbImpl?: WebUsbListLike
+): Promise<AuthorizedStLinkDeviceInfo[]> {
+  const readFromUsb = async (usb: WebUsbListLike | undefined): Promise<AuthorizedStLinkDeviceInfo[]> => {
+    if (!usb || typeof usb.getDevices !== 'function') return [];
+    try {
+      const devices = await usb.getDevices();
+      if (!Array.isArray(devices)) return [];
+      return devices
+        .filter((d) => d && d.vendorId === ST_VENDOR_ID)
+        .map((d) => normalizeAuthorizedStLink(d));
+    } catch {
+      return [];
+    }
+  };
+
+  if (usbImpl) {
+    return readFromUsb(usbImpl);
+  }
+
+  const nav = globalThis.navigator as {
+    usb?: WebUsbListLike & { requestDevice?: unknown };
+  } | undefined;
+
+  const direct = await readFromUsb(nav?.usb);
+  const isWorkerBridgeEnv = !nav?.usb || typeof nav.usb.requestDevice !== 'function';
+  if (isWorkerBridgeEnv && typeof BroadcastChannel === 'function') {
+    const bridged = await listBridgedStLinkDevices(1500);
+    return mergeAuthorizedStLinkDevices([direct, bridged]);
+  }
+  return direct;
+}
+
 /** 获取或请求授权 ST-Link USB 设备（单台自动复用；多台已授权时主动弹出选择器避免刷错板卡） */
 export async function requestStLinkUsbDevice(options?: {
   forceChooser?: boolean;
@@ -523,6 +680,16 @@ export class WebUsbStLinkDriver {
 
   public get probeName(): string {
     return this.device.productName?.trim() || `ST-LINK (0x${this.device.productId.toString(16)})`;
+  }
+
+  public get serialNumber(): string | undefined {
+    const sn = this.device.serialNumber?.trim();
+    return sn ? sn : undefined;
+  }
+
+  public get productName(): string | undefined {
+    const name = this.device.productName?.trim();
+    return name ? name : undefined;
   }
 
   public get isDebugMode(): boolean {

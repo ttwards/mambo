@@ -137,6 +137,17 @@ export interface WestTerminalStateHooks {
   onCleanArtifacts?: () => void;
 }
 
+export interface MamboWestTerminalOptions {
+  onOpenBuildAnalyzer?: () => Promise<void>;
+  onOpenPinoutInspector?: () => Promise<void>;
+  onOpenMenuconfig?: () => Promise<void>;
+  onOpenTargetConsole?: () => Promise<void>;
+  onManageProbes?: (subArgs: string[]) => Promise<string | void>;
+  onReproBundle?: (subArgs: string[]) => Promise<string | void>;
+  onFormatFile?: (targetPath?: string) => Promise<string | void>;
+  onManageOverrides?: (subArgs: string[]) => Promise<string | void>;
+}
+
 function toDisplayDiagnosticPath(rawPath: string): string {
   const norm = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
   if (norm.startsWith('workspace/mambo/')) return norm.slice('workspace/mambo/'.length);
@@ -378,6 +389,14 @@ const WEST_SUBCOMMANDS = [
   'status',
   'import',
   'update',
+  'analyze',
+  'pinout',
+  'menuconfig',
+  'console',
+  'probe',
+  'repro',
+  'format',
+  'override',
 ] as const;
 
 const WEST_PYTHON_SOURCE_MAP: Record<string, string> = {
@@ -1091,6 +1110,7 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
   private readonly builtElfByApp = new Map<string, WestBuiltElfEntry>();
   private traceHost: WestTraceHost | undefined;
   private stateHooks: WestTerminalStateHooks = {};
+  private terminalOptions: MamboWestTerminalOptions;
   private running = false;
   private atPrompt = false;
   private pyodidePromise?: Promise<unknown>;
@@ -1119,9 +1139,11 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       optAll?: boolean;
     },
     repoManager?: RepoWorkspaceManager,
-    private readonly onWorkspaceUpdated?: () => void
+    private readonly onWorkspaceUpdated?: () => void,
+    options?: MamboWestTerminalOptions
   ) {
     this.repoManager = repoManager ?? new RepoWorkspaceManager();
+    this.terminalOptions = options ? { ...options } : {};
     this.bashFs = new MamboJustBashFs(fs);
     const customCommands = this.buildCustomCommands();
     this.bash = new Bash({
@@ -1153,6 +1175,10 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
 
   setStateHooks(hooks: WestTerminalStateHooks): void {
     this.stateHooks = hooks;
+  }
+
+  setTerminalOptions(options: MamboWestTerminalOptions): void {
+    this.terminalOptions = { ...this.terminalOptions, ...options };
   }
 
   getLastBuild(): BuildArtifactResult | null {
@@ -1573,6 +1599,14 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       ];
     } else if (cmd === 'west' && prevTokens[1] === 'fault-dump' && partial.startsWith('-')) {
       fixedCandidates = ['-r', '--runner', '--speed', '--freq'];
+    } else if (cmd === 'west' && prevTokens[1] === 'probe' && prevTokens.length === 2) {
+      fixedCandidates = ['list', 'select', 'alias', 'info', '--help'];
+    } else if (cmd === 'west' && prevTokens[1] === 'repro' && prevTokens.length === 2) {
+      fixedCandidates = ['export', 'import', 'share', 'inspect', '--help'];
+    } else if (cmd === 'west' && prevTokens[1] === 'override' && prevTokens.length === 2) {
+      fixedCandidates = ['list', 'unlock', 'revert', 'diff', 'export-patch', '--help'];
+    } else if (cmd === 'west' && prevTokens[1] === 'format' && partial.startsWith('-')) {
+      fixedCandidates = ['--help'];
     } else if (cmd === 'pre-commit' && prevTokens.length === 1) {
       fixedCandidates = ['run'];
     } else if (cmd === 'pre-commit' && prevTokens[1] === 'run' && partial.startsWith('-')) {
@@ -1739,6 +1773,9 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
         '   west update [--project <name>]                       Pull modules declared in west.yml',
         '   west flash [-b <id>] [-r stlink|cmsis-dap] [--speed 4M|1.8M|950k|auto] [--no-verify] [--no-reset]',
         '   west rtt / fault-dump [-r <runner>] [--speed <freq>] / boards / clean',
+        '   west analyze / pinout / menuconfig / console         Open Build Analyzer, Pinout, Kconfig UI & Target Console',
+        '   west probe [list|select|alias] / repro [export|import]  Manage multi-probes & repro bundles',
+        '   west format [file] / override [list|unlock|revert|export-patch]  Format C/H & manage SDK overrides',
         '   pre-commit run [--all-files]                         Run formatting & SPDX checks',
         '',
         '2. ARM LLVM binutils & Binary Inspection (short / llvm-* / arm-zephyr-eabi-* / arm-none-eabi-*):',
@@ -1769,6 +1806,9 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       '   west update [--project <name>]                       按 west.yml 拉取外部模块源码',
       '   west flash [-b <id>] [-r stlink|cmsis-dap] [--speed 4M|1.8M|950k|auto] [--no-verify] [--no-reset]',
       '   west rtt / fault-dump [-r <runner>] [--speed <freq>] / boards / clean',
+      '   west analyze / pinout / menuconfig / console         打开内存分析器、引脚/DTS 检视、Kconfig 面板与目标板控制台',
+      '   west probe [list|select|alias] / repro [export|import]  多探针管理切换与一键现场分享包导出/还原',
+      '   west format [file] / override [list|unlock|revert|export-patch]  C/H 代码格式化与上游 SDK 覆写管理',
       '   pre-commit run [--all-files]                         代码规范与 SPDX 静态检查',
       '',
       '2. ARM LLVM binutils 与二进制检视 (短名 / llvm-* / arm-zephyr-eabi-* / arm-none-eabi-*):',
@@ -3200,6 +3240,275 @@ except BaseException:
       };
     }
 
+    if (sub === 'analyze') {
+      if (args.includes('-h') || args.includes('--help')) {
+        return { stdout: 'usage: west analyze\n打开构建内存分析器 (Build Analyzer)，可视化查看 Flash/RAM 占用与符号排行。\n', stderr: '', exitCode: 0 };
+      }
+      try {
+        if (this.terminalOptions.onOpenBuildAnalyzer) {
+          await this.terminalOptions.onOpenBuildAnalyzer();
+        } else {
+          await vscode.commands.executeCommand('mambo.openBuildAnalyzer');
+        }
+        return { stdout: '[west analyze] 已打开构建内存分析器 (Build Analyzer)。\n', stderr: '', exitCode: 0 };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west analyze] 打开失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'pinout') {
+      if (args.includes('-h') || args.includes('--help')) {
+        return { stdout: 'usage: west pinout\n打开板卡引脚复用与 DeviceTree 冲突检视器。\n', stderr: '', exitCode: 0 };
+      }
+      try {
+        if (this.terminalOptions.onOpenPinoutInspector) {
+          await this.terminalOptions.onOpenPinoutInspector();
+        } else {
+          await vscode.commands.executeCommand('mambo.openPinoutInspector');
+        }
+        return {
+          stdout: `[west pinout] 已打开板卡引脚与 DeviceTree 检视器 (board=${defaults.board})。\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west pinout] 打开失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'menuconfig') {
+      if (args.includes('-h') || args.includes('--help')) {
+        return { stdout: 'usage: west menuconfig\n打开浏览器端可视化 Kconfig Menuconfig 编辑器。\n', stderr: '', exitCode: 0 };
+      }
+      try {
+        if (this.terminalOptions.onOpenMenuconfig) {
+          await this.terminalOptions.onOpenMenuconfig();
+        } else {
+          await vscode.commands.executeCommand('mambo.openMenuconfig');
+        }
+        return {
+          stdout: `[west menuconfig] 已打开可视化 Kconfig Menuconfig (app=${defaults.app}, board=${defaults.board})。\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west menuconfig] 打开失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'console') {
+      if (args.includes('-h') || args.includes('--help')) {
+        return { stdout: 'usage: west console\n打开目标板彩色日志与 Zephyr Shell 交互控制台。\n', stderr: '', exitCode: 0 };
+      }
+      try {
+        if (this.terminalOptions.onOpenTargetConsole) {
+          await this.terminalOptions.onOpenTargetConsole();
+        } else {
+          await vscode.commands.executeCommand('mambo.openTargetConsole');
+        }
+        return {
+          stdout: `[west console] 已打开目标板彩色日志与 Zephyr Shell 控制台 (board=${defaults.board})。\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west console] 打开失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'probe') {
+      const subArgs = args.slice(1);
+      if (subArgs.includes('-h') || subArgs.includes('--help')) {
+        return {
+          stdout: 'usage: west probe [list|select <id|serial>|alias <id> <name>|info]\n管理、枚举、别名标记或切换多台 ST-Link / CMSIS-DAP 调试探针。\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      try {
+        if (this.terminalOptions.onManageProbes) {
+          const msg = await this.terminalOptions.onManageProbes(subArgs);
+          const out = typeof msg === 'string' && msg.trim().length > 0
+            ? (msg.endsWith('\n') ? msg : `${msg}\n`)
+            : '[west probe] 探针管理操作已完成。\n';
+          return { stdout: out, stderr: '', exitCode: 0 };
+        }
+        const core = this.getCoreAdapter();
+        if ((subArgs.length === 0 || subArgs[0] === 'list') && core?.listConnectedProbes) {
+          const list = await core.listConnectedProbes();
+          if (list.length === 0) {
+            return {
+              stdout: '[west probe] 当前未检测到已授权在线探针；请点击侧边栏探针选择或运行 `west flash` 完成首次浏览器授权。\n',
+              stderr: '',
+              exitCode: 0,
+            };
+          }
+          const lines = list.map((p, idx) => {
+            const vid = p.vendorId.toString(16).padStart(4, '0');
+            const pid = p.productId.toString(16).padStart(4, '0');
+            return `  [${idx}] ${p.kind.padEnd(10)} ${vid}:${pid}  SN=${p.serialNumber || '(none)'}  ${p.productName || ''}`.trimEnd();
+          });
+          return { stdout: `[west probe] 在线探针 (${list.length}):\n${lines.join('\n')}\n`, stderr: '', exitCode: 0 };
+        }
+        await vscode.commands.executeCommand('mambo.selectProbe');
+        return { stdout: '[west probe] 已打开多探针管理与切换面板。\n', stderr: '', exitCode: 0 };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west probe] 操作失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'repro') {
+      const subArgs = args.slice(1);
+      if (subArgs.includes('-h') || subArgs.includes('--help')) {
+        return {
+          stdout: 'usage: west repro [export|import <file>|share|inspect]\n导出、导入或分享一键可复现现场包 (.mambo-repro.json)。\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      try {
+        if (this.terminalOptions.onReproBundle) {
+          const msg = await this.terminalOptions.onReproBundle(subArgs);
+          const out = typeof msg === 'string' && msg.trim().length > 0
+            ? (msg.endsWith('\n') ? msg : `${msg}\n`)
+            : '[west repro] 现场分享包操作已完成。\n';
+          return { stdout: out, stderr: '', exitCode: 0 };
+        }
+        if (subArgs[0] === 'import') {
+          await vscode.commands.executeCommand('mambo.importReproBundle');
+          return { stdout: '[west repro] 已触发可复现现场包导入流程。\n', stderr: '', exitCode: 0 };
+        }
+        await vscode.commands.executeCommand('mambo.exportReproBundle');
+        return { stdout: '[west repro] 已触发可复现现场包导出流程。\n', stderr: '', exitCode: 0 };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west repro] 操作失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'format') {
+      const subArgs = args.slice(1);
+      if (subArgs.includes('-h') || subArgs.includes('--help')) {
+        return {
+          stdout: 'usage: west format [path/to/file.c]\n使用仓库 .clang-format 格式化指定（或当前活动编辑器中的）C/C++ 源码。\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      const rawTarget = subArgs.find((a) => !a.startsWith('-'));
+      const targetPath = rawTarget ? this.resolvePath(rawTarget, _ctx.cwd) : undefined;
+      try {
+        if (this.terminalOptions.onFormatFile) {
+          const msg = await this.terminalOptions.onFormatFile(targetPath);
+          const out = typeof msg === 'string' && msg.trim().length > 0
+            ? (msg.endsWith('\n') ? msg : `${msg}\n`)
+            : `[west format] 格式化完成${targetPath ? `: ${targetPath}` : ''}。\n`;
+          return { stdout: out, stderr: '', exitCode: 0 };
+        }
+        if (targetPath && !this.fs.hasFile(targetPath)) {
+          return { stdout: '', stderr: `[west format] 文件不存在: ${targetPath}\n`, exitCode: 1 };
+        }
+        await vscode.commands.executeCommand('mambo.formatDocument');
+        return {
+          stdout: `[west format] 已触发 .clang-format 格式化${targetPath ? ` (${targetPath})` : ''}。\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west format] 格式化失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
+    if (sub === 'override') {
+      const subArgs = args.slice(1);
+      if (subArgs.includes('-h') || subArgs.includes('--help')) {
+        return {
+          stdout: 'usage: west override [list|unlock <path>|revert <path>|diff|export-patch]\n管理上游 Zephyr / HAL SDK 只读树的文件解锁覆写与独立补丁导出。\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      try {
+        if (this.terminalOptions.onManageOverrides) {
+          const msg = await this.terminalOptions.onManageOverrides(subArgs);
+          const out = typeof msg === 'string' && msg.trim().length > 0
+            ? (msg.endsWith('\n') ? msg : `${msg}\n`)
+            : '[west override] SDK 覆写管理操作已完成。\n';
+          return { stdout: out, stderr: '', exitCode: 0 };
+        }
+        const fsWithOverlay = this.fs as MamboFsProvider & {
+          getZephyrOverlay?: () =>
+            | {
+                listOverrides?: () => Array<{ path: string; modified: boolean; byteLength: number }>;
+                exportOverridesPatch?: () => string;
+              }
+            | undefined;
+        };
+        const overlay = fsWithOverlay.getZephyrOverlay?.();
+        if (subArgs[0] === 'export-patch' || subArgs[0] === 'diff') {
+          if (overlay?.exportOverridesPatch) {
+            const patch = overlay.exportOverridesPatch();
+            return {
+              stdout: patch ? `${patch}\n` : '[west override] 当前无已修改的 SDK 覆写补丁。\n',
+              stderr: '',
+              exitCode: 0,
+            };
+          }
+          await vscode.commands.executeCommand('mambo.exportSdkOverridePatch');
+          return { stdout: '[west override] 已触发 SDK 覆写独立补丁导出。\n', stderr: '', exitCode: 0 };
+        }
+        const list = overlay?.listOverrides?.() ?? [];
+        if (list.length === 0) {
+          return {
+            stdout: '[west override] 当前无已解锁的上游 SDK 覆写文件（可在资源管理器右键点击 zephyr/ 或 modules/ 文件解锁）。\n',
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        const lines = list.map(
+          (item) => `  [OVR${item.modified ? '*' : ''}] ${item.path} (${item.byteLength} B)`
+        );
+        return {
+          stdout: `[west override] 已解锁 SDK 覆写 (${list.length}):\n${lines.join('\n')}\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west override] 操作失败: ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
     // 检查自定义 west-commands.yml 扩展命令
     if (sub) {
       const customCmd = this.findCustomWestCommand(sub);
@@ -3382,15 +3691,85 @@ except BaseException:
   ): Promise<{ snapshot: TargetFaultSnapshot; findings: string[]; summary: string }> {
     const core = this.getCoreAdapter();
     const defaults = this.getDefaults();
+    const effectiveRunner = runner ?? defaults.runner;
     const effectiveSpeed =
       swdSpeedKhz !== undefined
         ? swdSpeedKhz
         : defaults.swdSpeedKhz && defaults.swdSpeedKhz > 0
           ? defaults.swdSpeedKhz
           : undefined;
+
+    if (core?.inspectCrash) {
+      const report = await core.inspectCrash(effectiveRunner, defaults.board, effectiveSpeed);
+      const snapshot: TargetFaultSnapshot = {
+        cfsr: report.registers.cfsr,
+        hfsr: report.registers.hfsr,
+        dfsr: report.registers.dfsr,
+        afsr: report.registers.afsr,
+        mmfar: report.registers.mmfar,
+        bfar: report.registers.bfar,
+        pc: report.exceptionFrame?.pc ?? report.coreRegs?.pc,
+        lr: report.exceptionFrame?.lr ?? report.coreRegs?.lr,
+        sp: report.exceptionFrame?.frameAddress ?? report.coreRegs?.sp,
+        psr: report.exceptionFrame?.xpsr ?? report.coreRegs?.xpsr,
+        source: 'swd',
+        rawText: report.summary,
+      };
+      const findings =
+        report.diagnoses.length > 0
+          ? report.diagnoses.map((d) => `${d.title}: ${d.explanation}`)
+          : decodeCortexMFault(snapshot);
+      const hex32 = (v: number) => `0x${(v >>> 0).toString(16).padStart(8, '0')}`;
+      const lines: string[] = [
+        `[fault-dump] source=swd board=${report.board}`,
+        `  状态: ${report.faultTitle}`,
+        `  CFSR=${hex32(report.registers.cfsr)}  HFSR=${hex32(report.registers.hfsr)}  DFSR=${hex32(report.registers.dfsr)}`,
+        `  MMFAR=${hex32(report.registers.mmfar)}  BFAR=${hex32(report.registers.bfar)}  ICSR=${hex32(report.registers.icsr)} (${report.icsr.activeExceptionName})`,
+      ];
+      if (snapshot.pc !== undefined || snapshot.lr !== undefined || snapshot.sp !== undefined) {
+        lines.push(
+          [
+            snapshot.pc !== undefined ? `PC=${hex32(snapshot.pc)}` : '',
+            snapshot.lr !== undefined ? `LR=${hex32(snapshot.lr)}` : '',
+            snapshot.sp !== undefined ? `SP=${hex32(snapshot.sp)}` : '',
+            snapshot.psr !== undefined ? `xPSR=${hex32(snapshot.psr)}` : '',
+          ]
+            .filter(Boolean)
+            .join('  ')
+            .replace(/^/, '  ')
+        );
+      }
+      for (const diag of report.diagnoses) {
+        lines.push(`  -> [${diag.code}] ${diag.title}`);
+        lines.push(`     原因: ${diag.explanation}`);
+        if (diag.suggestions.length > 0) {
+          lines.push(`     建议: ${diag.suggestions[0]}`);
+        }
+      }
+      if (report.diagnoses.length === 0) {
+        for (const f of findings) {
+          lines.push(`  -> ${f}`);
+        }
+      }
+      if (report.backtrace.length > 0) {
+        lines.push('  调用栈 (Backtrace):');
+        for (const frame of report.backtrace.slice(0, 8)) {
+          lines.push(
+            `    #${frame.frameIndex} ${frame.addressHex} ${frame.symbol}+0x${frame.offset.toString(16)} [${frame.confidence}]`
+          );
+        }
+      }
+      if (report.warnings.length > 0) {
+        for (const w of report.warnings) {
+          lines.push(`  [warn] ${w}`);
+        }
+      }
+      return { snapshot, findings, summary: lines.join('\n') };
+    }
+
     let snapshot: TargetFaultSnapshot;
     if (core?.readFaultRegisters) {
-      snapshot = await core.readFaultRegisters(runner ?? defaults.runner, effectiveSpeed);
+      snapshot = await core.readFaultRegisters(effectiveRunner, effectiveSpeed);
     } else {
       snapshot = {
         source: 'mock',

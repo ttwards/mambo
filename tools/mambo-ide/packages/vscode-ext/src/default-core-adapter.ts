@@ -9,12 +9,16 @@ import * as vscode from 'vscode';
 import {
   BOARD_SPECS,
   CortexMRspServer,
+  HW_BRIDGE_CHANNEL,
   MamboCompilerPipeline,
   ObjectCache,
   PyodideConfigScheduler,
+  STLINK_PIDS,
+  ST_VENDOR_ID,
   WebUsbStLinkDriver,
   WebHidCmsisDapDriver,
   clearPersistentAssetCache,
+  createBrowserConfigCodegenRunner,
   createCmsisDapDebugTransport,
   createStLinkDebugTransport,
   createWasiLlvmApplication,
@@ -25,17 +29,23 @@ import {
   fileTreeToFlatMap,
   flatMapToFileTree,
   hasWasmJspi,
+  inspectCortexMCrash,
   loadGdbWasmAssets,
   parseCMakeLists,
   parseCompilerDiagnostics,
   parseDotConfig,
   requestCmsisDapHidDevice,
   requestStLinkUsbDevice,
+  sha256Hex,
   startArmGdbSession,
   stlinkKhzToSwdDivisor,
   textDecoder,
   textEncoder,
+  toBytes,
   validateFirmwareImage,
+  type BrowserConfigCodegenResult,
+  type ConfigCodegenArtifacts,
+  type CrashInspectionReport,
   type DownloadProgressCallback,
   type GdbWasmAssets,
   type PipelineBoardManifest,
@@ -165,6 +175,73 @@ interface LoadedBoardSdkBundle {
   meta: SdkMetadataSnapshot;
   sdkFiles: Record<string, string | Uint8Array>;
   prewarmRawBytes?: Uint8Array;
+}
+
+interface AssetsManifestSnapshot {
+  fileHashes?: Record<string, { size: number; sha256: string }>;
+  formatter?: {
+    clangFormatWasmGz?: string;
+  };
+  lsp?: {
+    webTreeSitterJs?: string;
+    treeSitterWasmGz?: string;
+    treeSitterCWasmGz?: string;
+  };
+}
+
+interface ConnectedProbeEntry {
+  kind: 'stlink' | 'cmsis-dap';
+  vendorId: number;
+  productId: number;
+  serialNumber?: string;
+  productName?: string;
+  index?: number;
+}
+
+const CORTEX_M_DHCSR_ADDR = 0xe000edf0;
+const CORTEX_M_DCRSR_ADDR = 0xe000edf4;
+const CORTEX_M_DCRDR_ADDR = 0xe000edf8;
+const DHCSR_S_HALT = 1 << 17;
+const DHCSR_S_REGRDY = 1 << 16;
+
+function normalizeAssetRelPath(raw: string): string {
+  return raw.trim().replace(/^\/+/, '').replace(/^assets\//, '');
+}
+
+async function queryHwBridge<T>(
+  requestType: string,
+  responseType: string,
+  extraPayload: Record<string, unknown> = {},
+  timeoutMs = 2000
+): Promise<T | null> {
+  if (typeof BroadcastChannel !== 'function') return null;
+  const id = `hwq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const ch = new BroadcastChannel(HW_BRIDGE_CHANNEL);
+    const finish = (val: T | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ch.close();
+      } catch {
+        // ignore
+      }
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    ch.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+      const msg = ev.data;
+      if (!msg || msg.id !== id || msg.type !== responseType) return;
+      finish(msg as unknown as T);
+    };
+    try {
+      ch.postMessage({ type: requestType, id, ...extraPayload });
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 const DEFAULT_BOARD_CPU_FREQ_HZ: Record<SupportedBoardId, number> = {
@@ -507,7 +584,14 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
   private readonly sdkCache = new Map<SdkCacheKey, Promise<LoadedBoardSdkBundle>>();
   private readonly tracingSdkAvailability = new Map<SupportedBoardId, boolean>();
   private sdkIndexPromise?: Promise<unknown>;
-  private assetHashesPromise?: Promise<Record<string, { size: number; sha256: string }>>;
+  private assetsManifestPromise?: Promise<AssetsManifestSnapshot | null>;
+  private clangFormatWasmPromise?: Promise<Uint8Array | null>;
+  private treeSitterAssetsPromise?: Promise<{
+    jsUrl: string;
+    coreWasmBytes: Uint8Array;
+    cWasmBytes: Uint8Array;
+  } | null>;
+  private readonly preferredSerialByKind: Partial<Record<'stlink' | 'cmsis-dap', string>> = {};
   private readonly pythonSyncedBoards = new Set<SupportedBoardId>();
 
   constructor(options: DefaultCoreAdapterOptions) {
@@ -600,23 +684,287 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     return available;
   }
 
-  private async getAssetContentHash(relPath: string): Promise<string | undefined> {
-    if (!this.assetHashesPromise) {
+  private async getAssetsManifest(): Promise<AssetsManifestSnapshot | null> {
+    if (!this.assetsManifestPromise) {
       const manifestUrl = joinUrl(this.assetsBaseUrl, 'assets-manifest.json');
-      this.assetHashesPromise = fetch(manifestUrl, { cache: 'no-store' })
+      this.assetsManifestPromise = fetch(manifestUrl, { cache: 'no-store' })
         .then(async (resp) => {
-          if (!resp.ok) return {};
+          if (!resp.ok) return null;
           const ct = resp.headers?.get?.('content-type')?.toLowerCase() ?? '';
-          if (ct.includes('text/html')) return {};
-          const parsed = (await resp.json()) as {
-            fileHashes?: Record<string, { size: number; sha256: string }>;
-          };
-          return parsed?.fileHashes && typeof parsed.fileHashes === 'object' ? parsed.fileHashes : {};
+          if (ct.includes('text/html')) return null;
+          const parsed = (await resp.json()) as AssetsManifestSnapshot;
+          return parsed && typeof parsed === 'object' ? parsed : null;
         })
-        .catch(() => ({}));
+        .catch(() => null);
     }
-    const map = await this.assetHashesPromise;
-    return map[relPath.replace(/^\/+/, '')]?.sha256;
+    return this.assetsManifestPromise;
+  }
+
+  private async getAssetContentHash(relPath: string): Promise<string | undefined> {
+    const manifest = await this.getAssetsManifest();
+    const map = manifest?.fileHashes;
+    if (!map || typeof map !== 'object') return undefined;
+    const clean = relPath.replace(/^\/+/, '');
+    return map[clean]?.sha256 ?? map[normalizeAssetRelPath(clean)]?.sha256;
+  }
+
+  setPreferredProbeSerial(kind: 'stlink' | 'cmsis-dap', serial?: string): void {
+    const trimmed = serial?.trim();
+    if (trimmed) {
+      this.preferredSerialByKind[kind] = trimmed;
+    } else {
+      delete this.preferredSerialByKind[kind];
+    }
+  }
+
+  getPreferredProbeSerial(kind: 'stlink' | 'cmsis-dap'): string | undefined {
+    return this.preferredSerialByKind[kind];
+  }
+
+  private requestPreferredStLink() {
+    const preferredSerial = this.preferredSerialByKind.stlink;
+    return preferredSerial ? requestStLinkUsbDevice({ preferredSerial }) : requestStLinkUsbDevice();
+  }
+
+  private async requestPreferredCmsisDap() {
+    const preferredSerial = this.preferredSerialByKind['cmsis-dap'];
+    if (preferredSerial) {
+      const nav = (globalThis as {
+        navigator?: {
+          hid?: {
+            getDevices?(): Promise<
+              Array<Awaited<ReturnType<typeof requestCmsisDapHidDevice>> & { serialNumber?: string }>
+            >;
+          };
+        };
+      }).navigator;
+      if (typeof nav?.hid?.getDevices === 'function') {
+        try {
+          const existing = await nav.hid.getDevices();
+          const matched = existing.find((d, idx) => {
+            const sn = (d.serialNumber ?? '').trim();
+            if (sn && sn === preferredSerial) return true;
+            if ((d.productName ?? '').trim() === preferredSerial) return true;
+            if (`hid-${idx}` === preferredSerial || String(idx) === preferredSerial) return true;
+            return false;
+          });
+          if (matched) return matched;
+        } catch {
+          // 忽略枚举异常，回退标准请求流程
+        }
+      }
+    }
+    const requestDap = requestCmsisDapHidDevice as (options?: {
+      preferredSerial?: string;
+    }) => ReturnType<typeof requestCmsisDapHidDevice>;
+    return preferredSerial ? requestDap({ preferredSerial }) : requestDap();
+  }
+
+  async listConnectedProbes(): Promise<ConnectedProbeEntry[]> {
+    const probes: ConnectedProbeEntry[] = [];
+    const nav = (globalThis as {
+      navigator?: {
+        usb?: {
+          getDevices?(): Promise<
+            Array<{
+              vendorId: number;
+              productId: number;
+              serialNumber?: string;
+              productName?: string;
+            }>
+          >;
+        };
+        hid?: {
+          getDevices?(): Promise<
+            Array<{
+              vendorId: number;
+              productId: number;
+              serialNumber?: string;
+              productName?: string;
+            }>
+          >;
+        };
+      };
+    }).navigator;
+
+    // 1. 枚举已授权 WebUSB ST-Link 探针（主线程直读优先，Worker 环境走 BroadcastChannel 桥接）
+    try {
+      if (typeof nav?.usb?.getDevices === 'function') {
+        const usbDevices = await nav.usb.getDevices();
+        for (const d of usbDevices) {
+          if (d.vendorId === ST_VENDOR_ID && (STLINK_PIDS as readonly number[]).includes(d.productId)) {
+            probes.push({
+              kind: 'stlink',
+              vendorId: d.vendorId,
+              productId: d.productId,
+              serialNumber: d.serialNumber?.trim() || undefined,
+              productName: d.productName?.trim() || undefined,
+            });
+          }
+        }
+      } else {
+        const filters = STLINK_PIDS.map((productId) => ({ vendorId: ST_VENDOR_ID, productId }));
+        const bridged = await queryHwBridge<{
+          ok?: boolean;
+          devices?: Array<{
+            vendorId: number;
+            productId: number;
+            serialNumber?: string;
+            productName?: string;
+          }>;
+        }>('usb.list', 'usb.listed', { filters });
+        if (bridged?.ok && Array.isArray(bridged.devices)) {
+          for (const d of bridged.devices) {
+            probes.push({
+              kind: 'stlink',
+              vendorId: Number(d.vendorId) || 0,
+              productId: Number(d.productId) || 0,
+              serialNumber: d.serialNumber?.trim() || undefined,
+              productName: d.productName?.trim() || undefined,
+            });
+          }
+        }
+      }
+    } catch {
+      // 安全聚合，ST-Link 枚举失败不抛错
+    }
+
+    // 2. 枚举已授权 WebHID CMSIS-DAP 探针
+    try {
+      if (typeof nav?.hid?.getDevices === 'function') {
+        const hidDevices = await nav.hid.getDevices();
+        for (let index = 0; index < hidDevices.length; index++) {
+          const d = hidDevices[index];
+          probes.push({
+            kind: 'cmsis-dap',
+            vendorId: d.vendorId,
+            productId: d.productId,
+            serialNumber: d.serialNumber?.trim() || undefined,
+            productName: d.productName?.trim() || undefined,
+            index,
+          });
+        }
+      } else {
+        const bridged = await queryHwBridge<{
+          ok?: boolean;
+          devices?: Array<{
+            index?: number;
+            vendorId: number;
+            productId: number;
+            serialNumber?: string;
+            productName?: string;
+          }>;
+        }>('hid.list', 'hid.listed');
+        if (bridged?.ok && Array.isArray(bridged.devices)) {
+          for (let i = 0; i < bridged.devices.length; i++) {
+            const d = bridged.devices[i];
+            probes.push({
+              kind: 'cmsis-dap',
+              vendorId: Number(d.vendorId) || 0,
+              productId: Number(d.productId) || 0,
+              serialNumber: d.serialNumber?.trim() || undefined,
+              productName: d.productName?.trim() || undefined,
+              index: typeof d.index === 'number' ? d.index : i,
+            });
+          }
+        }
+      }
+    } catch {
+      // 安全聚合，CMSIS-DAP 枚举失败不抛错
+    }
+
+    return probes;
+  }
+
+  async loadClangFormatWasmBytes(): Promise<Uint8Array | null> {
+    if (!this.clangFormatWasmPromise) {
+      this.clangFormatWasmPromise = (async () => {
+        try {
+          const manifest = await this.getAssetsManifest();
+          const relPath = normalizeAssetRelPath(
+            manifest?.formatter?.clangFormatWasmGz ?? 'toolchain/clang-format-cli.wasm.gz'
+          );
+          const url = joinUrl(this.assetsBaseUrl, relPath);
+          const contentHash = await this.getAssetContentHash(relPath);
+          return await fetchGzipAndValidate(url, {
+            expected: 'wasm',
+            contentHash,
+          });
+        } catch {
+          this.clangFormatWasmPromise = undefined;
+          return null;
+        }
+      })();
+    }
+    return this.clangFormatWasmPromise;
+  }
+
+  async loadTreeSitterAssets(): Promise<{
+    jsUrl: string;
+    coreWasmBytes: Uint8Array;
+    cWasmBytes: Uint8Array;
+  } | null> {
+    if (!this.treeSitterAssetsPromise) {
+      this.treeSitterAssetsPromise = (async () => {
+        try {
+          const manifest = await this.getAssetsManifest();
+          const jsRel = normalizeAssetRelPath(
+            manifest?.lsp?.webTreeSitterJs ?? 'toolchain/web-tree-sitter.js'
+          );
+          const coreRel = normalizeAssetRelPath(
+            manifest?.lsp?.treeSitterWasmGz ?? 'toolchain/tree-sitter.wasm.gz'
+          );
+          const cRel = normalizeAssetRelPath(
+            manifest?.lsp?.treeSitterCWasmGz ?? 'toolchain/tree-sitter-c.wasm.gz'
+          );
+          const jsUrl = joinUrl(this.assetsBaseUrl, jsRel);
+
+          // 若清单未显式登记 web-tree-sitter.js，先轻量探测其同源可用性避免返回 404/HTML URL
+          const jsListedInManifest = Boolean(
+            manifest?.lsp?.webTreeSitterJs || manifest?.fileHashes?.[jsRel]
+          );
+          if (!jsListedInManifest) {
+            const headResp = await fetch(jsUrl, { method: 'HEAD' });
+            if (headResp.ok) {
+              const ct = headResp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+              if (ct.includes('text/html')) return null;
+            } else if (headResp.status === 405) {
+              const getResp = await fetch(jsUrl);
+              if (!getResp.ok) return null;
+              const ct = getResp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+              if (ct.includes('text/html')) return null;
+            } else {
+              return null;
+            }
+          }
+
+          const [coreHash, cHash] = await Promise.all([
+            this.getAssetContentHash(coreRel),
+            this.getAssetContentHash(cRel),
+          ]);
+          const [coreWasmBytes, cWasmBytes] = await Promise.all([
+            fetchGzipAndValidate(joinUrl(this.assetsBaseUrl, coreRel), {
+              expected: 'wasm',
+              contentHash: coreHash,
+            }),
+            fetchGzipAndValidate(joinUrl(this.assetsBaseUrl, cRel), {
+              expected: 'wasm',
+              contentHash: cHash,
+            }),
+          ]);
+
+          return { jsUrl, coreWasmBytes, cWasmBytes };
+        } catch {
+          this.treeSitterAssetsPromise = undefined;
+          return null;
+        }
+      })();
+    }
+    const result = await this.treeSitterAssetsPromise;
+    if (!result) {
+      this.treeSitterAssetsPromise = undefined;
+    }
+    return result;
   }
 
   private async ensureWasmModule(onLog?: (line: string) => void): Promise<WebAssembly.Module> {
@@ -930,6 +1278,149 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     return bundle.meta;
   }
 
+  async getSdkOverlayBundle(board: SupportedBoardId): Promise<{
+    sdkFiles: Record<string, string | Uint8Array>;
+    zephyrCommit?: string;
+    includeDirs: string[];
+    defines: string[];
+  }> {
+    const bundle = await this.ensureBoardSdk(board, { tracing: false });
+    return {
+      sdkFiles: bundle.sdkFiles,
+      zephyrCommit: bundle.meta.zephyrCommit ?? undefined,
+      includeDirs: [...bundle.manifest.includeDirs],
+      defines: [...bundle.manifest.commonDefines],
+    };
+  }
+
+  async regenerateConfigWithPyodide(
+    board: SupportedBoardId,
+    app: string,
+    prjConfText: string,
+    overlayText: string,
+    runPython?: (code: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>
+  ): Promise<{
+    engine: 'pyodide-real' | 'deterministic-fallback';
+    durationMs: number;
+    warnings: string[];
+    dotConfig: string;
+    autoconfH: string;
+    zephyrDts: string;
+    devicetreeGeneratedH: string;
+  }> {
+    const startMs = Date.now();
+    const sdkBundle = await this.ensureBoardSdk(board, { tracing: false });
+    const baseCfg = sdkBundle.rawManifest.baselineConfig;
+    const readSdkText = (rawPath: string): string => {
+      const norm = rawPath.replace(/^\/+/, '');
+      const entry = sdkBundle.sdkFiles[norm];
+      if (typeof entry === 'string') return entry;
+      if (entry instanceof Uint8Array) return textDecoder.decode(entry);
+      return '';
+    };
+
+    const baseDotConfig = readSdkText(baseCfg?.dotConfig ?? 'sdk/build/zephyr/.config');
+    const baseZephyrDts = readSdkText(baseCfg?.zephyrDts ?? 'sdk/build/zephyr/zephyr.dts');
+    const baseAutoconfH = readSdkText(
+      baseCfg?.autoconfH ?? 'sdk/build/zephyr/include/generated/zephyr/autoconf.h'
+    );
+    const baseDtGenH = readSdkText(
+      baseCfg?.devicetreeGeneratedH ??
+        'sdk/build/zephyr/include/generated/zephyr/devicetree_generated.h'
+    );
+
+    const baseline: ConfigCodegenArtifacts = {
+      dotConfig: baseDotConfig,
+      autoconfH: baseAutoconfH,
+      zephyrDts: baseZephyrDts,
+      devicetreeGeneratedH: baseDtGenH,
+      kconfigValues: parseDotConfig(baseDotConfig),
+    };
+
+    const spec = BOARD_SPECS[board];
+    const boardDts = readSdkText(spec.defaultDtsPath) || baseZephyrDts;
+    const boardDefconfig = readSdkText(spec.defaultDefconfigPath);
+    const normApp = app.trim().replace(/^\/+|\/+$/g, '');
+    const appPrefix = normApp && normApp !== '.' ? `${normApp}/` : '';
+    const boardConfPath = `${appPrefix}boards/${board}.conf`;
+    const boardOverlayPath = `${appPrefix}boards/${board}.overlay`;
+    const boardConf = this.fs.hasFile(boardConfPath) ? this.fs.readTextFile(boardConfPath) : '';
+    const boardOverlay = this.fs.hasFile(boardOverlayPath)
+      ? this.fs.readTextFile(boardOverlayPath)
+      : '';
+
+    const mergedPrjConf = [prjConfText, boardConf].filter((s) => s.trim().length > 0).join('\n');
+    const mergedOverlay = [overlayText, boardOverlay]
+      .filter((s) => s.trim().length > 0)
+      .join('\n\n');
+
+    const effectiveRunPython =
+      runPython ??
+      (async () => ({
+        stdout: '',
+        stderr: '未注入浏览器 Pyodide Python 执行器，自动降级为增强确定性合并',
+        exitCode: 1,
+      }));
+
+    let engine: 'pyodide-real' | 'deterministic-fallback' = 'deterministic-fallback';
+    let warnings: string[] = [];
+
+    const runner = createBrowserConfigCodegenRunner(effectiveRunPython, {
+      getBaseline: () => baseline,
+    });
+    const scheduler = new PyodideConfigScheduler({
+      runEdtlibAndKconfiglib: async (input, fingerprint) => {
+        const res = (await runner(input, fingerprint)) as BrowserConfigCodegenResult;
+        engine = res.engine;
+        warnings = [...res.warnings];
+        return res;
+      },
+    });
+
+    const generated = await scheduler.generate({
+      board,
+      boardDts,
+      boardDefconfig,
+      prjConf: mergedPrjConf,
+      appOverlay: mergedOverlay || undefined,
+    });
+
+    const dotConfig = generated.dotConfig;
+    const autoconfH = generated.autoconfH;
+    const zephyrDts = generated.zephyrDts;
+    const devicetreeGeneratedH = generated.devicetreeGeneratedH;
+
+    await Promise.all([
+      this.fs.writeTextFile('build/zephyr/.config', dotConfig),
+      this.fs.writeTextFile('build/zephyr/zephyr.dts', zephyrDts),
+      this.fs.writeTextFile('build/zephyr/include/generated/zephyr/autoconf.h', autoconfH),
+      this.fs.writeTextFile(
+        'build/zephyr/include/generated/zephyr/devicetree_generated.h',
+        devicetreeGeneratedH
+      ),
+    ]);
+
+    if (generated.success && generated.fingerprint) {
+      this.getCodegen('standard').seedBaseline(generated.fingerprint, {
+        dotConfig,
+        autoconfH,
+        zephyrDts,
+        devicetreeGeneratedH,
+        kconfigValues: parseDotConfig(dotConfig),
+      });
+    }
+
+    return {
+      engine,
+      durationMs: Date.now() - startMs,
+      warnings,
+      dotConfig,
+      autoconfH,
+      zephyrDts,
+      devicetreeGeneratedH,
+    };
+  }
+
   async getSdkTraceMetadata(
     board: SupportedBoardId,
     tracing?: boolean
@@ -1110,17 +1601,13 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       };
       const extraOverlay = readOptFile(options.extraOverlay);
       const rawExtraConf = readOptFile(options.extraConf);
-      // 将 SDK variant（tracing / standard）显式纳入配置指纹注释行（不影响 Kconfig 解析，却彻底隔离对象缓存键）
-      const extraConf =
-        sdkBundle.variant === 'tracing'
-          ? `${rawExtraConf ? `${rawExtraConf}\n` : ''}# mambo-sdk-variant=tracing`
-          : rawExtraConf;
 
-      // 自动探测工作区中对底层 drivers/ / lib/ / boards/ 的脏文件修改，作为 sdkOverrides 现场重编
-      const sdkOverrides: Record<string, string> = {};
+      // 自动探测工作区中对底层 drivers/ / lib/ / boards/ / include/ 的脏文件修改，
+      // 以及 ZephyrOverlay 中用户已解锁覆写的 zephyr/ / modules/ 文件，作为 sdkOverrides 现场重编
+      const sdkOverrides: Record<string, string | Uint8Array> = {};
       for (const d of this.fs.getDirtyFiles()) {
         if (d.status === 'deleted') continue;
-        if (/^(?:mambo\/)?(?:drivers|lib|boards)\//.test(d.path) && fsFiles.has(d.path)) {
+        if (/^(?:mambo\/)?(?:drivers|lib|boards|include)\//.test(d.path) && fsFiles.has(d.path)) {
           const text = fsFiles.get(d.path)!;
           sdkOverrides[d.path] = text;
           if (!d.path.startsWith('workspace/')) {
@@ -1128,6 +1615,36 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           }
         }
       }
+
+      const fsWithOverlay = this.fs as MamboFsProvider & {
+        getZephyrOverlay?: () =>
+          | { getSdkOverridesMap?: () => Record<string, string | Uint8Array> }
+          | undefined;
+      };
+      const overlayOverrides = fsWithOverlay.getZephyrOverlay?.()?.getSdkOverridesMap?.();
+      if (overlayOverrides) {
+        for (const [k, v] of Object.entries(overlayOverrides)) {
+          sdkOverrides[k] = v;
+        }
+      }
+
+      // 将 SDK variant（tracing / standard）与所有 sdkOverrides 路径+内容哈希显式纳入配置指纹注释行
+      // （不影响 Kconfig 解析，但确保修改 .h 头文件后未改动 .c 时绝不会误命中旧 .o 对象缓存）
+      const extraConfLines: string[] = [];
+      if (rawExtraConf) extraConfLines.push(rawExtraConf);
+      if (sdkBundle.variant === 'tracing') {
+        extraConfLines.push('# mambo-sdk-variant=tracing');
+      }
+      const overrideKeys = Object.keys(sdkOverrides).sort();
+      if (overrideKeys.length > 0) {
+        const hashParts: Array<string | Uint8Array> = [];
+        for (const key of overrideKeys) {
+          hashParts.push(key, '\0', toBytes(sdkOverrides[key]), '\n');
+        }
+        const overridesHash = await sha256Hex(hashParts);
+        extraConfLines.push(`# mambo-sdk-overrides-sha256=${overridesHash}`);
+      }
+      const extraConf = extraConfLines.length > 0 ? extraConfLines.join('\n') : undefined;
 
       const runner = this.createToolchainRunner(wasmModule, clangRes);
       const pipeline = new MamboCompilerPipeline({
@@ -1292,7 +1809,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     };
 
     if (options.runner === 'cmsis-dap') {
-      const hidDevice = await requestCmsisDapHidDevice();
+      const hidDevice = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hidDevice);
       await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
         swdSpeedKhz: explicitSpeedKhz,
@@ -1324,7 +1841,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       };
     }
 
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
       swdSpeedKhz: explicitSpeedKhz,
@@ -1435,7 +1952,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         ? swdSpeedKhz
         : undefined;
     if (runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       const report = await dap.readFaultDiagnostics(explicitSpeedKhz);
       return {
@@ -1447,7 +1964,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         rawText: report.summary,
       };
     }
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -1467,6 +1984,55 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     }
   }
 
+  /**
+   * 完整崩溃现场采集（非停核 SWD 通道，绝不向 DHCSR 写 C_HALT 搞挂 ST-Link）：
+   * - 采集全套 SCB 故障寄存器（CFSR/HFSR/DFSR/MMFAR/BFAR/AFSR/SHCSR/ICSR）；
+   * - 若目标内核已处于停核态（DHCSR.S_HALT=1），安全读取 R0-R12/SP/LR/PC/xPSR/MSP/PSP 与异常栈帧并重建 Backtrace；
+   * - 自动传入 build/zephyr/zephyr.elf 执行符号反解与 Thumb-2 BL/BLX 验证，输出详尽中文病因诊断。
+   */
+  async inspectCrash(
+    runner: FlashRunnerId,
+    board: SupportedBoardId,
+    swdSpeedKhz?: number
+  ): Promise<CrashInspectionReport> {
+    const elfBytes = this.fs.hasFile('build/zephyr/zephyr.elf')
+      ? this.fs.readBinaryFile('build/zephyr/zephyr.elf')
+      : undefined;
+
+    const transport = await this.openSwdTraceTransport(runner, board, swdSpeedKhz);
+    try {
+      let isHalted = false;
+      try {
+        const dhcsr = await transport.readMem32(CORTEX_M_DHCSR_ADDR);
+        isHalted = (dhcsr & DHCSR_S_HALT) !== 0;
+      } catch {
+        isHalted = false;
+      }
+
+      const writeMem32 = transport.writeMem32;
+      const readCoreReg =
+        isHalted && typeof writeMem32 === 'function'
+          ? async (regIndex: number): Promise<number> => {
+              await writeMem32(CORTEX_M_DCRSR_ADDR, regIndex & 0x7f);
+              for (let attempt = 0; attempt < 20; attempt++) {
+                const status = await transport.readMem32(CORTEX_M_DHCSR_ADDR);
+                if ((status & DHCSR_S_REGRDY) !== 0) break;
+              }
+              return (await transport.readMem32(CORTEX_M_DCRDR_ADDR)) >>> 0;
+            }
+          : undefined;
+
+      return await inspectCortexMCrash({
+        board,
+        transport,
+        readCoreReg,
+        elfBytes,
+      });
+    } finally {
+      await transport.close();
+    }
+  }
+
   async readSwdSymbol(
     address: number,
     size: number,
@@ -1482,11 +2048,11 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
             ? 'u16'
             : 'u32';
     if (runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       return await dap.readWriteMemorySymbol(address, scalarType);
     }
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -1510,11 +2076,11 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         ? type
         : 'f32';
     if (runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       return await dap.readWriteMemorySymbol(address, scalarType, numVal);
     }
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -1531,12 +2097,12 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     runner: FlashRunnerId = 'stlink'
   ): Promise<void> {
     if (runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       await dap.controlTarget(action);
       return;
     }
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -1608,7 +2174,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         '未在当前 zephyr.elf 中找到 _SEGGER_RTT 符号；请先启用 CONFIG_USE_SEGGER_RTT 构建固件，或使用 mambo_swd_access_symbol 读写参数。'
       );
     }
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -1811,7 +2377,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
   ): Promise<Uint8Array | null> {
     const alignedLen = Math.max(4, Math.ceil(length / 4) * 4);
     if (runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       await dap.open();
       try {
@@ -1821,7 +2387,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         await dap.close().catch(() => {});
       }
     }
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -1861,7 +2427,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     };
 
     if (runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       await dap.open();
       try {
@@ -1907,7 +2473,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       };
     }
 
-    const device = await requestStLinkUsbDevice();
+    const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
@@ -2009,7 +2575,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     let closeProbe: () => Promise<void>;
     let transport;
     if (opts.runner === 'cmsis-dap') {
-      const hid = await requestCmsisDapHidDevice();
+      const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
       await dap.open();
       await dap.connectSwd(explicitSpeedKhz ? Math.round(explicitSpeedKhz * 1000) : 4_000_000);
@@ -2018,7 +2584,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         await dap.close().catch(() => {});
       };
     } else {
-      const device = await requestStLinkUsbDevice();
+      const device = await this.requestPreferredStLink();
       const driver = new WebUsbStLinkDriver(device);
       await driver.open();
       await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
@@ -2065,8 +2631,10 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     this.wasmModulePromise = undefined;
     this.clangResPromise = undefined;
     this.gdbAssetsPromise = undefined;
+    this.clangFormatWasmPromise = undefined;
+    this.treeSitterAssetsPromise = undefined;
     this.sdkCache.clear();
-    this.assetHashesPromise = undefined;
+    this.assetsManifestPromise = undefined;
     return res;
   }
 

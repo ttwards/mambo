@@ -5,14 +5,17 @@
  *  - microbit-clang-wasm -> llvm-arm.wasm.gz (WASI preview1 core) + clang-res-bundle.json.gz
  *  - arm-none-eabi-gdb-wasm -> gdb.wasm.gz + gdb.js + gdb-licenses.tar.gz + gdb-manifest.json
  *  - google/perfetto (perfetto-ui.zip, optional via --perfetto-out-dir / --perfetto-only) -> static Perfetto UI
+ *  - tree-sitter/tree-sitter (web-tree-sitter.tar.gz) -> web-tree-sitter.js + tree-sitter.wasm.gz
+ *  - tree-sitter/tree-sitter-c (tree-sitter-c.wasm) -> tree-sitter-c.wasm.gz
+ *  - wasm-fmt/clang-format (clang-format-cli.wasm) -> clang-format-cli.wasm.gz
  *
  * Every upstream binary is strictly verified against SHA-256 hashes in upstream-pins.json.
  * Optional `--release-cache-dir <dir>` reuses verified mirror assets from GitHub Releases
  * when decompressed/raw SHA-256 hashes match upstream-pins.json, falling back to upstream
  * npm/GitHub downloads whenever an asset is missing or pinned hashes changed.
  * Optional `--smoke-test` compiles Cortex-M4F + Cortex-M7DP code, links with ld.lld, runs
- * llvm-objcopy + llvm-size via our WASI host, verifies the gdb.wasm magic header, and
- * validates extracted Perfetto UI artifacts when enabled.
+ * llvm-objcopy + llvm-size via our WASI host, verifies Wasm magic headers & WebAssembly.validate()
+ * for GDB / Tree-sitter / clang-format Wasm modules, and validates Perfetto UI artifacts when enabled.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -254,6 +257,284 @@ function verifyFileSha256(filePath, expectedSha256, label) {
     throw new Error(
       `SHA-256 mismatch for ${label}: expected ${expectedSha256}, got ${actual}`
     );
+  }
+}
+
+function assertWasmMagic(buf, label) {
+  if (!buf || buf.length < 4 || buf[0] !== 0x00 || buf[1] !== 0x61 || buf[2] !== 0x73 || buf[3] !== 0x6d) {
+    throw new Error(`Invalid Wasm magic header for ${label}`);
+  }
+}
+
+function findFileByPreferredNames(rootDir, preferredNames) {
+  const found = new Map();
+  function walk(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && preferredNames.includes(ent.name)) {
+        const rel = path.relative(rootDir, full).split(path.sep).join('/');
+        const prev = found.get(ent.name);
+        if (!prev || rel.localeCompare(prev.rel) < 0) {
+          found.set(ent.name, { full, rel });
+        }
+      }
+    }
+  }
+  walk(rootDir);
+  for (const name of preferredNames) {
+    if (found.has(name)) {
+      return found.get(name).full;
+    }
+  }
+  return null;
+}
+
+function fetchAndVerifyWebTreeSitter({ pin, outDir, releaseCacheDir, keepUncompressed, tmpRoot }) {
+  if (!pin?.url || !pin?.sha256) {
+    throw new Error('upstream-pins.json webTreeSitter entry must specify url and sha256');
+  }
+  const assetName = pin.asset || 'web-tree-sitter.tar.gz';
+  const label = `webTreeSitter/${pin.version || 'pinned'}/${assetName}`;
+
+  // 1. Fast path: reuse already-unpacked outputs in releaseCacheDir when toolchain-manifest.json
+  //    proves they came from the exact same upstream tarball SHA-256.
+  if (releaseCacheDir && fs.existsSync(releaseCacheDir)) {
+    const cachedJsPath = path.join(releaseCacheDir, 'web-tree-sitter.js');
+    const cachedWasmGzPath = path.join(releaseCacheDir, 'tree-sitter.wasm.gz');
+    const cachedManifest = readJsonIfExists(path.join(releaseCacheDir, 'toolchain-manifest.json'));
+    const cachedMeta = cachedManifest?.webTreeSitter;
+    if (
+      fs.existsSync(cachedJsPath) &&
+      fs.existsSync(cachedWasmGzPath) &&
+      sameSha256(cachedMeta?.sha256, pin.sha256)
+    ) {
+      try {
+        const jsBuf = fs.readFileSync(cachedJsPath);
+        const wasmGz = fs.readFileSync(cachedWasmGzPath);
+        const jsSha = sha256Buffer(jsBuf);
+        const wasmGzSha = sha256Buffer(wasmGz);
+        if (
+          sameSha256(jsSha, cachedMeta?.outputs?.['web-tree-sitter.js']) &&
+          sameSha256(wasmGzSha, cachedMeta?.outputs?.['tree-sitter.wasm.gz'])
+        ) {
+          const wasmRaw = zlib.gunzipSync(wasmGz);
+          assertWasmMagic(wasmRaw, 'cached tree-sitter.wasm.gz');
+          if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+            throw new Error(
+              `Cached tree-sitter.wasm.gz exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+            );
+          }
+          fs.writeFileSync(path.join(outDir, 'web-tree-sitter.js'), jsBuf);
+          fs.writeFileSync(path.join(outDir, 'tree-sitter.wasm.gz'), wasmGz);
+          if (keepUncompressed) {
+            fs.writeFileSync(path.join(outDir, 'tree-sitter.wasm'), wasmRaw);
+          }
+          console.log(
+            `[fetch_upstream_toolchains] Reused verified release cache for web-tree-sitter ${pin.version || ''}: web-tree-sitter.js=${(jsBuf.byteLength / 1024).toFixed(1)} KB, tree-sitter.wasm.gz=${(wasmGz.byteLength / 1024).toFixed(1)} KB`
+          );
+          return { source: 'release-cache', assetName, jsSha, wasmGzSha };
+        }
+      } catch (err) {
+        console.warn(
+          `[fetch_upstream_toolchains] Release cache web-tree-sitter unreadable (${err instanceof Error ? err.message : err}); falling back to upstream.`
+        );
+      }
+    }
+  }
+
+  // 2. Check for cached raw tarball in releaseCacheDir, otherwise download from official GitHub Release.
+  let tarballPath = null;
+  let source = 'upstream';
+  if (releaseCacheDir) {
+    const cachedTarball = path.join(releaseCacheDir, assetName);
+    if (fs.existsSync(cachedTarball) && sameSha256(sha256File(cachedTarball), pin.sha256)) {
+      tarballPath = cachedTarball;
+      source = 'release-cache';
+      console.log(
+        `[fetch_upstream_toolchains] Reused verified release cache tarball for web-tree-sitter ${pin.version || ''}`
+      );
+    }
+  }
+
+  const workDir = path.join(tmpRoot, 'web-tree-sitter');
+  fs.mkdirSync(workDir, { recursive: true });
+  if (!tarballPath) {
+    tarballPath = path.join(workDir, assetName);
+    console.log(`[fetch_upstream_toolchains] Fetching web-tree-sitter ${pin.version || ''} from ${pin.url}...`);
+    execFileSync('curl', ['-fsSL', '--retry', '3', '-o', tarballPath, pin.url]);
+  }
+
+  verifyFileSha256(tarballPath, pin.sha256, label);
+
+  const extractDir = path.join(workDir, 'extract');
+  fs.mkdirSync(extractDir, { recursive: true });
+  execFileSync('tar', ['-xzf', tarballPath, '-C', extractDir]);
+
+  const jsSrc = findFileByPreferredNames(extractDir, [
+    'web-tree-sitter.js',
+    'tree-sitter.js',
+    'web-tree-sitter.cjs',
+  ]);
+  const wasmSrc = findFileByPreferredNames(extractDir, ['tree-sitter.wasm', 'web-tree-sitter.wasm']);
+  if (!jsSrc) {
+    throw new Error(`Extracted ${label} missing web-tree-sitter.js`);
+  }
+  if (!wasmSrc) {
+    throw new Error(`Extracted ${label} missing tree-sitter.wasm`);
+  }
+
+  const jsBuf = fs.readFileSync(jsSrc);
+  const wasmRaw = fs.readFileSync(wasmSrc);
+  assertWasmMagic(wasmRaw, `${label} -> ${path.basename(wasmSrc)}`);
+  const wasmGz = zlib.gzipSync(wasmRaw, { level: 9, mtime: 0 });
+  if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+    throw new Error(
+      `Compressed tree-sitter.wasm.gz exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+    );
+  }
+
+  fs.writeFileSync(path.join(outDir, 'web-tree-sitter.js'), jsBuf);
+  fs.writeFileSync(path.join(outDir, 'tree-sitter.wasm.gz'), wasmGz);
+  if (keepUncompressed) {
+    fs.writeFileSync(path.join(outDir, 'tree-sitter.wasm'), wasmRaw);
+  }
+
+  const jsSha = sha256Buffer(jsBuf);
+  const wasmGzSha = sha256Buffer(wasmGz);
+  console.log(
+    `[fetch_upstream_toolchains] Verified web-tree-sitter ${pin.version || ''} (source=${source}): web-tree-sitter.js=${(jsBuf.byteLength / 1024).toFixed(1)} KB, tree-sitter.wasm.gz=${(wasmGz.byteLength / 1024).toFixed(1)} KB`
+  );
+  return { source, assetName, jsSha, wasmGzSha };
+}
+
+function fetchAndVerifyPinnedWasmAsset({
+  pin,
+  outGzName,
+  outRawName,
+  outDir,
+  releaseCacheDir,
+  keepUncompressed,
+  tmpRoot,
+  labelPrefix,
+}) {
+  if (!pin?.url || !pin?.sha256) {
+    throw new Error(`upstream-pins.json ${labelPrefix} entry must specify url and sha256`);
+  }
+  const assetName = pin.asset || outRawName;
+  const label = `${labelPrefix}/${pin.version || 'pinned'}/${assetName}`;
+
+  if (releaseCacheDir && fs.existsSync(releaseCacheDir)) {
+    const cachedGzPath = path.join(releaseCacheDir, outGzName);
+    if (fs.existsSync(cachedGzPath)) {
+      try {
+        const wasmGz = fs.readFileSync(cachedGzPath);
+        const wasmRaw = zlib.gunzipSync(wasmGz);
+        if (sameSha256(sha256Buffer(wasmRaw), pin.sha256)) {
+          assertWasmMagic(wasmRaw, `cached ${outGzName}`);
+          if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+            throw new Error(
+              `Cached ${outGzName} exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+            );
+          }
+          fs.writeFileSync(path.join(outDir, outGzName), wasmGz);
+          if (keepUncompressed) {
+            fs.writeFileSync(path.join(outDir, outRawName), wasmRaw);
+          }
+          const wasmGzSha = sha256Buffer(wasmGz);
+          console.log(
+            `[fetch_upstream_toolchains] Reused verified release cache for ${labelPrefix} ${pin.version || ''}: ${outGzName}=${(wasmGz.byteLength / 1024).toFixed(1)} KB`
+          );
+          return { source: 'release-cache', assetName, wasmGzSha };
+        }
+      } catch (err) {
+        console.warn(
+          `[fetch_upstream_toolchains] Release cache ${outGzName} unreadable (${err instanceof Error ? err.message : err}); falling back to upstream.`
+        );
+      }
+    }
+
+    const cachedRawPath = path.join(releaseCacheDir, assetName);
+    if (fs.existsSync(cachedRawPath) && sameSha256(sha256File(cachedRawPath), pin.sha256)) {
+      const wasmRaw = fs.readFileSync(cachedRawPath);
+      assertWasmMagic(wasmRaw, `cached ${assetName}`);
+      const wasmGz = zlib.gzipSync(wasmRaw, { level: 9, mtime: 0 });
+      if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+        throw new Error(
+          `Compressed ${outGzName} exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+        );
+      }
+      fs.writeFileSync(path.join(outDir, outGzName), wasmGz);
+      if (keepUncompressed) {
+        fs.writeFileSync(path.join(outDir, outRawName), wasmRaw);
+      }
+      const wasmGzSha = sha256Buffer(wasmGz);
+      console.log(
+        `[fetch_upstream_toolchains] Reused verified release cache raw Wasm for ${labelPrefix} ${pin.version || ''}: ${outGzName}=${(wasmGz.byteLength / 1024).toFixed(1)} KB`
+      );
+      return { source: 'release-cache', assetName, wasmGzSha };
+    }
+  }
+
+  const workDir = path.join(tmpRoot, labelPrefix);
+  fs.mkdirSync(workDir, { recursive: true });
+  const rawPath = path.join(workDir, assetName);
+  console.log(`[fetch_upstream_toolchains] Fetching ${labelPrefix} ${pin.version || ''} from ${pin.url}...`);
+  execFileSync('curl', ['-fsSL', '--retry', '3', '-o', rawPath, pin.url]);
+
+  verifyFileSha256(rawPath, pin.sha256, label);
+  const wasmRaw = fs.readFileSync(rawPath);
+  assertWasmMagic(wasmRaw, label);
+
+  const wasmGz = zlib.gzipSync(wasmRaw, { level: 9, mtime: 0 });
+  if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+    throw new Error(
+      `Compressed ${outGzName} exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+    );
+  }
+  fs.writeFileSync(path.join(outDir, outGzName), wasmGz);
+  if (keepUncompressed) {
+    fs.writeFileSync(path.join(outDir, outRawName), wasmRaw);
+  }
+  const wasmGzSha = sha256Buffer(wasmGz);
+  console.log(
+    `[fetch_upstream_toolchains] Verified ${labelPrefix} ${pin.version || ''}: ${outGzName}=${(wasmGz.byteLength / 1024).toFixed(1)} KB (raw ${(wasmRaw.byteLength / 1024).toFixed(1)} KB)`
+  );
+  return { source: 'upstream', assetName, wasmGzSha };
+}
+
+function smokeTestAuxiliaryWasmAssets({ outDir, hasWebTreeSitter, hasTreeSitterC, hasClangFormat }) {
+  const checked = [];
+  const checkGzipWasm = (gzName) => {
+    const gzPath = path.join(outDir, gzName);
+    if (!fs.existsSync(gzPath)) {
+      throw new Error(`Smoke test failed: missing ${gzName} at ${gzPath}`);
+    }
+    const raw = zlib.gunzipSync(fs.readFileSync(gzPath));
+    assertWasmMagic(raw, gzName);
+    if (!WebAssembly.validate(raw)) {
+      throw new Error(`Smoke test failed: WebAssembly.validate() rejected ${gzName}`);
+    }
+    checked.push(`${gzName}=${(raw.byteLength / 1024).toFixed(1)}KB`);
+  };
+
+  if (hasWebTreeSitter) {
+    const jsPath = path.join(outDir, 'web-tree-sitter.js');
+    if (!fs.existsSync(jsPath) || fs.statSync(jsPath).size === 0) {
+      throw new Error(`Smoke test failed: missing or empty web-tree-sitter.js at ${jsPath}`);
+    }
+    checkGzipWasm('tree-sitter.wasm.gz');
+  }
+  if (hasTreeSitterC) {
+    checkGzipWasm('tree-sitter-c.wasm.gz');
+  }
+  if (hasClangFormat) {
+    checkGzipWasm('clang-format-cli.wasm.gz');
+  }
+
+  if (checked.length > 0) {
+    console.log(`[fetch_upstream_toolchains] Auxiliary Wasm smoke test PASSED: ${checked.join(', ')}`);
   }
 }
 
@@ -659,7 +940,18 @@ async function main() {
   const outDir = path.resolve(args['out-dir'] || args.out || path.join(os.tmpdir(), 'mambo-toolchain'));
   const wantSmoke = args['smoke-test'] === 'true';
   const keepUncompressed = args['keep-uncompressed'] === 'true';
-  const only = args.only ? new Set(String(args.only).split(',')) : null;
+  const only = new Set();
+  if (args.only) {
+    for (const item of String(args.only).split(',')) {
+      const normalized = item.trim().toLowerCase();
+      if (normalized) only.add(normalized);
+    }
+  }
+  if (args['only-llvm'] === 'true') only.add('llvm');
+  if (args['only-gdb'] === 'true') only.add('gdb');
+  const hasOnlyFilter = only.size > 0;
+  const wantTool = (aliases) => !hasOnlyFilter || aliases.some((a) => only.has(a));
+
   const perfettoOnly = args['perfetto-only'] === 'true';
   const perfettoOutDir = args['perfetto-out-dir'] ? path.resolve(args['perfetto-out-dir']) : null;
   const perfettoCachePath = args['perfetto-cache'] ? path.resolve(args['perfetto-cache']) : null;
@@ -671,15 +963,26 @@ async function main() {
   }
 
   const pins = JSON.parse(fs.readFileSync(pinsPath, 'utf8'));
-  const wantLlvm = !perfettoOnly && (!only || only.has('llvm'));
-  const wantGdb = !perfettoOnly && Boolean(pins.gdbWasm && (!only || only.has('gdb')));
-  const wantPerfetto = Boolean(perfettoOutDir && (perfettoOnly || !only || only.has('perfetto')));
+  const wantLlvm = !perfettoOnly && wantTool(['llvm', 'llvm-arm', 'llvmarm']);
+  const wantGdb = !perfettoOnly && Boolean(pins.gdbWasm && wantTool(['gdb', 'gdb-wasm', 'gdbwasm']));
+  const wantPerfetto = Boolean(perfettoOutDir && (perfettoOnly || wantTool(['perfetto', 'perfetto-ui', 'perfettoui'])));
+  const wantWebTreeSitter =
+    !perfettoOnly &&
+    Boolean(pins.webTreeSitter && wantTool(['web-tree-sitter', 'webtreesitter', 'tree-sitter', 'treesitter']));
+  const wantTreeSitterC =
+    !perfettoOnly &&
+    Boolean(pins.treeSitterC && wantTool(['tree-sitter-c', 'treesitterc', 'tree-sitter', 'treesitter']));
+  const wantClangFormat =
+    !perfettoOnly &&
+    Boolean(pins.clangFormatWasm && wantTool(['clang-format', 'clang-format-wasm', 'clangformatwasm', 'clangformat']));
 
   if (perfettoOnly && !pins.perfettoUi) {
     throw new Error(`--perfetto-only requested but ${pinsPath} has no perfettoUi entry`);
   }
 
-  if (wantLlvm || wantGdb || mirrorPerfettoArchive) {
+  const writeToolchainOutputs =
+    wantLlvm || wantGdb || wantWebTreeSitter || wantTreeSitterC || wantClangFormat || mirrorPerfettoArchive;
+  if (writeToolchainOutputs) {
     fs.mkdirSync(outDir, { recursive: true });
   }
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mambo-upstream-tc-'));
@@ -892,7 +1195,81 @@ async function main() {
       }
     }
 
-    if (wantLlvm || wantGdb || mirrorPerfettoArchive) {
+    // 4. Optional upstream web-tree-sitter runtime (tree-sitter/tree-sitter)
+    if (wantWebTreeSitter) {
+      const wts = fetchAndVerifyWebTreeSitter({
+        pin: pins.webTreeSitter,
+        outDir,
+        releaseCacheDir,
+        keepUncompressed,
+        tmpRoot,
+      });
+      checksumLines.push(`${wts.jsSha}  web-tree-sitter.js`);
+      checksumLines.push(`${wts.wasmGzSha}  tree-sitter.wasm.gz`);
+      toolchainManifest.webTreeSitter = {
+        repo: pins.webTreeSitter.repo,
+        version: pins.webTreeSitter.version,
+        asset: wts.assetName,
+        source: wts.source,
+        sha256: pins.webTreeSitter.sha256,
+        outputs: {
+          'web-tree-sitter.js': wts.jsSha,
+          'tree-sitter.wasm.gz': wts.wasmGzSha,
+        },
+      };
+    }
+
+    // 5. Optional upstream tree-sitter-c grammar Wasm (tree-sitter/tree-sitter-c)
+    if (wantTreeSitterC) {
+      const tsc = fetchAndVerifyPinnedWasmAsset({
+        pin: pins.treeSitterC,
+        outGzName: 'tree-sitter-c.wasm.gz',
+        outRawName: 'tree-sitter-c.wasm',
+        outDir,
+        releaseCacheDir,
+        keepUncompressed,
+        tmpRoot,
+        labelPrefix: 'treeSitterC',
+      });
+      checksumLines.push(`${tsc.wasmGzSha}  tree-sitter-c.wasm.gz`);
+      toolchainManifest.treeSitterC = {
+        repo: pins.treeSitterC.repo,
+        version: pins.treeSitterC.version,
+        asset: tsc.assetName,
+        source: tsc.source,
+        sha256: pins.treeSitterC.sha256,
+        outputs: {
+          'tree-sitter-c.wasm.gz': tsc.wasmGzSha,
+        },
+      };
+    }
+
+    // 6. Optional upstream clang-format Wasm (wasm-fmt/clang-format)
+    if (wantClangFormat) {
+      const cf = fetchAndVerifyPinnedWasmAsset({
+        pin: pins.clangFormatWasm,
+        outGzName: 'clang-format-cli.wasm.gz',
+        outRawName: 'clang-format-cli.wasm',
+        outDir,
+        releaseCacheDir,
+        keepUncompressed,
+        tmpRoot,
+        labelPrefix: 'clangFormatWasm',
+      });
+      checksumLines.push(`${cf.wasmGzSha}  clang-format-cli.wasm.gz`);
+      toolchainManifest.clangFormatWasm = {
+        repo: pins.clangFormatWasm.repo,
+        version: pins.clangFormatWasm.version,
+        asset: cf.assetName,
+        source: cf.source,
+        sha256: pins.clangFormatWasm.sha256,
+        outputs: {
+          'clang-format-cli.wasm.gz': cf.wasmGzSha,
+        },
+      };
+    }
+
+    if (writeToolchainOutputs) {
       fs.writeFileSync(
         path.join(outDir, 'toolchain-manifest.json'),
         JSON.stringify(toolchainManifest, null, 2) + '\n',
@@ -908,6 +1285,14 @@ async function main() {
       if (wantLlvm) {
         const coreDistPath = path.resolve(__dirname, '..', 'packages', 'core', 'dist', 'index.js');
         await runSmokeTest({ outDir, coreDistPath, hasGdb });
+      }
+      if (wantWebTreeSitter || wantTreeSitterC || wantClangFormat) {
+        smokeTestAuxiliaryWasmAssets({
+          outDir,
+          hasWebTreeSitter: wantWebTreeSitter,
+          hasTreeSitterC: wantTreeSitterC,
+          hasClangFormat: wantClangFormat,
+        });
       }
       if (perfettoSummary) {
         console.log(

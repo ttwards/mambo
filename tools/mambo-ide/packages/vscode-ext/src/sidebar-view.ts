@@ -9,26 +9,50 @@ import type {
   SupportedBoardId,
 } from './types';
 
+export const LEGACY_SIDEBAR_ACTIONS = [
+  'build',
+  'dryRunBuild',
+  'flash',
+  'buildAndFlash',
+  'debug',
+  'openPlotter',
+  'openPerfettoTrace',
+  'faultDump',
+  'precommit',
+  'createPr',
+  'importRepo',
+  'openLocalFolder',
+  'releaseUsb',
+  'clearAssetCache',
+] as const;
+
+export const EXTRA_SIDEBAR_ACTIONS = [
+  'openBuildAnalyzer',
+  'openPinoutInspector',
+  'openMenuconfig',
+  'openHexMemory',
+  'openCrashInspector',
+  'openTargetConsole',
+  'selectProbe',
+  'exportReproBundle',
+  'importReproBundle',
+  'precacheOfflinePwa',
+  'exportSdkOverridePatch',
+] as const;
+
+export const SIDEBAR_ACTIONS = [
+  ...LEGACY_SIDEBAR_ACTIONS,
+  ...EXTRA_SIDEBAR_ACTIONS,
+] as const;
+
+export type SidebarAction = (typeof SIDEBAR_ACTIONS)[number];
+
+const VALID_SIDEBAR_ACTIONS: ReadonlySet<string> = new Set<string>(SIDEBAR_ACTIONS);
+
 export interface SidebarActionHandlers {
   getState(): SidebarBuildState;
   onStateChange(partial: Partial<SidebarBuildState>): void;
-  onAction(
-    action:
-      | 'build'
-      | 'dryRunBuild'
-      | 'flash'
-      | 'buildAndFlash'
-      | 'debug'
-      | 'openPlotter'
-      | 'openPerfettoTrace'
-      | 'faultDump'
-      | 'precommit'
-      | 'createPr'
-      | 'importRepo'
-      | 'openLocalFolder'
-      | 'releaseUsb'
-      | 'clearAssetCache'
-  ): Promise<void>;
+  onAction(action: SidebarAction | (string & {})): Promise<void>;
 }
 
 function makeNonce(): string {
@@ -102,26 +126,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         return;
       }
       if (msg.type === 'action' && typeof msg.action === 'string') {
-        const valid = new Set([
-          'build',
-          'dryRunBuild',
-          'flash',
-          'buildAndFlash',
-          'debug',
-          'openPlotter',
-          'openPerfettoTrace',
-          'faultDump',
-          'precommit',
-          'createPr',
-          'importRepo',
-          'openLocalFolder',
-          'releaseUsb',
-          'clearAssetCache',
-        ]);
-        if (valid.has(msg.action)) {
-          await this.handlers.onAction(
-            msg.action as Parameters<SidebarActionHandlers['onAction']>[0]
-          );
+        if (VALID_SIDEBAR_ACTIONS.has(msg.action)) {
+          await this.handlers.onAction(msg.action as SidebarAction);
           this.pushState();
         }
       }
@@ -197,6 +203,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     .two-col > div > label {
       margin-top: 0;
     }
+    details.diag-box,
     details.advanced-box {
       margin-bottom: 10px;
       padding: 6px 8px;
@@ -204,6 +211,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       border-radius: 4px;
       background: var(--vscode-sideBarSectionHeader-background, transparent);
     }
+    details.diag-box > summary,
     details.advanced-box > summary {
       cursor: pointer;
       font-size: 11.5px;
@@ -212,10 +220,16 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       user-select: none;
       list-style-position: inside;
     }
+    details.diag-box[open] > summary,
     details.advanced-box[open] > summary {
       margin-bottom: 6px;
       padding-bottom: 4px;
       border-bottom: 1px solid var(--vscode-panel-border);
+    }
+    .diag-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
     }
     .mini-actions {
       display: grid;
@@ -230,6 +244,13 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       padding: 5px 6px;
       font-size: 11px;
       font-weight: 500;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    button.full-span {
+      grid-column: span 2;
     }
     button {
       padding: 7px 8px;
@@ -252,10 +273,24 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     button.primary:hover {
       background: var(--vscode-button-hoverBackground);
     }
+    .status-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      margin-top: 6px;
+    }
     .badge {
       font-size: 11px;
-      opacity: 0.8;
-      margin-top: 6px;
+      line-height: 1.35;
+      color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+      word-break: break-word;
+    }
+    .badge-sub {
+      font-size: 10.5px;
+    }
+    .badge-accent {
+      color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
+      font-weight: 600;
     }
     .motto {
       margin-top: 12px;
@@ -330,6 +365,22 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     </div>
   </div>
 
+  <details class="diag-box">
+    <summary>诊断分析与赛场工具</summary>
+    <div class="diag-grid">
+      <button class="mini-btn" data-action="openBuildAnalyzer" title="查看固件 Flash / SRAM 内存占用、段分布与符号体积剖析">Build Analyzer</button>
+      <button class="mini-btn" data-action="openPinoutInspector" title="查看芯片引脚复用、外设分配与 Devicetree 配置">Pinout &amp; DTS</button>
+      <button class="mini-btn" data-action="openMenuconfig" title="可视化浏览与编辑 Zephyr Kconfig 配置项">Menuconfig</button>
+      <button class="mini-btn" data-action="openHexMemory" title="打开十六进制内存检视器，读取目标 MCU 实时内存">Hex Memory</button>
+      <button class="mini-btn" data-action="openCrashInspector" title="深度解析 Cortex-M HardFault / BusFault 寄存器与调用栈">Crash Inspector</button>
+      <button class="mini-btn" data-action="openTargetConsole" title="打开目标板串口 / RTT 交互控制台">Target Console</button>
+      <button class="mini-btn" data-action="selectProbe" title="在多台已连接的 ST-Link / CMSIS-DAP 探针间指定当前目标">多探针切换</button>
+      <button class="mini-btn" data-action="exportReproBundle" title="将当前代码修改、配置与诊断上下文打包为可分享的现场复现包">分享现场包</button>
+      <button class="mini-btn" data-action="importReproBundle" title="从分享链接或现场包恢复代码、板卡与构建配置">导入现场包</button>
+      <button class="mini-btn" data-action="precacheOfflinePwa" title="预下载工具链、Board SDK 与静态资源以支持赛场断网离线编译烧录">离线 PWA 预缓存</button>
+    </div>
+  </details>
+
   <details class="advanced-box">
     <summary>高级构建与硬件设置</summary>
 
@@ -366,11 +417,17 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     <div class="mini-actions">
       <button class="mini-btn" data-action="releaseUsb" title="停止调试/追踪并立即关闭所有打开的 WebUSB/WebHID 探针句柄">释放 USB 探针</button>
       <button class="mini-btn" data-action="clearAssetCache" title="清理本地浏览器持久化缓存的 Wasm 工具链、SDK 与 GDB 资源">清理本地工具链缓存</button>
+      <button class="mini-btn full-span" data-action="exportSdkOverridePatch" title="导出针对底层 Board SDK / Zephyr 源码的本地覆写补丁">导出 SDK 覆写补丁</button>
     </div>
   </details>
 
   <div class="section" style="border-bottom: none; padding-bottom: 0;">
-    <div class="badge" id="statusBadge">Workspace: - | Dirty: 0</div>
+    <div class="status-panel">
+      <div class="badge" id="statusBadge">Workspace: - | Dirty: 0</div>
+      <div class="badge badge-sub" id="probePwaBadge">
+        <span id="probePwaText">探针: 自动 | 离线 PWA: 在线</span><span id="sdkOverrideBadge" class="badge-accent" hidden></span>
+      </div>
+    </div>
     <p class="motto">You launch a thousand Chromium instances every day &mdash; how about you make sure this is one of them?</p>
   </div>
 
@@ -394,6 +451,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       extraConf: document.getElementById('extraConf'),
       authMode: document.getElementById('authMode'),
       statusBadge: document.getElementById('statusBadge'),
+      probePwaText: document.getElementById('probePwaText'),
+      sdkOverrideBadge: document.getElementById('sdkOverrideBadge'),
     };
 
     function syncOptAllDisabled() {
@@ -467,7 +526,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       const st = msg.state;
       const apps = Array.isArray(st.apps) ? st.apps : [];
       if (els.app.options.length !== apps.length || Array.from(els.app.options).some((o, i) => o.value !== apps[i])) {
-        els.app.innerHTML = '';
+        els.app.textContent = '';
         apps.forEach((a) => {
           const opt = document.createElement('option');
           opt.value = a;
@@ -491,7 +550,24 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       if (document.activeElement !== els.extraOverlay) els.extraOverlay.value = st.extraOverlay || '';
       if (document.activeElement !== els.extraConf) els.extraConf.value = st.extraConf || '';
       els.authMode.value = st.authMode;
-      els.statusBadge.textContent = 'Workspace: ' + st.workspaceMode + ' | Dirty: ' + st.dirtyCount;
+      els.statusBadge.textContent = 'Workspace: ' + (st.workspaceMode || '-') + ' | Dirty: ' + (st.dirtyCount ?? 0);
+      const probeLabel =
+        typeof st.activeProbeLabel === 'string' && st.activeProbeLabel.trim()
+          ? st.activeProbeLabel.trim()
+          : '自动';
+      const pwaStatus = st.offlineReady ? '已就绪' : '在线';
+      els.probePwaText.textContent = '探针: ' + probeLabel + ' | 离线 PWA: ' + pwaStatus;
+      const overrideCount =
+        typeof st.sdkOverrideCount === 'number' && Number.isFinite(st.sdkOverrideCount) && st.sdkOverrideCount > 0
+          ? Math.floor(st.sdkOverrideCount)
+          : 0;
+      if (overrideCount > 0) {
+        els.sdkOverrideBadge.textContent = ' | SDK 覆写: ' + overrideCount;
+        els.sdkOverrideBadge.hidden = false;
+      } else {
+        els.sdkOverrideBadge.textContent = '';
+        els.sdkOverrideBadge.hidden = true;
+      }
     });
 
     vscode.postMessage({ type: 'ready' });

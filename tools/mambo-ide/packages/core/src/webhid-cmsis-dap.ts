@@ -12,6 +12,7 @@ import {
   ALL_STM32_SRAM_REGIONS,
   chipNameFromDevId,
   isAddressInSram,
+  textDecoder,
   type BoardSpec,
   type FlashProgressEvent,
   type ProbeCheckResult,
@@ -26,12 +27,18 @@ import {
 } from './webusb-stlink.ts';
 
 // CMSIS-DAP v1 命令字
+const CMD_DAP_INFO = 0x00;
 const DAP_CONNECT = 0x02;
 const DAP_DISCONNECT = 0x03;
 const DAP_TRANSFER_CONFIGURE = 0x04;
 const DAP_TRANSFER = 0x05;
 const DAP_SWJ_CLOCK = 0x11;
 const DAP_SWJ_SEQUENCE = 0x12;
+
+// DAP_Info 信息项 ID（ARM CMSIS-DAP 标准规范）
+export const DAP_INFO_ID_PRODUCT = 0x02;
+export const DAP_INFO_ID_SERIAL = 0x03;
+export const DAP_INFO_ID_FW_VER = 0x04;
 
 const DAP_PORT_SWD = 1;
 const DAP_OK = 0x00;
@@ -116,6 +123,146 @@ export interface HidDeviceLike {
   removeEventListener(type: 'inputreport', listener: (event: HidInputReportEventLike) => void): void;
 }
 
+export interface AuthorizedCmsisDapDeviceInfo {
+  index: number;
+  vendorId: number;
+  productId: number;
+  productName?: string;
+  opened?: boolean;
+}
+
+export interface HidDeviceEnumLike {
+  vendorId: number;
+  productId: number;
+  productName?: string;
+  opened?: boolean;
+}
+
+export interface WebHidListLike {
+  getDevices?(): Promise<readonly HidDeviceEnumLike[]>;
+}
+
+export interface RequestCmsisDapHidDeviceOptions {
+  forceChooser?: boolean;
+  preferredSerial?: string;
+  preferredIndex?: number;
+  preferredProductName?: string;
+}
+
+function normalizeAuthorizedCmsisDap(
+  d: { index?: number; vendorId?: number; productId?: number; productName?: string; opened?: boolean },
+  fallbackIndex: number
+): AuthorizedCmsisDapDeviceInfo {
+  const out: AuthorizedCmsisDapDeviceInfo = {
+    index: typeof d.index === 'number' && Number.isInteger(d.index) && d.index >= 0 ? d.index : fallbackIndex,
+    vendorId: typeof d.vendorId === 'number' ? d.vendorId : 0,
+    productId: typeof d.productId === 'number' ? d.productId : 0,
+  };
+  const name = typeof d.productName === 'string' ? d.productName.trim() : '';
+  if (name) out.productName = name;
+  if (typeof d.opened === 'boolean') out.opened = d.opened;
+  return out;
+}
+
+async function listBridgedCmsisDapDevices(timeoutMs = 1500): Promise<AuthorizedCmsisDapDeviceInfo[]> {
+  if (typeof BroadcastChannel !== 'function') return [];
+  const id = `hid-list-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise<AuthorizedCmsisDapDeviceInfo[]>((resolve) => {
+    let ch: BroadcastChannel | null = null;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (list: AuthorizedCmsisDapDeviceInfo[]) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (ch) {
+        try {
+          ch.close();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+      resolve(list);
+    };
+    try {
+      ch = new BroadcastChannel(HW_BRIDGE_CHANNEL);
+      timer = setTimeout(() => finish([]), timeoutMs);
+      ch.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+        const msg = ev.data;
+        if (!msg || msg.id !== id || msg.type !== 'hid.listed') return;
+        if (!msg.ok || !Array.isArray(msg.devices)) {
+          finish([]);
+          return;
+        }
+        const out: AuthorizedCmsisDapDeviceInfo[] = [];
+        for (let i = 0; i < msg.devices.length; i++) {
+          const raw = msg.devices[i];
+          if (!raw || typeof raw !== 'object') continue;
+          const item = raw as {
+            index?: unknown;
+            vendorId?: unknown;
+            productId?: unknown;
+            productName?: unknown;
+            opened?: unknown;
+          };
+          out.push(
+            normalizeAuthorizedCmsisDap(
+              {
+                index: typeof item.index === 'number' ? item.index : i,
+                vendorId: typeof item.vendorId === 'number' ? item.vendorId : 0,
+                productId: typeof item.productId === 'number' ? item.productId : 0,
+                productName: typeof item.productName === 'string' ? item.productName : undefined,
+                opened: typeof item.opened === 'boolean' ? item.opened : undefined,
+              },
+              i
+            )
+          );
+        }
+        finish(out);
+      };
+      ch.postMessage({ type: 'hid.list', id });
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+/**
+ * 枚举当前环境已授权的 CMSIS-DAP WebHID 设备（不弹窗，安全捕获异常永不抛出）。
+ * 支持主线程 `navigator.hid.getDevices()` 与 Worker 桥接 `mambo-hw-bridge` `hid.list`。
+ */
+export async function listAuthorizedCmsisDapDevices(
+  hidImpl?: WebHidListLike
+): Promise<AuthorizedCmsisDapDeviceInfo[]> {
+  const readFromHid = async (hid: WebHidListLike | undefined): Promise<AuthorizedCmsisDapDeviceInfo[]> => {
+    if (!hid || typeof hid.getDevices !== 'function') return [];
+    try {
+      const devices = await hid.getDevices();
+      if (!Array.isArray(devices)) return [];
+      return devices.map((d, index) => normalizeAuthorizedCmsisDap(d, index));
+    } catch {
+      return [];
+    }
+  };
+
+  if (hidImpl) {
+    return readFromHid(hidImpl);
+  }
+
+  const nav = globalThis.navigator as {
+    hid?: WebHidListLike;
+  } | undefined;
+
+  if (nav?.hid && typeof nav.hid.getDevices === 'function') {
+    return readFromHid(nav.hid);
+  }
+
+  if (typeof BroadcastChannel === 'function') {
+    return listBridgedCmsisDapDevices(1500);
+  }
+  return [];
+}
+
 /**
  * Web Worker 内无 `navigator.hid` 时，通过 BroadcastChannel 委托顶层宿主页收发 64B HID 帧。
  */
@@ -127,8 +274,10 @@ class BridgedHidDevice implements HidDeviceLike {
   private readonly sessionId = `hid-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly channel = new BroadcastChannel(HW_BRIDGE_CHANNEL);
   private readonly listeners = new Set<(event: HidInputReportEventLike) => void>();
+  private readonly openOptions?: RequestCmsisDapHidDeviceOptions;
 
-  constructor() {
+  constructor(options?: RequestCmsisDapHidDeviceOptions) {
+    this.openOptions = options;
     this.channel.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
       const msg = ev.data;
       if (!msg || msg.sessionId !== this.sessionId || msg.type !== 'hid.input') return;
@@ -173,13 +322,36 @@ class BridgedHidDevice implements HidDeviceLike {
         }
       };
       this.channel.addEventListener('message', onMsg);
-      this.channel.postMessage({
+      const openPayload: Record<string, unknown> = {
         type: 'hid.open',
         id,
         sessionId: this.sessionId,
         filters: [{ usagePage: CMSIS_DAP_USAGE_PAGE }],
         label: 'CMSIS-DAP (WebHID)',
-      });
+      };
+      if (this.openOptions?.forceChooser) {
+        openPayload.forceChooser = true;
+      }
+      if (
+        typeof this.openOptions?.preferredIndex === 'number' &&
+        Number.isInteger(this.openOptions.preferredIndex) &&
+        this.openOptions.preferredIndex >= 0
+      ) {
+        openPayload.preferredIndex = this.openOptions.preferredIndex;
+      }
+      if (
+        typeof this.openOptions?.preferredProductName === 'string' &&
+        this.openOptions.preferredProductName.trim().length > 0
+      ) {
+        openPayload.preferredProductName = this.openOptions.preferredProductName.trim();
+      }
+      if (
+        typeof this.openOptions?.preferredSerial === 'string' &&
+        this.openOptions.preferredSerial.trim().length > 0
+      ) {
+        openPayload.preferredSerial = this.openOptions.preferredSerial.trim();
+      }
+      this.channel.postMessage(openPayload);
     });
   }
 
@@ -213,29 +385,72 @@ class BridgedHidDevice implements HidDeviceLike {
   }
 }
 
-export async function requestCmsisDapHidDevice(): Promise<HidDeviceLike> {
+export async function requestCmsisDapHidDevice(
+  options?: RequestCmsisDapHidDeviceOptions
+): Promise<HidDeviceLike> {
   const nav = globalThis.navigator as {
     hid?: {
       getDevices?(): Promise<HidDeviceLike[]>;
       requestDevice?(opts: { filters: Array<{ usagePage: number }> }): Promise<HidDeviceLike[]>;
     };
   } | undefined;
+
+  const forceChooser = Boolean(options?.forceChooser);
+  const preferredIndex =
+    typeof options?.preferredIndex === 'number' &&
+    Number.isInteger(options.preferredIndex) &&
+    options.preferredIndex >= 0
+      ? options.preferredIndex
+      : undefined;
+  const preferredProductName =
+    typeof options?.preferredProductName === 'string' && options.preferredProductName.trim().length > 0
+      ? options.preferredProductName.trim()
+      : undefined;
+
   if (nav?.hid) {
-    if (typeof nav.hid.getDevices === 'function') {
+    if (!forceChooser && typeof nav.hid.getDevices === 'function') {
       const existing = await nav.hid.getDevices();
-      const matched = existing.find((d) => (d.productName ?? '').toUpperCase().includes('CMSIS-DAP')) ?? existing[0];
-      if (matched) return matched;
+      if (preferredIndex !== undefined && preferredIndex < existing.length) {
+        return existing[preferredIndex];
+      }
+      if (preferredProductName) {
+        const upper = preferredProductName.toUpperCase();
+        const byName =
+          existing.find((d) => (d.productName ?? '') === preferredProductName) ??
+          existing.find((d) => (d.productName ?? '').toUpperCase().includes(upper));
+        if (byName) return byName;
+      } else {
+        const dapCandidates = existing.filter((d) =>
+          (d.productName ?? '').toUpperCase().includes('CMSIS-DAP')
+        );
+        if (dapCandidates.length === 1) {
+          return dapCandidates[0];
+        }
+        if (dapCandidates.length === 0 && existing.length === 1) {
+          return existing[0];
+        }
+        if (typeof nav.hid.requestDevice !== 'function' && existing.length > 0) {
+          return dapCandidates[0] ?? existing[0];
+        }
+      }
     }
     if (typeof nav.hid.requestDevice === 'function') {
       const devices = await nav.hid.requestDevice({ filters: [{ usagePage: CMSIS_DAP_USAGE_PAGE }] });
       if (devices.length === 0) {
         throw new Error('未选择任何 CMSIS-DAP WebHID 设备');
       }
+      if (preferredProductName) {
+        const upper = preferredProductName.toUpperCase();
+        const byName =
+          devices.find((d) => (d.productName ?? '') === preferredProductName) ??
+          devices.find((d) => (d.productName ?? '').toUpperCase().includes(upper));
+        if (byName) return byName;
+      }
       return devices.find((d) => (d.productName ?? '').toUpperCase().includes('CMSIS-DAP')) ?? devices[0];
     }
   }
   if (typeof BroadcastChannel === 'function') {
-    return new BridgedHidDevice();
+    return new BridgedHidDevice(options);
   }
   throw new Error('当前环境不支持 WebHID，请使用 Chromium 内核浏览器（HTTPS 或 localhost）');
 }
@@ -285,6 +500,7 @@ export class WebHidCmsisDapDriver {
   private readonly onInputReport: (ev: HidInputReportEventLike) => void;
   private connected = false;
   private closed = false;
+  private _serialNumber?: string;
 
   constructor(device: HidDeviceLike) {
     this.device = device;
@@ -303,6 +519,15 @@ export class WebHidCmsisDapDriver {
       this.device.productName?.trim() ||
       `CMSIS-DAP HID (0x${this.device.vendorId.toString(16)}:0x${this.device.productId.toString(16)})`
     );
+  }
+
+  public get serialNumber(): string | undefined {
+    return this._serialNumber;
+  }
+
+  public get productName(): string | undefined {
+    const name = this.device.productName?.trim();
+    return name ? name : undefined;
   }
 
   public get isConnected(): boolean {
@@ -355,12 +580,47 @@ export class WebHidCmsisDapDriver {
     });
   }
 
-  private async dapCommand(payload: Uint8Array): Promise<Uint8Array> {
+  private async dapCommand(payload: Uint8Array, timeoutMs = 3000): Promise<Uint8Array> {
     const packet = new Uint8Array(HID_PACKET_SIZE);
     packet.set(payload.subarray(0, HID_PACKET_SIZE), 0);
     await this.device.sendReport(0, packet);
-    const view = await this.readReport();
+    const view = await this.readReport(timeoutMs);
     return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  }
+
+  /**
+   * 发送标准 CMSIS-DAP `DAP_Info (0x00)` 命令并解码字符串响应。
+   * 常用 infoId：`0x02` Product Name、`0x03` Serial Number、`0x04` Firmware Version。
+   */
+  public async readDapInfoString(infoId: number, timeoutMs = 1500): Promise<string> {
+    const resp = await this.dapCommand(new Uint8Array([CMD_DAP_INFO, infoId & 0xff]), timeoutMs);
+    if (resp.byteLength < 2 || resp[0] !== CMD_DAP_INFO) {
+      return '';
+    }
+    const len = resp[1];
+    if (len === 0) {
+      return '';
+    }
+    const raw = resp.subarray(2, Math.min(2 + len, resp.byteLength));
+    const nulIdx = raw.indexOf(0);
+    const effective = nulIdx >= 0 ? raw.subarray(0, nulIdx) : raw;
+    return textDecoder.decode(effective).trim();
+  }
+
+  /**
+   * 读取并缓存 CMSIS-DAP 序列号（`DAP_Info(0x00, 0x03)`），失败或不支持时返回 `undefined` 且不抛错。
+   */
+  public async readSerialNumber(): Promise<string | undefined> {
+    try {
+      const sn = await this.readDapInfoString(DAP_INFO_ID_SERIAL, 800);
+      if (sn) {
+        this._serialNumber = sn;
+        return sn;
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   public async connectSwd(clockHz = 4_000_000): Promise<void> {
@@ -399,7 +659,12 @@ export class WebHidCmsisDapDriver {
     await this.dpWrite(DP_CTRL_STAT, 0x50000000);
     for (let i = 0; i < 20; i++) {
       const stat = await this.dpRead(DP_CTRL_STAT);
-      if ((stat & 0xa0000000) === 0xa0000000) return;
+      if (((stat & 0xa0000000) >>> 0) === 0xa0000000) {
+        if (!this._serialNumber) {
+          await this.readSerialNumber().catch(() => undefined);
+        }
+        return;
+      }
       await sleep(5);
     }
     throw new Error('SWD 调试电源域上电超时 (CTRL/STAT 未置位 CDBGPWRUPACK/CSYSPWRUPACK)');
