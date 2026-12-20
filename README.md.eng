@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ttwards/mambo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ttwards/mambo/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI"></a>
+  <a href="https://ttwards.github.io/Mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
   <a href="https://opensource.org/license/mit/"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/ttwards/mambo/stargazers"><img src="https://img.shields.io/github/stars/ttwards/mambo?style=for-the-badge&logo=github&label=Stars" alt="Stars"></a>
   <a href="https://github.com/ttwards/mambo/forks"><img src="https://img.shields.io/github/forks/ttwards/mambo?style=for-the-badge&logo=github&label=Forks" alt="Forks"></a>
@@ -23,11 +24,31 @@ Mambo is a Zephyr RTOS module for robot embedded-control development. It models 
 - `lib/ares/`: ARES communication, protocol, IMU, and board helper libraries.
 - `samples/`: buildable example applications.
 - `template/`: starter template for new applications.
+- `tools/mambo-ide/`: zero-install Mambo Web IDE (Wasm compiler engine, universal VS Code extension, and `@mambo/cli` MCP bridge).
 - `Documents/`: design notes and topic-specific documentation.
 
 See `structure.png` for an overview and `example.dts` for an example robot description.
 
 ## Setup
+
+### Option 1: Zero-Install Browser Web IDE (Quick Start)
+
+Open **[Mambo Web IDE](https://captainkaz.github.io/mambo/)** (maps to `https://ttwards.github.io/Mambo/` once merged upstream) directly in your browser—no local Zephyr SDK, `west`, or cross-compiler installation required—for editing, Wasm incremental builds (`robomaster_board_c`, `robomaster_board_a`, `dm_mc02`), WebUSB/WebHID flashing, and ARES Plotter real-time waveform/FFT debugging.
+
+<p align="center">
+  <img src="assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE Live Workbench Screenshot">
+</p>
+<p align="center"><sub>Mambo Web IDE live capture (16:9): Quick-Action Sidebar (echoes exact CLI commands), standard Zephyr editor, and Mambo West terminal with ARES banner</sub></p>
+
+- **Browser**: desktop Chrome / Edge over HTTPS or `http://localhost`.
+- **Probe drivers**: on Windows, bind the ST-Link debug interface to WinUSB via Zadig for WebUSB (CMSIS-DAP WebHID is driver-free); macOS is driver-free; Linux needs targeted `udev` rules for ST-Link/CMSIS-DAP.
+- **Local folder mount**: use the sidebar action to mount a local Mambo checkout via the File System Access API for direct disk read/write and incremental builds.
+
+See [Documents/platform/web-ide.md](Documents/platform/web-ide.md) for the full user guide, MCP bridge configuration, and architecture details.
+
+### Option 2: Native Local Linux / WSL Environment (Full Zephyr/West Workflow)
+
+Use a native workspace when changing Kconfig/devicetree beyond the exported 3-tier Board SDK, targeting other boards, or running full CI/test suites.
 
 Install host dependencies on Ubuntu:
 
@@ -118,11 +139,11 @@ Run checks manually:
 pre-commit run --all-files
 ```
 
-VS Code example settings are available in `VSC_sample_configs/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+VS Code example settings are available in `VSC_sample_configs/` (including recommended extensions in `extensions.json`). For the zero-install browser environment, see [Mambo Web IDE](https://ttwards.github.io/Mambo/) and [Documents/platform/web-ide.md](Documents/platform/web-ide.md). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## Codex Skill
 
-The repository includes an Agentic Embedded Skill at [`skills/mambo`](skills/mambo/SKILL.md). It guides Codex through Mambo/Zephyr setup, small verifiable program changes, and safe debugging with the DM-MC02, CMSIS-DAP, AresPlot, and the bundled serial capture tools.
+The repository includes an Agentic Embedded Skill at [`skills/mambo`](skills/mambo/SKILL.md). It guides AI agents through Mambo/Zephyr setup, small verifiable program changes, and safe debugging across `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02` using Mambo Web IDE (27 MCP tools), CMSIS-DAP/ST-Link, AresPlot / ARES Plotter, and the bundled serial capture tools.
 
 From the repository root, link the Skill into the personal Codex skill directory:
 
@@ -131,6 +152,17 @@ mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 ln -s "$PWD/skills/mambo" "${CODEX_HOME:-$HOME/.codex}/skills/mambo"
 ```
 
-Invoke it with `$mambo`. Beginner mode is the default and teaches one evidence-backed step at a time. Explicitly request `expert mode` for concise, batched diagnostics. Both modes require authorization before flashing, attaching a debug probe, or enabling actuator power.
+Invoke it with `$mambo`. Beginner mode is the default and teaches one evidence-backed step at a time. Explicitly request `expert mode` for concise, batched diagnostics. Both modes require authorization before flashing, writing target memory, attaching a debug probe, or enabling actuator power.
 
-The Skill also bundles read-only AresPlot CSV capture, time-window rendering, a JSON configuration example, and the DM-MC02 V1.1 manual under [`skills/mambo/references`](skills/mambo/references) and [`skills/mambo/scripts`](skills/mambo/scripts).
+The Skill also bundles the Web IDE MCP reference, read-only AresPlot CSV capture, time-window rendering, a JSON configuration example, and the DM-MC02 V1.1 manual under [`skills/mambo/references`](skills/mambo/references) and [`skills/mambo/scripts`](skills/mambo/scripts).
+
+## Documentation
+
+- Documentation index: [Documents/README.md](Documents/README.md)
+- Modules reference: [Documents/modules.md](Documents/modules.md)
+- Public API reference: [Documents/api-reference.md](Documents/api-reference.md)
+- Devicetree reference: [Documents/devicetree-reference.md](Documents/devicetree-reference.md)
+- Web IDE (zero-install browser environment): [Documents/platform/web-ide.md](Documents/platform/web-ide.md)
+- CI and tests: [Documents/tests/README.md](Documents/tests/README.md)
+- Motor architecture: [Documents/motor/architecture.md](Documents/motor/architecture.md)
+- Sample guides: each `samples/**/README.*`
