@@ -177,14 +177,15 @@ flowchart LR
 
 #### 释放调试器给本地 OpenOCD / pyOCD 或其他网页
 
-由于 USB 调试探针同一时刻只能被一个进程或浏览器标签页独占，当你需要将已连接的 ST-Link / CMSIS-DAP 交回本地 OpenOCD / pyOCD / STM32CubeProgrammer 或另一个网页时：
-1. 若 ARES Plotter 正在 RTT/SWD 采集，先点击侧边栏 **结束采集**（释放当前 `USBDevice` / `HIDDevice` 句柄）；
-2. 关闭或刷新占用该设备的 Mambo Web IDE 标签页（`west flash` / `west fault-dump` 每次执行完毕均会自动 `EXIT_DEBUG_MODE` 并关闭句柄，无需额外操作）；
-3. 若浏览器仍缓存了设备授权且你想彻底解除授权，可点击地址栏左侧**网站信息/锁图标 → 撤销 USB / HID 设备权限**，或直接重插一次 USB 探针。
+由于 USB 调试探针同一时刻只能被一个进程或浏览器标签页独占，左下角状态栏提供常驻 **USB 探针状态指示器**（实时显示 `USB: 探针空闲` / `USB: Web GDB 占用中` / `USB: 探针已释放`）：
+1. **一键彻底释放（推荐）**：点击左下角 `USB: ...` 状态栏项 → 选择 **“立即释放全部 USB 调试探针”**（自动停止 Web GDB、暂停 ARES Plotter RTT 并关闭所有打开的 WebUSB/WebHID 句柄），或点 **“仅刷新状态”** 核实当前打开句柄数为 `0`；
+2. 常规情况下，点击 Web GDB 调试工具栏 **Stop (`Shift+F5`)**、`west flash` 或 `west fault-dump` 结束后均会自动执行 `EXIT_DEBUG_MODE` 并关闭设备句柄，状态栏自动切回 `USB: 探针已释放`；
+3. 若想彻底撤销浏览器缓存的设备授权，可点击地址栏左侧**网站信息/锁图标 → 撤销 USB / HID 设备权限**，或重插一次 USB 探针。
 
 ### 2.4 快捷操作面板 vs 标准 Zephyr 工作区
 
-- **快捷操作面板（`mambo.sidebar`）**：集中提供目标板卡下拉框、应用路径、烧录器选择（`stlink` / `cmsis-dap`，切换 `dm_mc02` 时自动联动为 `cmsis-dap`）、`--pristine` / `-v` 开关、`extraOverlay` / `extraConf` 输入框、安全授权模式（`prompt` / `session_trust`）以及全部 10 个一键按钮（`Build & Flash`、`West Build`、`West Flash`、`RTT Plotter`、`Fault 诊断`、`Pre-commit`、`Commit & PR`、`构建检视 (Dry-Run)`、`导入外部仓库`、`打开本地文件夹`）。
+- **快捷操作面板（`mambo.sidebar`）**：集中提供目标板卡下拉框、应用路径、烧录器选择（`stlink` / `cmsis-dap`，切换 `dm_mc02` 时自动联动为 `cmsis-dap`）、`--pristine` / `--debug` / `-v` 开关、`extraOverlay` / `extraConf` 输入框、安全授权模式（`prompt` / `session_trust`）以及全部一键按钮（`Build & Flash`、`West Build`、`West Flash`、`Debug (F5)`、`RTT Plotter`、`Fault 诊断`、`Pre-commit`、`Commit & PR`、`构建检视 (Dry-Run)`、`导入外部仓库`、`打开本地文件夹`）。
+  - **`--debug`（调试优化级别）**：默认普通构建已对用户源码附带 `-g`（零 Flash 增量）；勾选 `--debug`（或执行 `west build --debug`）会将用户源码优化等级切换为 `-Og -g`，避免变量被优化折叠（`<optimized out>`），提供精准单步体验。
   - **`--pristine`（简写 `-p`，纯净重编）**：清理上一次增量编译缓存后从头编译。平时仅改 `.c` / `.h` 业务代码时不勾选（走增量 `.o` 缓存最快）；修改了 `prj.conf` / `.overlay` / `CMakeLists.txt` 或切换板卡时勾选。在 Mambo Web IDE 中，勾选 `--pristine` 会清空应用与覆写产生的增量缓存（`ObjectCache.clearIncremental()`），但**保留只读的板卡 SDK 预编译基线（`prewarm:*`）**，因此纯净重编也仅需约 0.5~1 秒。
   - **`-v`（详细模式）**：打印每个编译单元（`[CACHE HIT]` / `[WASI CLANG]`）及链接步骤的完整命令行。
 - **硬性回显契约与命令历史**：点击任意快捷面板按钮，均会在底部 `Mambo West` 终端无冗余 `$` 回显真实命令并自动写入历史栈；随后在终端按 **`↑` / `↓`** 即可直接调出刚才快捷面板执行的命令，并支持 `←` `→` `Home` `End` `Delete`、`Ctrl+A/E/U/K/W/L/C` 行内编辑。
@@ -206,10 +207,11 @@ flowchart TD
 Web IDE 提供两类互补的终端与命令行能力：
 
 1. **`Mambo West` 交互终端（`vscode.Pseudoterminal`）**
-   - `west build [-b <board>] [-p|--pristine] [-v|--verbose] [--dry-run] [--extra-dtc-overlay <file>] [--extra-conf <file>] [app]`
+   - `west build [-b <board>] [-p|--pristine] [--debug] [-v|--verbose] [--dry-run] [--extra-dtc-overlay <file>] [--extra-conf <file>] [app]`
      - `-v` 逐条回显 `[CACHE HIT]` / `[WASI CLANG]`、`ld.lld`、`llvm-objcopy`、`llvm-size` 完整命令行；
      - `--dry-run` 秒级干跑展开 CMake 递归源文件、宏定义、SDK 覆写清单与计划链接命令；
      - 每次构建自动落盘 `build/compile_commands.json`、`build/zephyr/zephyr.{elf,bin,map,.config,dts}`、`build/zephyr/linker.cleaned.cmd`、`build/build.log` 与 `build/west-trace.json`。
+   - `west debug`（拉起同源内联 `mambo-gdb` Web GDB 硬件调试会话）
    - `west inspect [--json] <build|cmake|kconfig|dts|linker|sdk|python|env>`（透明检视构建图谱、CMake 展开详情、链接映射表、三层 SDK 元信息与 `/sdk/python/` 脚本清单）
    - `west which <subcommand>`（定位上游 `west` / `zephyr/scripts/west_commands/` 或自定义 `west-commands.yml` 对应的 Python 源码文件，直接执行 `code <path>` 阅读）
    - `west topdir` / `west list` / `west config` / `west status`（标准 West 工作区与多仓状态检视）
@@ -297,7 +299,33 @@ id dup * iq dup * + sqrt
 gyro_z abs 57.2958 *
 ```
 
-### 2.7 桌面本地 VS Code 协同与 VSIX 安装
+### 2.7 浏览器原生 Web GDB 硬件调试与 CMSIS-SVD 外设视图
+
+在 Chromium 137+（原生支持 WebAssembly JSPI，无需 `SharedArrayBuffer` / COOP / COEP）下，Mambo Web IDE 内置零安装 **Web GDB 硬件单步调试（GNU GDB 17.2 Wasm）** 与 **CMSIS-SVD 外设寄存器树视图**。
+
+<p align="center">
+  <img src="../../assets/web-ide/web-gdb-svd-paused.png" width="920" alt="Mambo Web IDE 大疆 C 板真机 Web GDB 断点单步与 CMSIS-SVD 外设寄存器解码实机截图">
+</p>
+
+<p align="center">
+  <img src="../../assets/web-ide/web-gdb-zephyr-kernel-src.png" width="920" alt="Web GDB 暂停于 Zephyr 内核中断时自动按需加载只读源码与彩色 C 语法高亮">
+</p>
+
+- **启动方式（任选其一）**：
+  1. 在 `Mambo Control` 快捷面板勾选 `--debug` 并点击 **`Debug (F5)`**；
+  2. 在 `Run and Debug` 侧边栏直接点击蓝色 **`Run and Debug`** 按钮（或按 `F5`），在弹窗中显式选择目标 App；
+  3. 在 `Mambo West` 终端执行 `west debug`。
+- **核心硬件调试能力（对标 `cortex-debug`，零 OpenOCD / 零本地工具链）**：
+  - **真机硬件断点与观察点**：纯 TypeScript `CortexMRspServer` 直接驱动 Cortex-M4/M7 的 `DHCSR`/`DEMCR`/`FPB v1&v2`/`DWT`，支持源码断点、条件/命中次数断点、函数断点、DWT 硬件数据观察点（Watchpoints）与屏蔽中断单步（`C_MASKINTS`）。
+  - **完整 VS Code 原生视图**：调用栈（Call Stack）、局部变量与复杂 C 结构体无限展开、Watch/Hover、`Registers` 核心寄存器视图、`Debug Console`（支持 `info reg`、`monitor reset halt`、`monitor fault`）、**Disassembly View**（Thumb 指令反汇编与指令级单步）以及内存读写。
+  - **Zephyr 内核只读源码自动按需加载**：暂停在预编译静态库中的 Zephyr 内核/中断（如 `sys_clock_isr` / `cortex_m_systick.c`）时，自动依据 `west.yml` 锁定 commit 按需拉取只读源码、自动打开定位当前执行行并启用完整 C 语法高亮（离线时优雅提示切换反汇编）。
+  - **机器人物理安全防护**：启动前强制弹出 Level 2 断动力电确认门禁；停核期间自动配置 STM32 `DBGMCU` 冻结 TIM/WWDG/IWDG 防止 PWM 锁死飞车；自动暂停并隔离 ARES Plotter RTT 探针，退出时通过状态栏实时反馈 USB 释放状态。
+- **CMSIS-SVD 外设寄存器树（`Run and Debug -> Mambo: Peripherals (SVD)`）**：
+  - 自动优先扫描工作区 `boards/**/<board>/**/*.svd`（支持自定义新板卡零配置适配），未命中则按需加载同源 `.svd.gz`（`STM32F407` / `STM32F427` / `STM32H723`）；
+  - **未调试态**：作为离线芯片参考手册显示外设地址、寄存器偏移与位域说明（全部值显示 `—`，绝不偷占 USB）；
+  - **调试暂停态**：展开外设自动合并连续块读避免 BusFault，完整解码位域枚举与单步变化高亮（`●` + `was 0x...`），支持搜索过滤、置顶、HEX/BIN/DEC 切换与受安全门禁保护的位域写回；退出调试瞬间自动清空全部过期缓存值。
+
+### 2.8 桌面本地 VS Code 协同与 VSIX 安装
 
 `ttwards.mambo-vscode` 与 `captainkaz.serial-plotter-vscode` 采用通用（Universal）架构，同一份源码同时打包为 `dist/web/extension.js`（浏览器 Worker）与 `dist/node/extension.js`（桌面 Node.js），并由 GitHub Actions 自动构建发布到 **`vscode-ext-latest` Release**（含 `mambo-vscode.vsix`、`serial-plotter-vscode.vsix` 与 `SHA256SUMS.txt`）：
 
