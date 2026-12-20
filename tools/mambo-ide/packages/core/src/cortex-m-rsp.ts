@@ -1494,20 +1494,26 @@ export class CortexMRspServer {
         if (this.rtosCalibratedThreadsOffset !== null) {
           threadAddrs = await walkList(this.rtosCalibratedThreadsOffset);
         } else {
-          threadAddrs = await walkList(layout.kernelThreadsOffset);
-          if (!threadAddrs.includes(curAddr)) {
-            // 运行时自校准 `_kernel.threads` 字段偏移（适配不同 Zephyr Kconfig 组合）
-            for (let off = 0x18; off <= 0x60; off += 4) {
-              if (off === layout.kernelThreadsOffset) continue;
-              const cand = await walkList(off);
-              if (cand.includes(curAddr)) {
-                this.rtosCalibratedThreadsOffset = off;
-                threadAddrs = cand;
-                break;
-              }
+          // 始终扫描 _kernel 偏移候选区间并选择包含 curAddr 且节点数最多的链表，
+          // 防止提前命中仅含 1~2 个就绪节点的 ready_q.cache 而遗漏休眠/等待线程。
+          let bestOffset = layout.kernelThreadsOffset;
+          let bestList = await walkList(layout.kernelThreadsOffset);
+          let bestHasCur = bestList.includes(curAddr);
+
+          for (let off = 0x18; off <= 0x60; off += 4) {
+            if (off === layout.kernelThreadsOffset) continue;
+            const cand = await walkList(off);
+            const hasCur = cand.includes(curAddr);
+            if (!hasCur) continue;
+            if (!bestHasCur || cand.length > bestList.length) {
+              bestOffset = off;
+              bestList = cand;
+              bestHasCur = true;
             }
-          } else {
-            this.rtosCalibratedThreadsOffset = layout.kernelThreadsOffset;
+          }
+          threadAddrs = bestList;
+          if (bestHasCur) {
+            this.rtosCalibratedThreadsOffset = bestOffset;
           }
         }
 
@@ -1523,7 +1529,7 @@ export class CortexMRspServer {
         }
 
         const readSpan = Math.min(
-          0x120,
+          0x160,
           Math.max(
             layout.threadCalleeSavedOffset + 0x24,
             layout.threadEntryOffset + 8,

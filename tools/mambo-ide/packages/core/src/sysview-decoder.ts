@@ -890,15 +890,25 @@ export class SystemViewStreamDecoder {
         const tsTicks = this.advanceTimestamp(deltaRes.value);
         this.eventCount += 1;
 
+        let stackBase = baseRes.value;
+        let stackSize = sizeRes.value;
+        // 兼容 Zephyr 上游 sysview_config.c (sys_trace_thread_info) 将 StackBase 与 StackSize
+        // 赋值写反的历史 Bug（将 0x2000xxxx SRAM 地址塞入 StackSize 导致 550 MB 误显示）
+        if (stackSize >= 0x1000_0000 && stackBase > 0 && stackBase <= 256 * 1024) {
+          const tmp = stackBase;
+          stackBase = stackSize;
+          stackSize = tmp;
+        }
+
         const info = this.ensureTask(taskRes.value);
-        info.stackBase = baseRes.value;
-        info.stackSize = sizeRes.value;
+        info.stackBase = stackBase;
+        info.stackSize = stackSize;
         this.records.push({
           kind: 'stack_info',
           tsTicks,
           rawTaskId: taskRes.value,
-          stackBase: baseRes.value,
-          stackSize: sizeRes.value,
+          stackBase,
+          stackSize,
           stackUnused: unusedRes.value,
         });
         return { status: 'ok', value: undefined, nextOffset: deltaRes.nextOffset };
@@ -1447,13 +1457,22 @@ export class SystemViewStreamDecoder {
         }
 
         case 'stack_info': {
-          const counterUuid = ensureStackCounter(rec.rawTaskId);
-          const usedBytes = Math.max(0, rec.stackSize - rec.stackUnused);
-          counterSamples.push({
-            trackUuid: counterUuid,
-            tsNs,
-            value: usedBytes,
-          });
+          // 仅在固件上报了合法栈大小与有效剩余/使用量时生成 Stack Used Counter；
+          // Zephyr 默认只报 StackBase/StackSize 而将第 4 字段留 0，避免把 0 误算成 100% 满栈告警
+          if (
+            rec.stackSize > 0 &&
+            rec.stackSize <= 1024 * 1024 &&
+            rec.stackUnused > 0 &&
+            rec.stackUnused <= rec.stackSize
+          ) {
+            const counterUuid = ensureStackCounter(rec.rawTaskId);
+            const usedBytes = Math.max(0, rec.stackSize - rec.stackUnused);
+            counterSamples.push({
+              trackUuid: counterUuid,
+              tsNs,
+              value: usedBytes,
+            });
+          }
           break;
         }
 

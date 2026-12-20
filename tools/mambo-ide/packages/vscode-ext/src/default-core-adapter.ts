@@ -1982,11 +1982,14 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       | undefined;
     if (opts.elfBytes && opts.elfBytes.byteLength > 64) {
       try {
-        const [elfSymbols, traceMeta] = await Promise.all([
-          this.queryElfSymbols(opts.elfBytes).catch(() => []),
-          this.getSdkTraceMetadata(opts.board).catch(() => undefined),
-        ]);
+        const elfSymbols = await this.queryElfSymbols(opts.elfBytes).catch(() => []);
         if (elfSymbols.some((s) => s.name === '_kernel')) {
+          const isTracingElf = elfSymbols.some(
+            (s) => s.name === '_SEGGER_RTT' || s.name.startsWith('SEGGER_SYSVIEW_')
+          );
+          const traceMeta = await this.getSdkTraceMetadata(opts.board, isTracingElf).catch(
+            () => undefined
+          );
           zephyrRtos = {
             symbols: elfSymbols.map((s) => ({
               name: s.name,

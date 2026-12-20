@@ -323,7 +323,7 @@ export function decodeZephyrThreadState(stateByte: number, isCurrent: boolean): 
   if ((stateByte & 0x20) !== 0) return 'ABORTING';
   if ((stateByte & 0x10) !== 0) return 'SUSPENDED';
   if ((stateByte & 0x02) !== 0) return 'PENDING';
-  if ((stateByte & 0x04) !== 0) return 'PRESTART';
+  if ((stateByte & 0x04) !== 0) return 'SLEEPING';
   if ((stateByte & 0x01) !== 0) return 'DUMMY';
   if ((stateByte & 0x80) !== 0) return 'READY';
   return 'READY';

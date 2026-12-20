@@ -198,7 +198,9 @@ export function extractSvdInterruptNames(svdXml: string): Record<number, string>
     const irqNum = parseSvdNumber(valMatch[1]);
     const irqName = nameMatch[1].trim();
     if (Number.isFinite(irqNum) && irqNum >= 0 && irqName) {
-      map[irqNum] = irqName;
+      // CMSIS-SVD <interrupt><value> 为 NVIC 外部中断号 (0..239)，
+      // 映射到 Cortex-M 异常向量号 (SCB->ICSR.VECTACTIVE / SystemView I#n) 须 +16，绝不覆盖 15=SysTick
+      map[irqNum + 16] = irqName;
     }
   }
   return map;

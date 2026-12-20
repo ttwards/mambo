@@ -829,8 +829,9 @@ test('6. 状态摘要统计（>80% 栈水位标红）、SVD 中断提取、监�
       </peripherals>
     </device>
   `);
-  assert.equal(irqMap[28], 'TIM2');
-  assert.equal(irqMap[20], 'CAN1_RX0');
+  assert.equal(irqMap[28 + 16], 'TIM2');
+  assert.equal(irqMap[20 + 16], 'CAN1_RX0');
+  assert.equal(irqMap[15], undefined, 'SVD NVIC 外部中断号 +16 后绝不应覆盖 Cortex-M 异常 15 (SysTick)');
 
   // 监视变量解析
   const resolved = resolveWatchSymbols(
@@ -879,7 +880,7 @@ test('6. 状态摘要统计（>80% 栈水位标红）、SVD 中断提取、监�
         },
       ],
       hotspots: [{ symbol: 'arm_mat_mult_f32', samples: 320, percent: 26.7 }],
-      irqs: [{ irqNum: 28, name: '', samples: 500 }],
+      irqs: [{ irqNum: 28 + 16, name: '', samples: 500 }],
       notes: ['ok'],
     },
     'demo',

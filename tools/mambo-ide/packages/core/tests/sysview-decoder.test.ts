@@ -544,3 +544,23 @@ test('SystemViewStreamDecoder: ISR 唤醒线程与线程间唤醒自动生成 Fl
   assert.ok(pftrace.length > 64);
 });
 
+test('SystemViewStreamDecoder: 兼容 Zephyr sysview_config.c 写反 StackBase/StackSize 的历史 Bug，杜绝 550MB 误报', () => {
+  const stream = concatBytes([
+    encSysViewPacket(SYSVIEW_EVTID.TASK_INFO, [...encU32(10), ...encU32(0), ...encStr('motor_can_sched')], 0),
+    // 复现 Zephyr sysview_config.c:48-49：将 size=2048 错填到 StackBase，将 SRAM 基址 0x2000e458 错填到 StackSize，且第 4 字段为 0
+    encSysViewPacket(
+      SYSVIEW_EVTID.STACK_INFO,
+      [...encU32(10), ...encU32(2048), ...encU32(0x2000_e458), ...encU32(0)],
+      10,
+    ),
+  ]);
+  const decoder = new SystemViewStreamDecoder({ timestampFreqHz: 1_000_000 });
+  decoder.feed(stream);
+  const decoded = decoder.finalize('SwappedStackBug');
+  const task = decoded.tasks.find((t) => t.name === 'motor_can_sched');
+  assert.ok(task);
+  assert.equal(task.stackBase, 0x2000_e458, '应自动还原真实 SRAM 栈基址');
+  assert.equal(task.stackSize, 2048, '应自动还原真实 2048 B 栈大小而非 550 MB');
+  assert.equal((decoded.model.counters ?? []).length, 0, '第 4 字段为 0 时不应伪造 100% 满栈 Counter');
+});
+
