@@ -14,6 +14,7 @@ import {
   PyodideConfigScheduler,
   WebUsbStLinkDriver,
   WebHidCmsisDapDriver,
+  clearPersistentAssetCache,
   createCmsisDapDebugTransport,
   createStLinkDebugTransport,
   createWasiLlvmApplication,
@@ -31,6 +32,7 @@ import {
   requestCmsisDapHidDevice,
   requestStLinkUsbDevice,
   startArmGdbSession,
+  stlinkKhzToSwdDivisor,
   textDecoder,
   textEncoder,
   validateFirmwareImage,
@@ -505,6 +507,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
   private readonly sdkCache = new Map<SdkCacheKey, Promise<LoadedBoardSdkBundle>>();
   private readonly tracingSdkAvailability = new Map<SupportedBoardId, boolean>();
   private sdkIndexPromise?: Promise<unknown>;
+  private assetHashesPromise?: Promise<Record<string, { size: number; sha256: string }>>;
   private readonly pythonSyncedBoards = new Set<SupportedBoardId>();
 
   constructor(options: DefaultCoreAdapterOptions) {
@@ -597,26 +600,61 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     return available;
   }
 
+  private async getAssetContentHash(relPath: string): Promise<string | undefined> {
+    if (!this.assetHashesPromise) {
+      const manifestUrl = joinUrl(this.assetsBaseUrl, 'assets-manifest.json');
+      this.assetHashesPromise = fetch(manifestUrl, { cache: 'no-store' })
+        .then(async (resp) => {
+          if (!resp.ok) return {};
+          const ct = resp.headers?.get?.('content-type')?.toLowerCase() ?? '';
+          if (ct.includes('text/html')) return {};
+          const parsed = (await resp.json()) as {
+            fileHashes?: Record<string, { size: number; sha256: string }>;
+          };
+          return parsed?.fileHashes && typeof parsed.fileHashes === 'object' ? parsed.fileHashes : {};
+        })
+        .catch(() => ({}));
+    }
+    const map = await this.assetHashesPromise;
+    return map[relPath.replace(/^\/+/, '')]?.sha256;
+  }
+
   private async ensureWasmModule(onLog?: (line: string) => void): Promise<WebAssembly.Module> {
     if (!this.wasmModulePromise) {
-      const url = joinUrl(this.assetsBaseUrl, 'toolchain/llvm-arm.wasm.gz');
-      onLog?.('[toolchain] 首次下载 Wasm ARM 编译器 (llvm-arm.wasm.gz, ~20 MB)...');
+      const relPath = 'toolchain/llvm-arm.wasm.gz';
+      const url = joinUrl(this.assetsBaseUrl, relPath);
+      const contentHash = await this.getAssetContentHash(relPath);
+      onLog?.('[toolchain] 加载 Wasm ARM 编译器 (llvm-arm.wasm.gz, 优先命中本地缓存)...');
       this.wasmModulePromise = runWithNotificationProgress(
         'Mambo Web IDE: 加载 Wasm ARM 编译器',
         async (report) => {
           let lastPct = 0;
+          let cacheHit = false;
           const logProg = makeProgressReporter('llvm-arm.wasm.gz', onLog);
-          const mod = await fetchGzipWasmModule(url, undefined, (loaded, total) => {
-            logProg(loaded, total);
-            if (total && total > 0) {
-              const pct = Math.min(100, Math.round((loaded / total) * 100));
-              const inc = Math.max(0, pct - lastPct);
-              lastPct = pct;
-              report(`${pct}% (${formatBytesMb(loaded)} / ${formatBytesMb(total)})`, inc);
-            } else {
-              report(`已下载 ${formatBytesMb(loaded)}`);
+          const mod = await fetchGzipWasmModule(
+            url,
+            undefined,
+            (loaded, total) => {
+              if (cacheHit) return;
+              logProg(loaded, total);
+              if (total && total > 0) {
+                const pct = Math.min(100, Math.round((loaded / total) * 100));
+                const inc = Math.max(0, pct - lastPct);
+                lastPct = pct;
+                report(`${pct}% (${formatBytesMb(loaded)} / ${formatBytesMb(total)})`, inc);
+              } else {
+                report(`已下载 ${formatBytesMb(loaded)}`);
+              }
+            },
+            {
+              contentHash,
+              onCacheHit: (bytes) => {
+                cacheHit = true;
+                onLog?.(`[cache] 本地持久化缓存命中 llvm-arm.wasm.gz (${formatBytesMb(bytes)}，0 网络下载)`);
+                report(`本地缓存命中 (${formatBytesMb(bytes)})，正在 JIT 编译...`);
+              },
             }
-          });
+          );
           onLog?.('[toolchain] Wasm 编译器加载与 JIT 编译完成。');
           return mod;
         }
@@ -632,11 +670,24 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     onLog?: (line: string) => void
   ): Promise<{ resourceDir: string; files: Record<string, string> }> {
     if (!this.clangResPromise) {
-      const url = joinUrl(this.assetsBaseUrl, 'toolchain/clang-res-bundle.json.gz');
+      const relPath = 'toolchain/clang-res-bundle.json.gz';
+      const url = joinUrl(this.assetsBaseUrl, relPath);
+      const contentHash = await this.getAssetContentHash(relPath);
+      let cacheHit = false;
+      const prog = makeProgressReporter('clang-res-bundle.json.gz', onLog);
       this.clangResPromise = fetchGzipJson<ClangResBundle & Record<string, unknown>>(
         url,
         undefined,
-        makeProgressReporter('clang-res-bundle.json.gz', onLog)
+        (loaded, total) => {
+          if (!cacheHit) prog(loaded, total);
+        },
+        {
+          contentHash,
+          onCacheHit: (bytes) => {
+            cacheHit = true;
+            onLog?.(`[cache] 本地缓存命中 clang-res-bundle.json.gz (${formatBytesMb(bytes)})`);
+          },
+        }
       )
         .then((b) => {
           const rawDir = (b.resourceDir ?? (b.resourceVersion ? `/clang/${b.resourceVersion}` : '/clang/22')).replace(/\/+$/, '');
@@ -686,18 +737,30 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           const rawManifest = (await manifestResp.json()) as RawManifest;
           const manifest = normalizeManifest(rawManifest, board);
 
-          const sourcesUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/sdk-sources.json.gz`);
+          const sourcesRel = `sdk/${sdkDir}/sdk-sources.json.gz`;
+          const sourcesUrl = joinUrl(this.assetsBaseUrl, sourcesRel);
+          const sourcesHash = await this.getAssetContentHash(sourcesRel);
           const srcLogProg = makeProgressReporter(`${sdkDir}/sdk-sources.json.gz`, onLog);
+          let srcCacheHit = false;
           const bundle = await fetchGzipJson<SdkTextBundle & { pythonFileCount?: number }>(
             sourcesUrl,
             undefined,
             (loaded, total) => {
+              if (srcCacheHit) return;
               srcLogProg(loaded, total);
               report(
                 total
                   ? `下载源码包 ${Math.round((loaded / total) * 100)}% (${formatBytesMb(loaded)} / ${formatBytesMb(total)})`
                   : `下载源码包 ${formatBytesMb(loaded)}`
               );
+            },
+            {
+              contentHash: sourcesHash,
+              onCacheHit: (bytes) => {
+                srcCacheHit = true;
+                onLog?.(`[cache] 本地缓存命中 ${sdkDir}/sdk-sources.json.gz (${formatBytesMb(bytes)})`);
+                report(`源码包本地缓存命中 (${formatBytesMb(bytes)})`);
+              },
             }
           );
           const sdkFiles: Record<string, string | Uint8Array> = {};
@@ -748,10 +811,21 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           let prewarmedObjectCount = rawManifest.tiers?.prewarmedObjs?.objectCount ?? 0;
           let prewarmRawBytes: Uint8Array | undefined;
           try {
-            const prewarmUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/prewarmed-objs.bin.gz`);
+            const prewarmRel = `sdk/${sdkDir}/prewarmed-objs.bin.gz`;
+            const prewarmUrl = joinUrl(this.assetsBaseUrl, prewarmRel);
+            const prewarmHash = await this.getAssetContentHash(prewarmRel);
+            let prewarmHit = false;
+            const prewarmProg = makeProgressReporter(`${sdkDir}/prewarmed-objs.bin.gz`, onLog);
             const bytes = await fetchGzipAndValidate(prewarmUrl, {
               expected: 'any',
-              onProgress: makeProgressReporter(`${sdkDir}/prewarmed-objs.bin.gz`, onLog),
+              contentHash: prewarmHash,
+              onCacheHit: (b) => {
+                prewarmHit = true;
+                onLog?.(`[cache] 本地缓存命中 ${sdkDir}/prewarmed-objs.bin.gz (${formatBytesMb(b)})`);
+              },
+              onProgress: (l, t) => {
+                if (!prewarmHit) prewarmProg(l, t);
+              },
             });
             prewarmRawBytes = bytes;
             prewarmedObjectCount = await objectCache.importPrewarmedBundle(bytes);
@@ -763,10 +837,21 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           report('加载运行时静态库 isa-runtime.bin.gz...');
           const archiveNames: string[] = [...manifest.tier1Archives];
           try {
-            const isaUrl = joinUrl(this.assetsBaseUrl, `sdk/${sdkDir}/isa-runtime.bin.gz`);
+            const isaRel = `sdk/${sdkDir}/isa-runtime.bin.gz`;
+            const isaUrl = joinUrl(this.assetsBaseUrl, isaRel);
+            const isaHash = await this.getAssetContentHash(isaRel);
+            let isaHit = false;
+            const isaProg = makeProgressReporter(`${sdkDir}/isa-runtime.bin.gz`, onLog);
             const rawIsa = await fetchGzipAndValidate(isaUrl, {
               expected: 'any',
-              onProgress: makeProgressReporter(`${sdkDir}/isa-runtime.bin.gz`, onLog),
+              contentHash: isaHash,
+              onCacheHit: (b) => {
+                isaHit = true;
+                onLog?.(`[cache] 本地缓存命中 ${sdkDir}/isa-runtime.bin.gz (${formatBytesMb(b)})`);
+              },
+              onProgress: (l, t) => {
+                if (!isaHit) isaProg(l, t);
+              },
             });
             try {
               const unpacked = await decodeMsdkContainer(rawIsa);
@@ -1064,6 +1149,8 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           verbose: options.verbose,
           pristine: options.pristine,
           debug: options.debug,
+          optLevel: options.optLevel,
+          optAll: options.optAll,
           dryRun: options.dryRun,
           extraOverlay,
           extraConf,
@@ -1136,6 +1223,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     runner: FlashRunnerId;
     binBytes?: Uint8Array;
     elfBytes?: Uint8Array;
+    swdSpeedKhz?: number;
     verify?: boolean;
     reset?: boolean;
     onProgress?: (line: string) => void;
@@ -1172,6 +1260,23 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       };
     }
 
+    const explicitSpeedKhz =
+      options.swdSpeedKhz !== undefined && Number.isFinite(options.swdSpeedKhz) && options.swdSpeedKhz > 0
+        ? options.swdSpeedKhz
+        : undefined;
+    const verify = options.verify !== false;
+    const reset = options.reset !== false;
+    const speedTag = explicitSpeedKhz
+      ? explicitSpeedKhz >= 1000
+        ? `${Number((explicitSpeedKhz / 1000).toFixed(2))} MHz`
+        : `${Math.round(explicitSpeedKhz)} kHz`
+      : 'Auto';
+    const summaryFlags = [
+      `SWD ${speedTag}`,
+      verify ? '100% 回读校验' : '跳过校验',
+      reset ? '已复位运行' : '保持停核',
+    ].join(' / ');
+
     let lastPhase = '';
     let lastPct = -20;
     const onFlashProgress = (ev: { phase: string; percent: number; message: string }) => {
@@ -1189,16 +1294,20 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (options.runner === 'cmsis-dap') {
       const hidDevice = await requestCmsisDapHidDevice();
       const dap = new WebHidCmsisDapDriver(hidDevice);
-      await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress);
+      await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
+        swdSpeedKhz: explicitSpeedKhz,
+        verify,
+        reset,
+      });
       return {
         success: true,
         runner: 'cmsis-dap',
         board: options.board,
         bytesWritten: options.binBytes.byteLength,
-        verified: true,
-        resetIssued: true,
+        verified: verify,
+        resetIssued: reset,
         durationMs: Date.now() - t0,
-        message: `CMSIS-DAP 烧录并 100% 回读校验成功 (${options.binBytes.byteLength} B)`,
+        message: `CMSIS-DAP 烧录成功 (${options.binBytes.byteLength} B，${summaryFlags})`,
       };
     }
 
@@ -1217,17 +1326,21 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
     const device = await requestStLinkUsbDevice();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress);
+    await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
+      swdSpeedKhz: explicitSpeedKhz,
+      verify,
+      reset,
+    });
 
     return {
       success: true,
       runner: 'stlink',
       board: options.board,
       bytesWritten: options.binBytes.byteLength,
-      verified: true,
-      resetIssued: true,
+      verified: verify,
+      resetIssued: reset,
       durationMs: Date.now() - t0,
-      message: `ST-Link 烧录并 100% 回读校验成功 (${options.binBytes.byteLength} B)`,
+      message: `ST-Link 烧录成功 (${options.binBytes.byteLength} B，${summaryFlags})`,
     };
   }
 
@@ -1313,11 +1426,18 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     }
   }
 
-  async readFaultRegisters(runner: FlashRunnerId = 'stlink'): Promise<TargetFaultSnapshot> {
+  async readFaultRegisters(
+    runner: FlashRunnerId = 'stlink',
+    swdSpeedKhz?: number
+  ): Promise<TargetFaultSnapshot> {
+    const explicitSpeedKhz =
+      swdSpeedKhz !== undefined && Number.isFinite(swdSpeedKhz) && swdSpeedKhz > 0
+        ? swdSpeedKhz
+        : undefined;
     if (runner === 'cmsis-dap') {
       const hid = await requestCmsisDapHidDevice();
       const dap = new WebHidCmsisDapDriver(hid);
-      const report = await dap.readFaultDiagnostics();
+      const report = await dap.readFaultDiagnostics(explicitSpeedKhz);
       return {
         cfsr: report.cfsr,
         hfsr: report.hfsr,
@@ -1331,7 +1451,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     const driver = new WebUsbStLinkDriver(device);
     await driver.open();
     try {
-      await driver.enterSwd();
+      await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
       const report = await driver.readFaultDiagnostics();
       return {
         cfsr: report.cfsr,
@@ -1719,13 +1839,19 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
    */
   async openSwdTraceTransport(
     runner: FlashRunnerId,
-    board: SupportedBoardId
+    board: SupportedBoardId,
+    swdSpeedKhz?: number
   ): Promise<SwdTraceTransport> {
     if (runner === 'dfu') {
       throw new Error(
         `DFU 模式不支持实时 SWD 性能追踪 (${board})，请将烧录器切换为 stlink (WebUSB) 或 cmsis-dap (WebHID)。`
       );
     }
+
+    const explicitSpeedKhz =
+      swdSpeedKhz !== undefined && Number.isFinite(swdSpeedKhz) && swdSpeedKhz > 0
+        ? swdSpeedKhz
+        : undefined;
 
     let opChain: Promise<unknown> = Promise.resolve();
     const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -1740,7 +1866,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       await dap.open();
       try {
         // 仅连接 SWD DP/MEM-AP，不写 DHCSR.C_HALT，保持目标芯片全速运行
-        await dap.connectSwd();
+        await dap.connectSwd(explicitSpeedKhz ? Math.round(explicitSpeedKhz * 1000) : 4_000_000);
       } catch (err) {
         await dap.close().catch(() => {});
         throw err;
@@ -1786,7 +1912,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     await driver.open();
     try {
       // 仅使用非停核 SWD 连接 (ENTER_SWD)，严禁调用 haltCore 或发送 DHCSR.C_HALT
-      await driver.enterSwd();
+      await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
     } catch (err) {
       await driver.exitDebugMode().catch(() => {});
       await driver.close().catch(() => {});
@@ -1832,6 +1958,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
   async openGdbRspSession(opts: {
     board: SupportedBoardId;
     runner: FlashRunnerId;
+    swdSpeedKhz?: number;
     onReply: (bytes: Uint8Array) => void;
     onLog?: (msg: string) => void;
   }): Promise<{
@@ -1840,14 +1967,18 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     writeTargetU32(addr: number, value: number): Promise<void>;
     dispose(): Promise<void>;
   }> {
+    const explicitSpeedKhz =
+      opts.swdSpeedKhz !== undefined && Number.isFinite(opts.swdSpeedKhz) && opts.swdSpeedKhz > 0
+        ? opts.swdSpeedKhz
+        : undefined;
     let closeProbe: () => Promise<void>;
     let transport;
     if (opts.runner === 'cmsis-dap') {
       const hid = await requestCmsisDapHidDevice();
       const dap = new WebHidCmsisDapDriver(hid);
       await dap.open();
-      await dap.connectSwd();
-      transport = createCmsisDapDebugTransport(dap);
+      await dap.connectSwd(explicitSpeedKhz ? Math.round(explicitSpeedKhz * 1000) : 4_000_000);
+      transport = createCmsisDapDebugTransport(dap, explicitSpeedKhz);
       closeProbe = async () => {
         await dap.close().catch(() => {});
       };
@@ -1855,8 +1986,8 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       const device = await requestStLinkUsbDevice();
       const driver = new WebUsbStLinkDriver(device);
       await driver.open();
-      await driver.enterSwd();
-      transport = createStLinkDebugTransport(driver);
+      await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
+      transport = createStLinkDebugTransport(driver, explicitSpeedKhz);
       closeProbe = async () => {
         await driver.exitDebugMode().catch(() => {});
         await driver.close().catch(() => {});
@@ -1893,6 +2024,16 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     };
   }
 
+  async clearAssetCache(): Promise<{ cacheDeleted: boolean; idbDeleted: boolean }> {
+    const res = await clearPersistentAssetCache();
+    this.wasmModulePromise = undefined;
+    this.clangResPromise = undefined;
+    this.gdbAssetsPromise = undefined;
+    this.sdkCache.clear();
+    this.assetHashesPromise = undefined;
+    return res;
+  }
+
   async startGdbSession(opts: {
     files: Record<string, Uint8Array>;
     args: string[];
@@ -1907,16 +2048,23 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     terminate?(): void;
   }> {
     if (!this.gdbAssetsPromise) {
-      const wasmGzUrl = joinUrl(this.assetsBaseUrl, 'toolchain/gdb.wasm.gz');
+      const wasmRel = 'toolchain/gdb.wasm.gz';
+      const wasmGzUrl = joinUrl(this.assetsBaseUrl, wasmRel);
       const gdbJsUrl = joinUrl(this.assetsBaseUrl, 'toolchain/gdb.js');
-      opts.onProgress?.('[Mambo GDB] 首次按需下载 arm-none-eabi-gdb.wasm.gz (~2.3 MB)...');
+      const wasmContentHash = await this.getAssetContentHash(wasmRel);
+      opts.onProgress?.('[Mambo GDB] 加载 arm-none-eabi-gdb.wasm.gz (优先命中本地缓存)...');
       this.gdbAssetsPromise = runWithNotificationProgress(
         'Mambo Web IDE: 加载 Web GDB (arm-none-eabi-gdb.wasm)',
         async (report) => {
-          report('下载并解压 gdb.wasm.gz (~2.3 MB)...');
+          report('加载 gdb.wasm.gz (~2.3 MB)...');
           return loadGdbWasmAssets({
             wasmGzUrl,
             gdbJsUrl,
+            wasmContentHash,
+            onCacheHit: (bytes) => {
+              opts.onProgress?.(`[cache] 本地缓存命中 gdb.wasm.gz (${formatBytesMb(bytes)}，0 网络下载)`);
+              report(`gdb.wasm.gz 本地缓存命中 (${formatBytesMb(bytes)})`);
+            },
             onProgress: (p) => {
               if (p.phase === 'wasm' && p.totalBytes) {
                 const pct = Math.min(100, Math.round((p.loadedBytes / p.totalBytes) * 100));

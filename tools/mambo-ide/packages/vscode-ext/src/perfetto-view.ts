@@ -42,7 +42,11 @@ export interface PerfettoViewDeps {
 }
 
 interface PerfettoCapableCoreAdapter extends MamboCoreAdapter {
-  openSwdTraceTransport?(runner: FlashRunnerId, board: SupportedBoardId): Promise<SwdTraceTransport>;
+  openSwdTraceTransport?(
+    runner: FlashRunnerId,
+    board: SupportedBoardId,
+    swdSpeedKhz?: number
+  ): Promise<SwdTraceTransport>;
   getSdkTraceMetadata?(
     board: SupportedBoardId,
     tracing?: boolean
@@ -624,8 +628,12 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
         probeSuspended = true;
       }
 
+      const swdSpeedKhz =
+        typeof buildState.swdSpeedKhz === 'number' && buildState.swdSpeedKhz > 0
+          ? buildState.swdSpeedKhz
+          : undefined;
       this.deps.onProbeStateChange?.('tracing', `Perfetto ${mode} (${board} / ${runner})`);
-      transport = await adapter.openSwdTraceTransport(runner, board);
+      transport = await adapter.openSwdTraceTransport(runner, board, swdSpeedKhz);
 
       const [traceMeta, svdXml, elfSymbols] = await Promise.all([
         adapter.getSdkTraceMetadata?.(board, mode === 'sysview-rtt').catch(() => undefined),
@@ -1620,6 +1628,8 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
       let currentTrace = null;
       let pendingTrace = null;
       let frameInitialized = false;
+      let hasInjectedOnce = false;
+      let frameReloadSeq = 0;
       let pingTimer = null;
       let pingStartedAt = 0;
 
@@ -1675,8 +1685,32 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
           },
           '*'
         );
+        hasInjectedOnce = true;
         setStatus('已注入 Perfetto: ' + traceObj.title, 'ok');
         vscode.postMessage({ type: 'traceInjected' });
+      }
+
+      function buildPerfettoFrameSrc(useLocal, theme, reloadSeq) {
+        if (useLocal) {
+          const localUrl = CONFIG.localPerfettoUrl;
+          const sep = localUrl.includes('?') ? '&' : '?';
+          const reloadParam = reloadSeq > 0 ? '&_r=' + reloadSeq : '';
+          return localUrl + sep + 'mamboTheme=' + theme + reloadParam + '#!/?mode=embedded';
+        }
+        const reloadParam = reloadSeq > 0 ? '?_r=' + reloadSeq : '';
+        return CONFIG.fallbackPerfettoUrl + '/' + reloadParam + '#!/?mode=embedded';
+      }
+
+      function reloadPerfettoFrameAndHandshake() {
+        if (!pendingTrace || !frameInitialized) return;
+        clearPingTimer();
+        hasInjectedOnce = false;
+        frameReloadSeq += 1;
+        const theme = detectVsCodeTheme();
+        lastAppliedTheme = theme;
+        setStatus('正在重载 Perfetto UI 以注入新轨迹...', 'subtle');
+        els.perfettoFrame.src = buildPerfettoFrameSrc(isLocalPerfetto, theme, frameReloadSeq);
+        startPingHandshake();
       }
 
       function startPingHandshake() {
@@ -1765,12 +1799,11 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
         if (useLocal) {
           els.perfettoSourceChip.textContent = '本地离线 Perfetto';
           els.perfettoSourceChip.className = 'chip ok';
-          const sep = localUrl.includes('?') ? '&' : '?';
-          els.perfettoFrame.src = localUrl + sep + 'mamboTheme=' + theme + '#!/?mode=embedded';
+          els.perfettoFrame.src = buildPerfettoFrameSrc(true, theme, 0);
         } else {
           els.perfettoSourceChip.textContent = '在线 ui.perfetto.dev';
           els.perfettoSourceChip.className = 'chip subtle';
-          els.perfettoFrame.src = CONFIG.fallbackPerfettoUrl + '/#!/?mode=embedded';
+          els.perfettoFrame.src = buildPerfettoFrameSrc(false, theme, 0);
         }
         frameInitialized = true;
         if (pendingTrace) {
@@ -1956,7 +1989,9 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
         if (!currentTrace) return;
         hideNotice();
         pendingTrace = currentTrace;
-        startPingHandshake();
+        if (frameInitialized) {
+          reloadPerfettoFrameAndHandshake();
+        }
       });
 
       els.toggleSummaryBtn.addEventListener('click', () => {
@@ -2035,6 +2070,7 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
 
         // 1b. 同源 Perfetto 跟随 VS Code 主题刷新时，自动重新注入当前轨迹不丢波形
         if (msg.type === 'mambo:themeReloading' && els.perfettoFrame && event.source === els.perfettoFrame.contentWindow) {
+          hasInjectedOnce = false;
           if (currentTrace && !pendingTrace) {
             pendingTrace = currentTrace;
             setTimeout(() => {
@@ -2097,7 +2133,11 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
               els.summaryDrawer.classList.add('open');
             }
           }
-          startPingHandshake();
+          if (frameInitialized && hasInjectedOnce) {
+            reloadPerfettoFrameAndHandshake();
+          } else {
+            startPingHandshake();
+          }
           return;
         }
 

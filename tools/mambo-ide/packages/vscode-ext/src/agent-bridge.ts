@@ -7,6 +7,7 @@ import { MamboWestTerminal } from './west-terminal';
 import { CSymbolIndexer } from './c-symbol-indexer';
 import {
   SUPPORTED_BOARDS,
+  type BuildOptLevel,
   type FlashRunnerId,
   type MamboCoreAdapter,
   type SafetyLevel,
@@ -199,7 +200,7 @@ export const MAMBO_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'mambo_west_build',
     domain: 'build',
-    description: '在 Mambo West 终端回显并执行真实 west build 构建。',
+    description: '在 Mambo West 终端回显并执行真实 west build 构建（支持 --debug、--opt/--opt-all 与 --tracing SystemView SDK）。',
     safetyLevel: 0,
     inputSchema: {
       type: 'object',
@@ -207,6 +208,10 @@ export const MAMBO_MCP_TOOLS: readonly McpToolDefinition[] = [
         app: { type: 'string' },
         board: { type: 'string', enum: ['robomaster_board_c', 'dm_mc02', 'robomaster_board_a'] },
         pristine: { type: 'boolean' },
+        debug: { type: 'boolean' },
+        optLevel: { type: 'string', enum: ['default', 'Og', 'O0', 'O2', 'Os'] },
+        optAll: { type: 'boolean', description: '连同底层 Zephyr/HAL/驱动一并按 optLevel 全源码重编并缓存' },
+        tracing: { type: 'boolean' },
         verbose: { type: 'boolean' },
         extraOverlay: { type: 'string' },
         extraConf: { type: 'string' },
@@ -238,13 +243,16 @@ export const MAMBO_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'mambo_west_flash',
     domain: 'hw',
-    description: '原子化执行 west flash（暂停示波器探针 -> 烧录校验复位 -> loadElf -> 恢复探针，Level 1 安全门禁）。',
+    description: '原子化执行 west flash（暂停示波器探针 -> 烧录校验复位 -> loadElf -> 恢复探针，支持 SWD 频率、回读校验与复位开关，Level 1 安全门禁）。',
     safetyLevel: 1,
     inputSchema: {
       type: 'object',
       properties: {
         board: { type: 'string', enum: ['robomaster_board_c', 'dm_mc02', 'robomaster_board_a'] },
         runner: { type: 'string', enum: ['stlink', 'cmsis-dap'] },
+        swdSpeedKhz: { type: 'number', description: '可选 SWD 频率 (kHz，0 或省略为 Auto，常用 4000/1800/950/480/240/125)' },
+        verify: { type: 'boolean', description: '是否执行 100% 字节级回读校验（默认 true）' },
+        reset: { type: 'boolean', description: '烧录完成后是否自动软复位运行（默认 true）' },
       },
     },
   },
@@ -367,13 +375,38 @@ export const MAMBO_MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
 
-  // ---- 域 6: 诊断与协作 (3) ----
+  // ---- 域 6: 诊断与协作 (4) ----
   {
     name: 'mambo_diagnose_fault',
     domain: 'workflow',
     description: '读取并解码 Cortex-M Fault 寄存器 (CFSR/HFSR/MMFAR/BFAR) 输出排障建议。',
     safetyLevel: 0,
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'mambo_trace_capture',
+    domain: 'workflow',
+    description:
+      '非停核采集 Cortex-M 实时追踪（Mode A 零改动 SWD 线程/栈水位/IRQ/热点、Mode B mambo_trace.h 纳秒埋点、Mode C SystemView RTT），自动注入 Perfetto UI 并返回结构化诊断摘要（Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        app: { type: 'string', description: '必填：显式指定待分析的目标 App 目录（如 samples/motor/dji_m3508_demo）' },
+        mode: {
+          type: 'string',
+          enum: ['swd-kernel', 'mambo-ring', 'sysview-rtt'],
+          description: '采集模式：swd-kernel（默认零改动）、mambo-ring（纳秒埋点）、sysview-rtt（SystemView 内核流）',
+        },
+        durationMs: { type: 'number', description: '采集时长（毫秒，默认 3000，上限 30000）' },
+        watchSymbols: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：同轴 SWD 监视变量名列表（可带类型后缀如 g_yaw:f32）',
+        },
+      },
+      required: ['app'],
+    },
   },
   {
     name: 'mambo_run_precommit',
@@ -440,6 +473,15 @@ export class MamboMcpRouter implements vscode.Disposable {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private disposed = false;
+  private traceHost?: {
+    openPanel(opts?: { mode?: 'swd-kernel' | 'mambo-ring' | 'sysview-rtt'; app?: string }): Promise<void>;
+    startCapture(opts?: {
+      mode?: 'swd-kernel' | 'mambo-ring' | 'sysview-rtt';
+      app?: string;
+      durationMs?: number;
+      watchSymbols?: string[];
+    }): Promise<Record<string, unknown> | undefined>;
+  };
 
   constructor(
     private readonly fs: MamboFsProvider,
@@ -447,9 +489,34 @@ export class MamboMcpRouter implements vscode.Disposable {
     private readonly terminal: MamboWestTerminal,
     private readonly indexer: CSymbolIndexer,
     private readonly getCoreAdapter: () => MamboCoreAdapter | undefined,
-    private readonly getDefaults: () => { app: string; board: SupportedBoardId; runner: FlashRunnerId },
+    private readonly getDefaults: () => {
+      app: string;
+      board: SupportedBoardId;
+      runner: FlashRunnerId;
+      swdSpeedKhz?: number;
+      flashVerify?: boolean;
+      flashReset?: boolean;
+      optLevel?: BuildOptLevel;
+      optAll?: boolean;
+    },
     private readonly wsUrl = 'ws://127.0.0.1:17890'
   ) {}
+
+  setPerfettoTraceHost(
+    host:
+      | {
+          openPanel(opts?: { mode?: 'swd-kernel' | 'mambo-ring' | 'sysview-rtt'; app?: string }): Promise<void>;
+          startCapture(opts?: {
+            mode?: 'swd-kernel' | 'mambo-ring' | 'sysview-rtt';
+            app?: string;
+            durationMs?: number;
+            watchSymbols?: string[];
+          }): Promise<unknown>;
+        }
+      | undefined
+  ): void {
+    this.traceHost = host as typeof this.traceHost;
+  }
 
   getTools(): readonly McpToolDefinition[] {
     return MAMBO_MCP_TOOLS;
@@ -793,6 +860,21 @@ export class MamboMcpRouter implements vscode.Disposable {
           const board = (args.board ?? defaults.board) as SupportedBoardId;
           const parts = ['west', 'build', '-b', board];
           if (args.pristine) parts.push('--pristine');
+          if (args.debug) parts.push('--debug');
+          const optLevel =
+            args.optLevel === 'default' ||
+            args.optLevel === 'Og' ||
+            args.optLevel === 'O0' ||
+            args.optLevel === 'O2' ||
+            args.optLevel === 'Os'
+              ? args.optLevel
+              : defaults.optLevel;
+          if (optLevel && optLevel !== 'default') {
+            parts.push('--opt', optLevel);
+            const optAll = typeof args.optAll === 'boolean' ? args.optAll : Boolean(defaults.optAll);
+            if (optAll) parts.push('--opt-all');
+          }
+          if (args.tracing) parts.push('--tracing');
           if (args.verbose) parts.push('-v');
           if (typeof args.extraOverlay === 'string' && args.extraOverlay.trim()) {
             parts.push('--extra-dtc-overlay', args.extraOverlay.trim());
@@ -842,6 +924,12 @@ export class MamboMcpRouter implements vscode.Disposable {
           const defaults = this.getDefaults();
           const board = (args.board ?? defaults.board) as SupportedBoardId;
           const runner = (args.runner ?? defaults.runner) as FlashRunnerId;
+          const rawSpeed =
+            typeof args.swdSpeedKhz === 'number' && Number.isFinite(args.swdSpeedKhz)
+              ? Math.round(args.swdSpeedKhz)
+              : (defaults.swdSpeedKhz ?? 0);
+          const verify = typeof args.verify === 'boolean' ? args.verify : (defaults.flashVerify ?? true);
+          const reset = typeof args.reset === 'boolean' ? args.reset : (defaults.flashReset ?? true);
           const lastBuild = this.terminal.getLastBuild();
           const res = await this.arbiter.flashAtomic({
             board,
@@ -849,6 +937,9 @@ export class MamboMcpRouter implements vscode.Disposable {
             binBytes: lastBuild?.binBytes,
             elfBytes: lastBuild?.elfBytes,
             elfFileName: 'zephyr.elf',
+            swdSpeedKhz: rawSpeed > 0 ? rawSpeed : undefined,
+            verify,
+            reset,
             initiator: 'agent',
           });
           return res.success ? okJson(res) : errJson(res.message, res);
@@ -1007,8 +1098,46 @@ export class MamboMcpRouter implements vscode.Disposable {
 
         // 域 6: 诊断与协作
         case 'mambo_diagnose_fault': {
-          const runner = ((args.runner as string | undefined) ?? this.getDefaults().runner) as FlashRunnerId;
-          return okJson(await this.terminal.runFaultDump(runner));
+          const defaults = this.getDefaults();
+          const runner = ((args.runner as string | undefined) ?? defaults.runner) as FlashRunnerId;
+          const swdSpeedKhz =
+            defaults.swdSpeedKhz && defaults.swdSpeedKhz > 0 ? defaults.swdSpeedKhz : undefined;
+          return okJson(await this.terminal.runFaultDump(runner, swdSpeedKhz));
+        }
+
+        case 'mambo_trace_capture': {
+          if (!this.traceHost) {
+            return errJson('Perfetto Trace 视图宿主尚未就绪');
+          }
+          const rawApp = typeof args.app === 'string' ? normalizeMamboPath(args.app) : '';
+          if (!rawApp) {
+            return errJson('mambo_trace_capture 需要显式提供 app 参数，绝不自动推断目标应用。');
+          }
+          const rawMode = typeof args.mode === 'string' ? args.mode : 'swd-kernel';
+          const mode: 'swd-kernel' | 'mambo-ring' | 'sysview-rtt' =
+            rawMode === 'mambo-ring' || rawMode === 'sysview-rtt' ? rawMode : 'swd-kernel';
+          const durationMs =
+            typeof args.durationMs === 'number' && Number.isFinite(args.durationMs)
+              ? Math.max(500, Math.min(30000, Math.round(args.durationMs)))
+              : 3000;
+          const watchSymbols = Array.isArray(args.watchSymbols)
+            ? args.watchSymbols.map((s) => String(s).trim()).filter(Boolean)
+            : undefined;
+          await this.traceHost.openPanel({ mode, app: rawApp });
+          const res = await this.traceHost.startCapture({
+            mode,
+            app: rawApp,
+            durationMs,
+            watchSymbols,
+          });
+          if (!res) {
+            return errJson('Perfetto 追踪采集未返回结果（可能被用户取消或目标 App 尚未构建 ELF）');
+          }
+          const { pftrace: _omitBinary, ...summary } = res;
+          return okJson({
+            ...summary,
+            pftraceBytes: res.pftrace instanceof Uint8Array ? res.pftrace.byteLength : 0,
+          });
         }
 
         case 'mambo_run_precommit':

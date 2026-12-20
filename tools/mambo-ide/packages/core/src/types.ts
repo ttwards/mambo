@@ -361,6 +361,7 @@ export function parseCompilerDiagnostics(
   output: string,
   stage: CompilerDiagnostic['stage']
 ): CompilerDiagnostic[] {
+  const clean = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
   const diagnostics: CompilerDiagnostic[] = [];
   const lineRe = /^(.+?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s*(.+)$/;
   const lldRe = /^(?:[\w./-]*ld\.lld|lld|wasm-ld):\s*(error|warning):\s*(.+)$/i;
@@ -368,7 +369,7 @@ export function parseCompilerDiagnostics(
 
   let lastLldDiag: CompilerDiagnostic | null = null;
 
-  for (const rawLine of output.split(/\r?\n/)) {
+  for (const rawLine of clean.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
 

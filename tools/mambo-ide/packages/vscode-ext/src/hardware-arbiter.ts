@@ -263,13 +263,18 @@ export class HardwareArbiter {
     binBytes?: Uint8Array;
     elfBytes?: Uint8Array;
     elfFileName?: string;
+    swdSpeedKhz?: number;
+    verify?: boolean;
+    reset?: boolean;
     initiator: 'user' | 'agent';
     powerDisconnectedConfirmed?: boolean;
     onProgress?: (line: string) => void;
   }): Promise<FlashResult> {
+    const speedSuffix =
+      params.swdSpeedKhz && params.swdSpeedKhz > 0 ? ` --speed ${params.swdSpeedKhz}k` : '';
     const gate = await this.enforceSafetyGate(
       1,
-      `west flash --board ${params.board} -r ${params.runner}`,
+      `west flash --board ${params.board} -r ${params.runner}${speedSuffix}`,
       params.initiator,
       params.powerDisconnectedConfirmed
     );
@@ -320,8 +325,9 @@ export class HardwareArbiter {
         runner: params.runner,
         binBytes: params.binBytes,
         elfBytes: params.elfBytes,
-        verify: true,
-        reset: true,
+        swdSpeedKhz: params.swdSpeedKhz,
+        verify: params.verify ?? true,
+        reset: params.reset ?? true,
         onProgress: params.onProgress,
       });
       this.usbAuthorized = flashRes.success || this.usbAuthorized;

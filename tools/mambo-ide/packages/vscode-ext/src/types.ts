@@ -4,6 +4,8 @@ export type SupportedBoardId = 'robomaster_board_c' | 'dm_mc02' | 'robomaster_bo
 
 export type FlashRunnerId = 'stlink' | 'cmsis-dap' | 'dfu';
 
+export type BuildOptLevel = 'default' | 'Og' | 'O0' | 'O2' | 'Os';
+
 export type HardwareAuthMode = 'prompt' | 'session_trust';
 
 export type SafetyLevel = 0 | 1 | 2;
@@ -20,6 +22,8 @@ export interface BuildOptions {
   board: SupportedBoardId;
   pristine?: boolean;
   debug?: boolean;
+  optLevel?: BuildOptLevel;
+  optAll?: boolean;
   verbose?: boolean;
   tracing?: boolean;
   dryRun?: boolean;
@@ -133,6 +137,7 @@ export interface MamboCoreAdapter {
     runner: FlashRunnerId;
     binBytes?: Uint8Array;
     elfBytes?: Uint8Array;
+    swdSpeedKhz?: number;
     verify?: boolean;
     reset?: boolean;
     onProgress?: (line: string) => void;
@@ -159,7 +164,7 @@ export interface MamboCoreAdapter {
   }>;
   readSwdSymbol?(address: number, size: number, type?: string, runner?: FlashRunnerId): Promise<unknown>;
   writeSwdSymbol?(address: number, value: number | string, type?: string, runner?: FlashRunnerId): Promise<unknown>;
-  readFaultRegisters?(runner?: FlashRunnerId): Promise<TargetFaultSnapshot>;
+  readFaultRegisters?(runner?: FlashRunnerId, swdSpeedKhz?: number): Promise<TargetFaultSnapshot>;
   controlTarget?(action: 'reset' | 'halt' | 'resume', runner?: FlashRunnerId): Promise<void>;
   targetIo?(action: 'read' | 'write', payload?: string, elfBytes?: Uint8Array): Promise<{ output: string }>;
   getSdkMetadata?(board: SupportedBoardId): Promise<SdkMetadataSnapshot>;
@@ -173,6 +178,7 @@ export interface MamboCoreAdapter {
   openGdbRspSession?(opts: {
     board: SupportedBoardId;
     runner: FlashRunnerId;
+    swdSpeedKhz?: number;
     onReply: (bytes: Uint8Array) => void;
     onLog?: (msg: string) => void;
   }): Promise<{
@@ -196,13 +202,15 @@ export interface MamboCoreAdapter {
   }>;
   openSwdTraceTransport?(
     runner: FlashRunnerId,
-    board: SupportedBoardId
+    board: SupportedBoardId,
+    swdSpeedKhz?: number
   ): Promise<import('../../core/src/swd-profiler.ts').SwdTraceTransport>;
   getSdkTraceMetadata?(
     board: SupportedBoardId,
     tracing?: boolean
   ): Promise<{ dotConfig?: string; offsetsH?: string; cpuFreqHz?: number }>;
   hasTracingSdk?(board: SupportedBoardId): Promise<boolean>;
+  clearAssetCache?(): Promise<{ cacheDeleted: boolean; idbDeleted: boolean }>;
 }
 
 export interface BoardMetadata {
@@ -245,6 +253,11 @@ export interface SidebarBuildState {
   app: string;
   board: SupportedBoardId;
   runner: FlashRunnerId;
+  swdSpeedKhz: number;
+  flashVerify: boolean;
+  flashReset: boolean;
+  optLevel: BuildOptLevel;
+  optAll: boolean;
   pristine: boolean;
   debug: boolean;
   verbose: boolean;

@@ -1079,6 +1079,31 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
     perfettoUi: meta.perfettoMeta?.available ? meta.perfettoMeta.path : null,
   };
 
+  const fileHashes = {};
+  (function walkAssetHashes(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walkAssetHashes(full);
+      } else if (ent.isFile() && ent.name !== 'assets-manifest.json') {
+        if (
+          ent.name.endsWith('.gz') ||
+          ent.name === 'gdb.js' ||
+          ent.name.endsWith('.svd') ||
+          ent.name === 'manifest.json'
+        ) {
+          const rel = path.relative(outAssetsDir, full).split(path.sep).join('/');
+          const buf = fs.readFileSync(full);
+          fileHashes[rel] = {
+            size: buf.length,
+            sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+          };
+        }
+      }
+    }
+  })(outAssetsDir);
+
   const assetsManifest = {
     schemaVersion: 1,
     commit: meta.seedMeta.commit,
@@ -1099,6 +1124,7 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
     svdMeta: meta.svdResult.svdMeta,
     sdkIndex: 'sdk/index.json',
     perfettoUi: meta.perfettoMeta?.available ? `../${meta.perfettoMeta.path}` : null,
+    fileHashes,
   };
 
   fs.writeFileSync(path.join(outDir, 'assets-manifest.json'), JSON.stringify(rootManifest, null, 2) + '\n', 'utf8');

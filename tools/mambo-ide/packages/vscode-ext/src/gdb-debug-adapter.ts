@@ -43,7 +43,12 @@ export interface RspSessionHandle {
 export interface MamboGdbDebugDeps {
   fs: MamboFsProvider;
   arbiter: HardwareArbiter;
-  getDefaults(): { app: string; board: SupportedBoardId; runner: FlashRunnerId };
+  getDefaults(): {
+    app: string;
+    board: SupportedBoardId;
+    runner: FlashRunnerId;
+    swdSpeedKhz?: number;
+  };
   hasJspi(): boolean;
   /** 触发前置构建或烧录（可选） */
   ensureBuiltElf?(opts: {
@@ -57,6 +62,7 @@ export interface MamboGdbDebugDeps {
   openRspSession(opts: {
     board: SupportedBoardId;
     runner: FlashRunnerId;
+    swdSpeedKhz?: number;
     onReply: (bytes: Uint8Array) => void;
     onLog?: (msg: string) => void;
   }): Promise<RspSessionHandle>;
@@ -89,6 +95,7 @@ export interface MamboGdbLaunchConfig {
   board?: SupportedBoardId;
   app?: string;
   runner?: FlashRunnerId;
+  swdSpeedKhz?: number;
   program?: string;
   elfPath?: string;
   buildBeforeDebug?: boolean;
@@ -694,6 +701,12 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
       const board: SupportedBoardId = config.board ?? defaults.board;
       const app = config.app ? normalizeMamboPath(config.app) : defaults.app;
       const runner: FlashRunnerId = config.runner ?? defaults.runner;
+      const swdSpeedKhz =
+        typeof config.swdSpeedKhz === 'number' && Number.isFinite(config.swdSpeedKhz) && config.swdSpeedKhz > 0
+          ? Math.round(config.swdSpeedKhz)
+          : defaults.swdSpeedKhz && defaults.swdSpeedKhz > 0
+            ? defaults.swdSpeedKhz
+            : undefined;
       const initiator: 'user' | 'agent' = config.initiator ?? 'user';
       this.currentApp = app;
       this.currentBoard = board;
@@ -784,6 +797,7 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
       this.rspSession = await this.deps.openRspSession({
         board,
         runner,
+        swdSpeedKhz,
         onReply: (bytes) => {
           if (this.gdbProcess) {
             this.gdbProcess.remote(bytes);

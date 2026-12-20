@@ -32,6 +32,7 @@ import {
 import {
   SUPPORTED_BOARDS,
   type BuildArtifactResult,
+  type BuildOptLevel,
   type BuildOptions,
   type FlashRunnerId,
   type MamboCoreAdapter,
@@ -397,6 +398,82 @@ const WEST_PYTHON_SOURCE_MAP: Record<string, string> = {
 };
 const BOARD_IDS = Object.keys(SUPPORTED_BOARDS) as SupportedBoardId[];
 const RUNNER_IDS: FlashRunnerId[] = ['stlink', 'cmsis-dap'];
+const BUILD_OPT_LEVELS: readonly BuildOptLevel[] = ['default', 'Og', 'O0', 'O2', 'Os'];
+const SWD_SPEED_COMPLETIONS = ['auto', '4M', '1.8M', '950k', '480k', '240k', '125k'] as const;
+
+/**
+ * 解析 SWD 时钟频率字符串为 kHz：
+ * - `4M` / `4MHz` -> `4000`
+ * - `1.8M` / `1.8MHz` -> `1800`
+ * - `950k` / `950kHz` -> `950`
+ * - `480` -> `480`
+ * - `1800000` (>= 100000 按 Hz 换算) -> `1800`
+ * - `auto` / `0` -> `0`
+ * - 非法输入 -> `undefined`
+ */
+export function parseSwdSpeedKhz(raw: string): number | undefined {
+  const s = raw.trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === 'auto' || s === '0') return 0;
+
+  const match = /^(\d+(?:\.\d+)?)\s*(mhz|m|khz|k|hz)?$/.exec(s);
+  if (!match) return undefined;
+
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  if (num === 0) return 0;
+
+  const unit = match[2];
+  let khz: number;
+  if (unit === 'm' || unit === 'mhz') {
+    khz = Math.round(num * 1000);
+  } else if (unit === 'k' || unit === 'khz') {
+    khz = Math.round(num);
+  } else if (unit === 'hz') {
+    khz = Math.round(num / 1000);
+  } else {
+    khz = num >= 100_000 ? Math.round(num / 1000) : Math.round(num);
+  }
+
+  if (!Number.isFinite(khz) || khz <= 0 || khz > 50_000) {
+    return undefined;
+  }
+  return khz;
+}
+
+function parseBuildOptLevel(raw: string): BuildOptLevel | undefined {
+  const cleaned = raw.trim().replace(/^-/, '');
+  if (cleaned === 'default') return 'default';
+  if (cleaned === 'Og' || cleaned === 'O0' || cleaned === 'O2' || cleaned === 'Os') {
+    return cleaned;
+  }
+  return undefined;
+}
+
+function formatSwdSpeedText(khz: number): string {
+  if (!Number.isFinite(khz) || khz <= 0) return 'Auto';
+  if (khz >= 1000) return `${Number((khz / 1000).toFixed(2))} MHz`;
+  return `${Math.round(khz)} kHz`;
+}
+
+/**
+ * 解析 `west trace --duration` 时长参数为毫秒：
+ * - `3` / `3s` / `3.5s` -> `3000` / `3000` / `3500`
+ * - `3000ms` / `500ms` -> `3000` / `500`
+ * - 允许范围：0.1s ~ 300s (100ms ~ 300000ms)，非法返回 `undefined`
+ */
+export function parseTraceDurationMs(raw: string): number | undefined {
+  const s = raw.trim().toLowerCase();
+  if (!s) return undefined;
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s)?$/.exec(s);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  const unit = match[2];
+  const ms = unit === 'ms' ? Math.round(num) : Math.round(num * 1000);
+  if (!Number.isFinite(ms) || ms < 100 || ms > 300_000) return undefined;
+  return ms;
+}
 
 /**
  * 解码 ARM Cortex-M Fault 寄存器 (CFSR/HFSR/MMFAR/BFAR)
@@ -1035,6 +1112,11 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       board: SupportedBoardId;
       runner: FlashRunnerId;
       tracing?: boolean;
+      swdSpeedKhz?: number;
+      flashVerify?: boolean;
+      flashReset?: boolean;
+      optLevel?: BuildOptLevel;
+      optAll?: boolean;
     },
     repoManager?: RepoWorkspaceManager,
     private readonly onWorkspaceUpdated?: () => void
@@ -1449,6 +1531,10 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       fixedCandidates = [...BOARD_IDS];
     } else if (cmd === 'west' && (lastFlag === '-r' || lastFlag === '--runner')) {
       fixedCandidates = [...RUNNER_IDS];
+    } else if (cmd === 'west' && (lastFlag === '--speed' || lastFlag === '--freq')) {
+      fixedCandidates = [...SWD_SPEED_COMPLETIONS];
+    } else if (cmd === 'west' && prevTokens[1] === 'build' && lastFlag === '--opt') {
+      fixedCandidates = [...BUILD_OPT_LEVELS];
     } else if (cmd === 'west' && prevTokens[1] === 'trace' && lastFlag === '--mode') {
       fixedCandidates = ['swd', 'ring', 'sysview'];
     } else if (cmd === 'west' && prevTokens[1] === 'trace' && lastFlag === '--app') {
@@ -1456,7 +1542,37 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
     } else if (cmd === 'west' && prevTokens[1] === 'trace' && partial.startsWith('-')) {
       fixedCandidates = ['--mode', '--duration', '--app', '--watch', '--help'];
     } else if (cmd === 'west' && prevTokens[1] === 'build' && partial.startsWith('-')) {
-      fixedCandidates = ['-b', '--pristine', '--debug', '--tracing', '-v', '--dry-run', '--extra-dtc-overlay', '--extra-conf'];
+      fixedCandidates = [
+        '-b',
+        '--pristine',
+        '--debug',
+        '--opt',
+        '--opt-all',
+        '-O0',
+        '-Og',
+        '-O2',
+        '-Os',
+        '--tracing',
+        '-v',
+        '--dry-run',
+        '--extra-dtc-overlay',
+        '--extra-conf',
+      ];
+    } else if (cmd === 'west' && prevTokens[1] === 'flash' && partial.startsWith('-')) {
+      fixedCandidates = [
+        '-b',
+        '--board',
+        '-r',
+        '--runner',
+        '--speed',
+        '--freq',
+        '--verify',
+        '--no-verify',
+        '--reset',
+        '--no-reset',
+      ];
+    } else if (cmd === 'west' && prevTokens[1] === 'fault-dump' && partial.startsWith('-')) {
+      fixedCandidates = ['-r', '--runner', '--speed', '--freq'];
     } else if (cmd === 'pre-commit' && prevTokens.length === 1) {
       fixedCandidates = ['run'];
     } else if (cmd === 'pre-commit' && prevTokens[1] === 'run' && partial.startsWith('-')) {
@@ -1614,15 +1730,15 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
         '\x1b[36mMambo Web Shell (just-bash POSIX Sandbox + Wasm LLVM/binutils + On-Demand Pyodide)\x1b[0m',
         '',
         '1. Embedded Build, Inspection & Multi-Repo:',
-        '   west build [-b <board>] [-p] [--debug] [--tracing] [-v] [--dry-run] [app]  Build firmware or print plan',
-        '   west trace [--mode swd|ring|sysview] [--duration <sec>] [--app <app>] [--watch <sym1,sym2>]',
+        '   west build [-b <board>] [-p] [--debug] [--opt default|Og|O0|O2|Os | -O0|-Og|-O2|-Os] [--opt-all] [--tracing] [-v] [--dry-run] [app]',
+        '   west trace [--mode swd|ring|sysview] [--duration <3|3s|3000ms>] [--app <app>] [--watch <sym1,sym2>]',
         '   west inspect [--json] [build|cmake|kconfig|dts|linker|sdk|python|env]',
         '   west which <subcommand>                              Locate Python source for a west command',
         '   west topdir / list / config / status                 Inspect workspace & mounted repos',
         '   west import <owner/repo|url> [--ref r] [--into dir]  Mount external public/private GitHub repo',
         '   west update [--project <name>]                       Pull modules declared in west.yml',
-        '   west flash [--board <id>] [-r stlink|cmsis-dap]      Flash via WebUSB/WebHID',
-        '   west rtt / fault-dump / boards / clean               Telemetry, HardFault, boards & clean',
+        '   west flash [-b <id>] [-r stlink|cmsis-dap] [--speed 4M|1.8M|950k|auto] [--no-verify] [--no-reset]',
+        '   west rtt / fault-dump [-r <runner>] [--speed <freq>] / boards / clean',
         '   pre-commit run [--all-files]                         Run formatting & SPDX checks',
         '',
         '2. ARM LLVM binutils & Binary Inspection (short / llvm-* / arm-zephyr-eabi-* / arm-none-eabi-*):',
@@ -1644,15 +1760,15 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       '\x1b[36mMambo Web Shell (just-bash POSIX 沙盒 + Wasm LLVM/binutils + 按需 Pyodide)\x1b[0m',
       '',
       '1. 嵌入式构建、全透明检视与分仓协作:',
-      '   west build [-b <board>] [-p] [--debug] [--tracing] [-v] [--dry-run] [app]  Wasm 编译或干跑检视',
-      '   west trace [--mode swd|ring|sysview] [--duration <sec>] [--app <app>] [--watch <sym1,sym2>]',
+      '   west build [-b <board>] [-p] [--debug] [--opt default|Og|O0|O2|Os | -O0|-Og|-O2|-Os] [--opt-all] [--tracing] [-v] [--dry-run] [app]',
+      '   west trace [--mode swd|ring|sysview] [--duration <3|3s|3000ms>] [--app <app>] [--watch <sym1,sym2>]',
       '   west inspect [--json] [build|cmake|kconfig|dts|linker|sdk|python|env]',
       '   west which <subcommand>                              定位 west 子命令对应的 Python 源码',
       '   west topdir / list / config / status                 检视工作区与已挂载的多仓列表',
       '   west import <owner/repo|url> [--ref r] [--into dir]  导入公开/私有独立兵种仓或驱动仓',
       '   west update [--project <name>]                       按 west.yml 拉取外部模块源码',
-      '   west flash [--board <id>] [-r stlink|cmsis-dap]      WebUSB/WebHID 原子烧录',
-      '   west rtt / fault-dump / boards / clean               RTT 示波器 / 故障诊断 / 板卡 / 清理',
+      '   west flash [-b <id>] [-r stlink|cmsis-dap] [--speed 4M|1.8M|950k|auto] [--no-verify] [--no-reset]',
+      '   west rtt / fault-dump [-r <runner>] [--speed <freq>] / boards / clean',
       '   pre-commit run [--all-files]                         代码规范与 SPDX 静态检查',
       '',
       '2. ARM LLVM binutils 与二进制检视 (短名 / llvm-* / arm-zephyr-eabi-* / arm-none-eabi-*):',
@@ -2465,10 +2581,18 @@ except BaseException:
     }
 
     if (sub === 'build') {
+      const buildUsage =
+        'usage: west build [-b <board>] [-p|--pristine] [--debug|-g] [--opt <default|Og|O0|O2|Os> | -O0|-Og|-O2|-Os] [--opt-all] [--tracing|--no-tracing] [-v] [--dry-run] [--extra-dtc-overlay <file>] [--extra-conf <file>] [app]\n';
+      if (args.includes('-h') || args.includes('--help')) {
+        return { stdout: buildUsage, stderr: '', exitCode: 0 };
+      }
+
       let board = defaults.board;
       let app = defaults.app;
       let pristine = false;
       let debug = false;
+      let optLevel: BuildOptLevel = defaults.optLevel ?? 'default';
+      let optAll = Boolean(defaults.optAll);
       let verbose = false;
       let tracing = false;
       let tracingSpecified = false;
@@ -2484,6 +2608,23 @@ except BaseException:
           pristine = true;
         } else if (a === '--debug' || a === '-g') {
           debug = true;
+        } else if (a === '--opt' || a.startsWith('--opt=')) {
+          const rawOpt = a.startsWith('--opt=') ? a.slice('--opt='.length) : args[++i];
+          const parsedOpt = rawOpt ? parseBuildOptLevel(rawOpt) : undefined;
+          if (!parsedOpt) {
+            return {
+              stdout: '',
+              stderr: `[west build] 无效的优化等级 --opt: "${rawOpt ?? ''}"（仅支持 default | Og | O0 | O2 | Os）。\n${buildUsage}`,
+              exitCode: 1,
+            };
+          }
+          optLevel = parsedOpt;
+        } else if (a === '--opt-all') {
+          optAll = true;
+        } else if (a === '--no-opt-all') {
+          optAll = false;
+        } else if (a === '-O0' || a === '-Og' || a === '-O2' || a === '-Os') {
+          optLevel = a.slice(1) as BuildOptLevel;
         } else if (a === '--tracing') {
           tracing = true;
           tracingSpecified = true;
@@ -2527,6 +2668,8 @@ except BaseException:
           board,
           pristine,
           debug,
+          optLevel,
+          optAll: optAll && optLevel !== 'default',
           verbose,
           tracing,
           dryRun,
@@ -2552,14 +2695,43 @@ except BaseException:
     }
 
     if (sub === 'flash') {
+      const flashUsage =
+        'usage: west flash [-b|--board <board>] [-r|--runner stlink|cmsis-dap] [--speed|--freq <4M|1.8M|950k|480|auto>] [--verify|--no-verify] [--reset|--no-reset]\n';
+      if (args.includes('-h') || args.includes('--help')) {
+        return { stdout: flashUsage, stderr: '', exitCode: 0 };
+      }
+
       let board = defaults.board;
       let runner = defaults.runner;
+      let swdSpeedKhz = defaults.swdSpeedKhz ?? 0;
+      let verify = defaults.flashVerify ?? true;
+      let reset = defaults.flashReset ?? true;
+
       for (let i = 1; i < args.length; i++) {
         const a = args[i];
         if ((a === '-b' || a === '--board') && args[i + 1]) {
           board = args[++i] as SupportedBoardId;
         } else if ((a === '-r' || a === '--runner') && args[i + 1]) {
           runner = args[++i] as FlashRunnerId;
+        } else if (a === '--speed' || a === '--freq' || a.startsWith('--speed=') || a.startsWith('--freq=')) {
+          const rawSpeed = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[++i];
+          const parsedSpeed = rawSpeed !== undefined ? parseSwdSpeedKhz(rawSpeed) : undefined;
+          if (parsedSpeed === undefined) {
+            return {
+              stdout: '',
+              stderr: `[west flash] 无效的 SWD 频率参数 "${rawSpeed ?? ''}"（示例：4M / 1.8M / 950k / 480 / 1800000 / auto）。\n${flashUsage}`,
+              exitCode: 1,
+            };
+          }
+          swdSpeedKhz = parsedSpeed;
+        } else if (a === '--verify') {
+          verify = true;
+        } else if (a === '--no-verify') {
+          verify = false;
+        } else if (a === '--reset') {
+          reset = true;
+        } else if (a === '--no-reset') {
+          reset = false;
         }
       }
 
@@ -2583,6 +2755,8 @@ except BaseException:
               app: defaults.app,
               board,
               tracing: Boolean(defaults.tracing),
+              optLevel: defaults.optLevel,
+              optAll: Boolean(defaults.optAll) && Boolean(defaults.optLevel && defaults.optLevel !== 'default'),
               onLog: (line) => this.println(line),
             },
             this.fs.getAllTextFiles()
@@ -2607,8 +2781,10 @@ except BaseException:
         }
       }
 
+      const speedText = formatSwdSpeedText(swdSpeedKhz);
+      const flagsText = `SWD=${speedText}, verify=${verify ? 'on' : 'off'}, reset=${reset ? 'on' : 'off'}`;
       this.println(
-        `[west flash] 正在通过 ${runner} 烧录 ${board} (${binBytes.byteLength} B)...（首次连接请在页面顶部授权栏或浏览器弹窗中授权调试器）`
+        `[west flash] 正在通过 ${runner} 烧录 ${board} (${binBytes.byteLength} B, ${flagsText})...（首次连接请在页面顶部授权栏或浏览器弹窗中授权调试器）`
       );
       const res = await this.arbiter.flashAtomic({
         board,
@@ -2616,6 +2792,9 @@ except BaseException:
         binBytes,
         elfBytes,
         elfFileName: 'zephyr.elf',
+        swdSpeedKhz: swdSpeedKhz > 0 ? swdSpeedKhz : undefined,
+        verify,
+        reset,
         initiator: 'user',
         onProgress: (line) => this.println(line),
       });
@@ -2648,7 +2827,7 @@ except BaseException:
 
     if (sub === 'trace') {
       const usageText =
-        'usage: west trace [--mode swd|ring|sysview] [--duration <sec>] [--app <app>] [--watch <sym1,sym2>]\n' +
+        'usage: west trace [--mode swd|ring|sysview] [--duration <3|3s|3000ms>] [--app <app>] [--watch <sym1,sym2>]\n' +
         '  模式说明: swd -> swd-kernel (零改动 SWD 采样) | ring -> mambo-ring (mambo_trace.h 纳秒环) | sysview -> sysview-rtt (SystemView 内核流)\n';
 
       if (args.includes('-h') || args.includes('--help')) {
@@ -2673,16 +2852,22 @@ except BaseException:
             };
           }
           mode = mapped;
-        } else if ((a === '--duration' || a === '-d') && args[i + 1]) {
-          const sec = Number(args[++i]);
-          if (!Number.isFinite(sec) || sec <= 0 || sec > 300) {
+        } else if (
+          a === '--duration' ||
+          a === '-d' ||
+          a.startsWith('--duration=') ||
+          a.startsWith('-d=')
+        ) {
+          const rawDur = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[++i];
+          const parsedMs = rawDur !== undefined ? parseTraceDurationMs(rawDur) : undefined;
+          if (parsedMs === undefined) {
             return {
               stdout: '',
-              stderr: `[west trace] 无效的录制时长 --duration（请输入 0.1 ~ 300 秒之间的数值）。\n${usageText}`,
+              stderr: `[west trace] 无效的录制时长 --duration "${rawDur ?? ''}"（请输入 0.1s ~ 300s，如 3 / 3s / 3.5s / 3000ms）。\n${usageText}`,
               exitCode: 1,
             };
           }
-          durationMs = Math.round(sec * 1000);
+          durationMs = parsedMs;
         } else if ((a === '--app' || a === '-a') && args[i + 1]) {
           explicitApp = normalizeMamboPath(args[++i]);
         } else if ((a === '--watch' || a === '-w') && args[i + 1]) {
@@ -2811,13 +2996,26 @@ except BaseException:
 
     if (sub === 'fault-dump') {
       let runner = defaults.runner;
+      let swdSpeedKhz = defaults.swdSpeedKhz ?? 0;
       for (let i = 1; i < args.length; i++) {
-        if ((args[i] === '-r' || args[i] === '--runner') && args[i + 1]) {
+        const a = args[i];
+        if ((a === '-r' || a === '--runner') && args[i + 1]) {
           runner = args[++i] as FlashRunnerId;
+        } else if (a === '--speed' || a === '--freq' || a.startsWith('--speed=') || a.startsWith('--freq=')) {
+          const rawSpeed = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[++i];
+          const parsedSpeed = rawSpeed !== undefined ? parseSwdSpeedKhz(rawSpeed) : undefined;
+          if (parsedSpeed === undefined) {
+            return {
+              stdout: '',
+              stderr: `[west fault-dump] 无效的 SWD 频率参数 "${rawSpeed ?? ''}"（示例：4M / 1.8M / 950k / 480 / auto）。\n`,
+              exitCode: 1,
+            };
+          }
+          swdSpeedKhz = parsedSpeed;
         }
       }
       try {
-        const dump = await this.runFaultDump(runner);
+        const dump = await this.runFaultDump(runner, swdSpeedKhz > 0 ? swdSpeedKhz : undefined);
         return { stdout: `${dump.summary}\n`, stderr: '', exitCode: 0 };
       } catch (err) {
         const classified = classifyUsbError(err);
@@ -2872,7 +3070,12 @@ except BaseException:
         `manifest.file=west.yml`,
         `build.board=${defaults.board}`,
         `build.app=${defaults.app}`,
+        `build.optLevel=${defaults.optLevel ?? 'default'}`,
+        `build.optAll=${defaults.optAll ?? false}`,
         `flash.runner=${defaults.runner}`,
+        `flash.swdSpeedKhz=${defaults.swdSpeedKhz ?? 0}`,
+        `flash.verify=${defaults.flashVerify ?? true}`,
+        `flash.reset=${defaults.flashReset ?? true}`,
         `shell.backend=just-bash-posix-sandbox`,
         `python.pyodide=${this.getPyodideIndexUrl()}`,
         `repos.mounted=${this.repoManager.getMountedRepos().length}`,
@@ -3173,11 +3376,21 @@ except BaseException:
     };
   }
 
-  async runFaultDump(runner?: FlashRunnerId): Promise<{ snapshot: TargetFaultSnapshot; findings: string[]; summary: string }> {
+  async runFaultDump(
+    runner?: FlashRunnerId,
+    swdSpeedKhz?: number
+  ): Promise<{ snapshot: TargetFaultSnapshot; findings: string[]; summary: string }> {
     const core = this.getCoreAdapter();
+    const defaults = this.getDefaults();
+    const effectiveSpeed =
+      swdSpeedKhz !== undefined
+        ? swdSpeedKhz
+        : defaults.swdSpeedKhz && defaults.swdSpeedKhz > 0
+          ? defaults.swdSpeedKhz
+          : undefined;
     let snapshot: TargetFaultSnapshot;
     if (core?.readFaultRegisters) {
-      snapshot = await core.readFaultRegisters(runner ?? this.getDefaults().runner);
+      snapshot = await core.readFaultRegisters(runner ?? defaults.runner, effectiveSpeed);
     } else {
       snapshot = {
         source: 'mock',

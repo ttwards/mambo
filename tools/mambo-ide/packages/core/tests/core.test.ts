@@ -13,10 +13,12 @@ import {
   checkBranchName,
   checkCommitTitle,
   classifyStLinkError,
+  clearPersistentAssetCache,
   computeConfigFingerprint,
   decodeCortexMFaults,
   decodeGzipAndValidate,
   encodePrewarmedBundle,
+  fetchGzipAndValidate,
   isValidArmElfObject,
   parseCMakeLists,
   parseCompilerDiagnostics,
@@ -24,6 +26,7 @@ import {
   preprocessLinkerScript,
   rewriteArgsForStdoutCapture,
   runPrecommitChecks,
+  stlinkKhzToSwdDivisor,
   validateFirmwareImage,
   type UsbDeviceLike,
 } from '../src/index.ts';
@@ -617,4 +620,408 @@ test('parseCompilerDiagnostics: 保留 Clang 宏展开 note 链并解析 ld.lld 
   assert.equal(lDiags[0].notes?.[0].file, '/workspace/mambo/template/src/helper.c');
   assert.equal(lDiags[0].notes?.[0].line, 12);
   assert.ok(lDiags[1].message.includes('FLASH'));
+});
+
+test('fetchGzipAndValidate: 按内容 SHA-256 命中持久化本地缓存并随哈希变更自动失效旧条目', async () => {
+  const payloadV1 = await gzipCompress(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+  const payloadV2 = await gzipCompress(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x02]));
+  const store = new Map<string, Uint8Array>();
+  let fetchCalls = 0;
+  let activePayload = payloadV1;
+
+  const mockCache = {
+    async get(key: string): Promise<Uint8Array | null> {
+      return store.get(key) ?? null;
+    },
+    async put(key: string, bytes: Uint8Array, baseUrl: string): Promise<void> {
+      for (const existing of Array.from(store.keys())) {
+        if (existing !== key && existing.startsWith(baseUrl)) {
+          store.delete(existing);
+        }
+      }
+      store.set(key, new Uint8Array(bytes));
+    },
+  };
+
+  const mockFetch = (async () => {
+    fetchCalls++;
+    return new Response(new Uint8Array(activePayload), {
+      status: 200,
+      headers: { 'Content-Type': 'application/octet-stream' },
+    });
+  }) as unknown as typeof fetch;
+
+  const url = 'https://captainkaz.github.io/mambo/assets/toolchain/llvm-arm.wasm.gz';
+  let cacheHits = 0;
+
+  // 第 1 次：缓存未命中，回源拉取并写入持久化缓存
+  const b1 = await fetchGzipAndValidate(url, {
+    expected: 'wasm',
+    fetchImpl: mockFetch,
+    contentHash: 'sha256-v1',
+    persistentCache: mockCache,
+    onCacheHit: () => cacheHits++,
+  });
+  assert.equal(fetchCalls, 1);
+  assert.equal(cacheHits, 0);
+  assert.equal(b1[7], 0x00);
+
+  // 第 2 次：同哈希零网络秒命中
+  const b2 = await fetchGzipAndValidate(url, {
+    expected: 'wasm',
+    fetchImpl: mockFetch,
+    contentHash: 'sha256-v1',
+    persistentCache: mockCache,
+    onCacheHit: () => cacheHits++,
+  });
+  assert.equal(fetchCalls, 1, '同哈希命中缓存后不应再发起网络请求');
+  assert.equal(cacheHits, 1);
+  assert.equal(b2[7], 0x00);
+
+  // 第 3 次：上游升级新哈希，自动回源拉新版并淘汰旧条目
+  activePayload = payloadV2;
+  const b3 = await fetchGzipAndValidate(url, {
+    expected: 'wasm',
+    fetchImpl: mockFetch,
+    contentHash: 'sha256-v2',
+    persistentCache: mockCache,
+    onCacheHit: () => cacheHits++,
+  });
+  assert.equal(fetchCalls, 2);
+  assert.equal(b3[7], 0x02);
+  assert.equal(store.size, 1, '新版本写入后应自动淘汰旧哈希缓存');
+});
+
+test('stlinkKhzToSwdDivisor: 全档位 OpenOCD 分频表映射', () => {
+  assert.equal(stlinkKhzToSwdDivisor(undefined), 1);
+  assert.equal(stlinkKhzToSwdDivisor(0), 1);
+  assert.equal(stlinkKhzToSwdDivisor(-100), 1);
+  assert.equal(stlinkKhzToSwdDivisor(4000), 0);
+  assert.equal(stlinkKhzToSwdDivisor(8000), 0);
+  assert.equal(stlinkKhzToSwdDivisor(1800), 1);
+  assert.equal(stlinkKhzToSwdDivisor(2400), 1);
+  assert.equal(stlinkKhzToSwdDivisor(950), 3);
+  assert.equal(stlinkKhzToSwdDivisor(1000), 3);
+  assert.equal(stlinkKhzToSwdDivisor(480), 7);
+  assert.equal(stlinkKhzToSwdDivisor(240), 15);
+  assert.equal(stlinkKhzToSwdDivisor(125), 31);
+  assert.equal(stlinkKhzToSwdDivisor(100), 63);
+  assert.equal(stlinkKhzToSwdDivisor(50), 63);
+});
+
+test('WebUsbStLinkDriver.flashBinary: 自定义 SWD 频率 (V2/V3)、--no-verify 与 --no-reset 真实生效', async () => {
+  const createFlashMock = (apiV3: boolean) => {
+    const sentPackets: Uint8Array[] = [];
+    const readAddrs: number[] = [];
+    const writeAddrs: number[] = [];
+
+    const dev: UsbDeviceLike = {
+      vendorId: 0x0483,
+      productId: apiV3 ? 0x374e : 0x3748,
+      productName: apiV3 ? 'Mock ST-LINK/V3' : 'Mock ST-LINK/V2',
+      opened: false,
+      configuration: {
+        configurationValue: 1,
+        interfaces: [
+          {
+            interfaceNumber: 0,
+            alternate: {
+              alternateSetting: 0,
+              endpoints: [
+                { endpointNumber: 1, direction: 'in', type: 'bulk' },
+                { endpointNumber: 2, direction: 'out', type: 'bulk' },
+              ],
+            },
+          },
+        ],
+      },
+      configurations: [],
+      async open() { this.opened = true; },
+      async close() { this.opened = false; },
+      async selectConfiguration() {},
+      async claimInterface() {},
+      async releaseInterface() {},
+      async transferOut(_ep, data) {
+        const bytes =
+          data instanceof ArrayBuffer
+            ? new Uint8Array(data).slice()
+            : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+        if (bytes.byteLength === 16) {
+          sentPackets.push(bytes);
+          if (bytes[0] === 0xf2 && bytes[1] === 0x07) {
+            const addr = new DataView(bytes.buffer).getUint32(2, true);
+            readAddrs.push(addr);
+          } else if (bytes[0] === 0xf2 && bytes[1] === 0x08) {
+            const addr = new DataView(bytes.buffer).getUint32(2, true);
+            writeAddrs.push(addr);
+          }
+        }
+        return { status: 'ok', bytesWritten: bytes.byteLength };
+      },
+      async transferIn(_ep, length) {
+        const last = sentPackets[sentPackets.length - 1];
+        const out = new Uint8Array(Math.max(64, length));
+        const dv = new DataView(out.buffer);
+        if (last[0] === 0xf5) {
+          out[0] = 0x01; // mass/idle
+        } else if (last[0] === 0xf1) {
+          const stVer = apiV3 ? 3 : 2;
+          out[0] = (stVer << 4) | (24 >> 2);
+          out[1] = (24 & 3) << 6;
+        } else if (last[0] === 0xfb) {
+          out[0] = 3;
+          out[1] = 0;
+          out[2] = 10;
+        } else if (last[0] === 0xf7) {
+          dv.setUint32(0, 1000, true);
+          dv.setUint32(4, 1375, true);
+        } else if (last[0] === 0xf2 && (last[1] === 0x30 || last[1] === 0x3e || last[1] === 0x43 || last[1] === 0x62)) {
+          out[0] = 0x80;
+        } else if (last[0] === 0xf2 && last[1] === 0x07) {
+          const addr = new DataView(last.buffer).getUint32(2, true);
+          if (addr === BOARD_SPECS.robomaster_board_c.dbgmcuIdcodeAddr) {
+            dv.setUint32(0, 0x10076413, true); // STM32F407
+          } else if (addr === 0xe000edf0) {
+            dv.setUint32(0, 1 << 17, true); // DHCSR.S_HALT = 1
+          } else if (addr === 0x40023c10) {
+            dv.setUint32(0, 0, true); // FLASH_CR unlocked
+          } else if (addr === 0x40023c0c) {
+            dv.setUint32(0, 0, true); // FLASH_SR ready
+          }
+        }
+        return { status: 'ok', data: new DataView(out.buffer) };
+      },
+    };
+    return { dev, sentPackets, readAddrs, writeAddrs };
+  };
+
+  // V2: 950 kHz -> divisor=3，verify=false 跳过 0x08000000 回读，reset=false 不写 AIRCR (0xE000ED0C)
+  const v2 = createFlashMock(false);
+  const progressV2: string[] = [];
+  const driverV2 = new WebUsbStLinkDriver(v2.dev);
+  await driverV2.flashBinary(
+    BOARD_SPECS.robomaster_board_c,
+    makeValidCortexMBin(),
+    (ev) => progressV2.push(ev.message),
+    { swdSpeedKhz: 950, verify: false, reset: false }
+  );
+
+  assert.ok(
+    v2.sentPackets.some((p) => p[0] === 0xf2 && p[1] === 0x43 && p[2] === 3 && p[3] === 0),
+    'ST-Link V2 应下发 divisor=3 (950 kHz)'
+  );
+  assert.ok(progressV2.some((m) => m.includes('950 kHz')), '进度消息应包含所选 SWD 频率');
+  assert.ok(progressV2.some((m) => m.includes('--no-verify')), '跳过校验时应上报 --no-verify');
+  assert.ok(progressV2.some((m) => m.includes('--no-reset')), '跳过复位时应上报 --no-reset');
+  assert.equal(v2.readAddrs.includes(0x08000000), false, 'verify: false 时绝不应回读 Flash 校验');
+  assert.equal(v2.writeAddrs.includes(0xe000ed0c), false, 'reset: false 时绝不应写 AIRCR 软复位');
+
+  // V3: 4000 kHz -> 发送 SET_COM_FREQ [0xF2, 0x62, 0x01, 0x00, 0xA0, 0x0F, 0x00, 0x00]
+  const v3 = createFlashMock(true);
+  const driverV3 = new WebUsbStLinkDriver(v3.dev);
+  await driverV3.flashBinary(
+    BOARD_SPECS.robomaster_board_c,
+    makeValidCortexMBin(),
+    undefined,
+    { swdSpeedKhz: 4000, verify: false, reset: true }
+  );
+  assert.ok(
+    v3.sentPackets.some(
+      (p) =>
+        p[0] === 0xf2 &&
+        p[1] === 0x62 &&
+        p[2] === 0x01 &&
+        p[3] === 0x00 &&
+        new DataView(p.buffer).getUint32(4, true) === 4000
+    ),
+    'ST-Link V3 应发送 SET_COM_FREQ (4000 kHz)'
+  );
+  assert.equal(v3.writeAddrs.includes(0xe000ed0c), true, 'reset: true 时应写 AIRCR 触发软复位');
+});
+
+test('compiler-pipeline: optLevel 覆盖、缓存隔离与 optAll 全源码重编缓存复用', async () => {
+  const elf = makeMinimalArmElf32();
+  const bin = makeValidCortexMBin();
+  const clangCalls: Array<{ src: string; args: string[] }> = [];
+
+  const mockToolchain = {
+    maxWorkers: 4,
+    async runClang(args: string[]) {
+      const cIdx = args.indexOf('-c');
+      const oIdx = args.indexOf('-o');
+      clangCalls.push({ src: args[cIdx + 1], args: [...args] });
+      return { exitCode: 0, stdout: '', stderr: '', files: { [args[oIdx + 1]]: makeMinimalRelocatableArmObj() } };
+    },
+    async runLld() {
+      return {
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        files: {
+          [BUILD_OUTPUT_PATHS.zephyrElf]: elf,
+          [BUILD_OUTPUT_PATHS.zephyrMap]: new TextEncoder().encode('map'),
+        },
+      };
+    },
+    async runObjcopy() {
+      return { exitCode: 0, stdout: '', stderr: '', files: { [BUILD_OUTPUT_PATHS.zephyrBin]: bin } };
+    },
+    async runSize() {
+      return { exitCode: 0, stdout: '.text 1024 0x08000000\n', stderr: '', files: {} };
+    },
+  };
+
+  const scheduler = new PyodideConfigScheduler();
+  const fp = await computeConfigFingerprint({
+    board: 'robomaster_board_c',
+    boardDts: '/ {};',
+    boardDefconfig: 'CONFIG_ARM=y\n',
+    prjConf: '',
+  });
+  scheduler.seedBaseline(fp, {
+    zephyrDts: '/ {};',
+    devicetreeGeneratedH: '#define DT_OK 1\n',
+    dotConfig: 'CONFIG_ARM=y\n',
+    autoconfH: '#define CONFIG_ARM 1\n',
+    kconfigValues: { CONFIG_ARM: true },
+  });
+
+  const objCache = new ObjectCache({ forceMemory: true });
+  await objCache.set('prewarm:kernel/init.c', makeMinimalRelocatableArmObj());
+
+  const pipeline = new MamboCompilerPipeline({
+    toolchain: mockToolchain,
+    codegen: scheduler,
+    objectCache: objCache,
+    manifests: {
+      robomaster_board_c: {
+        board: 'robomaster_board_c',
+        tier1Archives: ['libs/libc.a'],
+        commonFlags: ['-O2'],
+        commonDefines: [],
+        includeDirs: [],
+        linkerScriptPath: 'build/zephyr/linker.cmd',
+        sources: [{ path: 'kernel/init.c', whenAll: ['CONFIG_ARM'] }],
+      },
+      robomaster_board_a: {
+        board: 'robomaster_board_a',
+        tier1Archives: [],
+        commonFlags: [],
+        commonDefines: [],
+        includeDirs: [],
+        linkerScriptPath: 'linker.cmd',
+        sources: [],
+      },
+      dm_mc02: {
+        board: 'dm_mc02',
+        tier1Archives: [],
+        commonFlags: [],
+        commonDefines: [],
+        includeDirs: [],
+        linkerScriptPath: 'linker.cmd',
+        sources: [],
+      },
+    },
+  });
+
+  const baseProject = {
+    board: 'robomaster_board_c' as const,
+    sdkFiles: {
+      'mambo/boards/dji/robomaster_board_c/robomaster_board_c.dts': '/ {};',
+      'mambo/boards/dji/robomaster_board_c/robomaster_board_c_defconfig': 'CONFIG_ARM=y\n',
+      'kernel/init.c': 'void kinit(void) {}\n',
+      'build/zephyr/linker.cmd': 'SECTIONS {}',
+    },
+    appFiles: { 'src/main.c': 'int main(void) { return 0; }\n' },
+  };
+
+  // 1. 默认构建：user 用 -O2，SDK 命中 prewarm
+  const rDefault = await pipeline.build(baseProject);
+  assert.equal(rDefault.compiledCount, 1);
+  assert.equal(rDefault.cachedCount, 1);
+  assert.ok(clangCalls[0].args.includes('-O2'));
+
+  // 2. 切换 optLevel: 'O0'（不开 optAll）：不命中 -O2 缓存，仅重编 user 且替换 -O2 -> -O0
+  clangCalls.length = 0;
+  const rO0 = await pipeline.build({ ...baseProject, optLevel: 'O0' });
+  assert.equal(rO0.compiledCount, 1, '不同 optLevel 不可误命中旧 .o 缓存');
+  assert.equal(rO0.cachedCount, 1, '未开启 optAll 时 tier2-sdk 仍命中 prewarm');
+  assert.ok(clangCalls[0].args.includes('-O0'));
+  assert.equal(clangCalls[0].args.includes('-O2'), false);
+
+  // 3. 开启 optAll: true + optLevel: 'Os'：跳过 prewarm，SDK 与用户代码一并按 -Os 编译并写入 ObjectCache
+  clangCalls.length = 0;
+  const rOptAll1 = await pipeline.build({ ...baseProject, optLevel: 'Os', optAll: true });
+  assert.equal(rOptAll1.compiledCount, 2, 'optAll 首次应连同底层 SDK 一起重编');
+  assert.equal(rOptAll1.cachedCount, 0);
+  assert.ok(rOptAll1.logs.some((l) => l.includes('[opt-all]')));
+  for (const call of clangCalls) {
+    assert.ok(call.args.includes('-Os'), `${call.src} 应替换为 -Os`);
+    assert.equal(call.args.includes('-O2'), false);
+  }
+
+  // 4. 改 main.c 后再构 optAll: true + optLevel: 'Os'：底层 SDK 命中本地 SHA-256 缓存，仅编译 main.c！
+  clangCalls.length = 0;
+  const rOptAll2 = await pipeline.build({
+    ...baseProject,
+    appFiles: { 'src/main.c': 'int main(void) { return 1; }\n' },
+    optLevel: 'Os',
+    optAll: true,
+  });
+  assert.equal(rOptAll2.compiledCount, 1, '二次 optAll 仅编译改动的 main.c');
+  assert.equal(rOptAll2.cachedCount, 1, '底层 SDK 应命中本地 ObjectCache 秒编');
+  assert.equal(clangCalls[0].src, 'src/main.c');
+});
+
+test('parseCompilerDiagnostics: 自动剥离 -fdiagnostics-color=always ANSI 颜色码并保留精确行列号', () => {
+  const ansiClangErr = [
+    '\x1b[1m/workspace/mambo/template/src/main.c:42:13: \x1b[0m\x1b[0;1;31merror: \x1b[0m\x1b[1mexpected \';\' after expression\x1b[0m',
+    '   42 |   return foo()',
+    '      |             \x1b[0;1;32m^\x1b[0m',
+    '\x1b[1m/workspace/mambo/include/ares/trace/mambo_trace.h:88:5: \x1b[0m\x1b[0;1;30mnote: \x1b[0mexpanded from macro',
+  ].join('\n');
+
+  const diags = parseCompilerDiagnostics(ansiClangErr, 'compile');
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].file, '/workspace/mambo/template/src/main.c');
+  assert.equal(diags[0].line, 42);
+  assert.equal(diags[0].column, 13);
+  assert.equal(diags[0].severity, 'error');
+  assert.equal(diags[0].message, "expected ';' after expression");
+  assert.equal(diags[0].notes?.length, 1);
+  assert.equal(diags[0].notes?.[0].line, 88);
+  assert.equal(diags[0].notes?.[0].column, 5);
+});
+
+test('clearPersistentAssetCache: 安全清理 Cache API 与 IndexedDB', async () => {
+  const deletedCaches: string[] = [];
+  const deletedDbs: string[] = [];
+  const g = globalThis as Record<string, unknown>;
+  const origCaches = g.caches;
+  const origIdb = g.indexedDB;
+  try {
+    g.caches = {
+      async delete(name: string) {
+        deletedCaches.push(name);
+        return true;
+      },
+    };
+    g.indexedDB = {
+      deleteDatabase(name: string) {
+        deletedDbs.push(name);
+        const req: Record<string, unknown> = {};
+        setTimeout(() => {
+          (req.onsuccess as (() => void) | undefined)?.();
+        }, 0);
+        return req;
+      },
+    };
+    const res = await clearPersistentAssetCache();
+    assert.deepEqual(res, { cacheDeleted: true, idbDeleted: true });
+    assert.deepEqual(deletedCaches, ['mambo-assets-v1']);
+    assert.deepEqual(deletedDbs, ['mambo-assets-cache-v1']);
+  } finally {
+    g.caches = origCaches;
+    g.indexedDB = origIdb;
+  }
 });

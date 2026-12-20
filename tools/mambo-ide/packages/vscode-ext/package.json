@@ -37,7 +37,8 @@
     "onCommand:mambo.openPerfettoTrace",
     "onCommand:mambo.startPerfettoCapture",
     "onCommand:mambo.importTraceFile",
-    "onCommand:mambo.overlayPlotterCsv"
+    "onCommand:mambo.overlayPlotterCsv",
+    "onCommand:mambo.clearAssetCache"
   ],
   "contributes": {
     "viewsContainers": {
@@ -92,6 +93,11 @@
                 "default": "stlink",
                 "description": "WebUSB ST-Link or WebHID CMSIS-DAP probe."
               },
+              "swdSpeedKhz": {
+                "type": "number",
+                "default": 0,
+                "description": "Optional SWD clock frequency in kHz (0 = Auto, e.g. 4000, 1800, 950, 480)."
+              },
               "elfPath": {
                 "type": "string",
                 "default": "build/zephyr/zephyr.elf",
@@ -135,6 +141,11 @@
                 "type": "string",
                 "enum": ["stlink", "cmsis-dap"],
                 "default": "stlink"
+              },
+              "swdSpeedKhz": {
+                "type": "number",
+                "default": 0,
+                "description": "Optional SWD clock frequency in kHz (0 = Auto)."
               },
               "elfPath": {
                 "type": "string",
@@ -250,6 +261,11 @@
         "command": "mambo.releaseUsb",
         "title": "Mambo: Check / Release USB Debug Probe",
         "icon": "$(plug)"
+      },
+      {
+        "command": "mambo.clearAssetCache",
+        "title": "Mambo: Clear Local Toolchain & SDK Asset Cache",
+        "icon": "$(trash)"
       },
       {
         "command": "mambo.peripherals.refresh",
@@ -510,6 +526,11 @@
         "name": "mambo_diagnose_fault",
         "displayName": "mambo_diagnose_fault",
         "modelDescription": "读取并解码 Cortex-M Fault 寄存器 (CFSR/HFSR/MMFAR/BFAR) 输出排障建议。"
+      },
+      {
+        "name": "mambo_trace_capture",
+        "displayName": "mambo_trace_capture",
+        "modelDescription": "非停核采集 Cortex-M 实时追踪（Mode A 零改动 SWD、Mode B mambo_trace.h 纳秒埋点、Mode C SystemView RTT），自动注入 Perfetto UI 并返回线程/栈水位/IRQ/热点摘要。"
       },
       {
         "name": "mambo_run_precommit",

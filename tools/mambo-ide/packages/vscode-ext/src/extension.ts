@@ -54,6 +54,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     app: deepLink.app ?? 'template',
     board: deepLink.board ?? cfg.get<SupportedBoardId>('defaultBoard', 'robomaster_board_c'),
     runner: cfg.get<FlashRunnerId>('defaultRunner', 'stlink'),
+    swdSpeedKhz: 0,
+    flashVerify: true,
+    flashReset: true,
+    optLevel: 'default',
+    optAll: false,
     pristine: false,
     debug: false,
     verbose: false,
@@ -66,6 +71,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     dirtyCount: 0,
     mountedRepos: [],
   };
+
+  const formatSwdSpeedArg = (khz: number): string =>
+    khz >= 1000 ? `${Number((khz / 1000).toFixed(2))}M` : `${Math.round(khz)}k`;
 
   // 1. mambo-fs 虚拟文件系统（基于站点根路径解析同源 assets/workspace-seed.json.gz）
   const assetsBaseUri = vscode.Uri.joinPath(context.extensionUri, '..', '..', 'assets');
@@ -202,7 +210,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       fs,
       arbiter,
       getCoreAdapter,
-      () => ({ app: state.app, board: state.board, runner: state.runner, tracing: state.tracing }),
+      () => ({
+        app: state.app,
+        board: state.board,
+        runner: state.runner,
+        tracing: state.tracing,
+        swdSpeedKhz: state.swdSpeedKhz,
+        flashVerify: state.flashVerify,
+        flashReset: state.flashReset,
+        optLevel: state.optLevel,
+        optAll: state.optAll,
+      }),
       repoManager,
       () => syncWorkspaceState()
     );
@@ -322,6 +340,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     const parts = ['west', 'build', '-b', state.board];
     if (state.pristine) parts.push('--pristine');
     if (state.debug) parts.push('--debug');
+    if (state.optLevel && state.optLevel !== 'default') {
+      parts.push('--opt', state.optLevel);
+      if (state.optAll) parts.push('--opt-all');
+    }
     if (state.verbose) parts.push('-v');
     if (state.tracing) parts.push('--tracing');
     if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
@@ -330,7 +352,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     return parts.join(' ');
   };
 
-  const buildFlashCommand = (): string => `west flash --board ${state.board} -r ${state.runner}`;
+  const buildFlashCommand = (): string => {
+    const parts = ['west', 'flash', '--board', state.board, '-r', state.runner];
+    if (state.swdSpeedKhz > 0) parts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+    if (!state.flashVerify) parts.push('--no-verify');
+    if (!state.flashReset) parts.push('--no-reset');
+    return parts.join(' ');
+  };
 
   const runAction = async (
     action:
@@ -347,6 +375,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       | 'importRepo'
       | 'openLocalFolder'
       | 'exportPatch'
+      | 'releaseUsb'
+      | 'clearAssetCache'
   ): Promise<void> => {
     ensurePrimaryTerminal();
     switch (action) {
@@ -376,8 +406,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       case 'openPerfettoTrace':
         await vscode.commands.executeCommand('mambo.openPerfettoTrace');
         break;
-      case 'faultDump':
-        await terminal.runCommand('west fault-dump', true);
+      case 'faultDump': {
+        const parts = ['west', 'fault-dump', '-r', state.runner];
+        if (state.swdSpeedKhz > 0) parts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+        await terminal.runCommand(parts.join(' '), true);
+        break;
+      }
+      case 'releaseUsb': {
+        const msg = await releaseAllUsbProbes();
+        void vscode.window.showInformationMessage(msg);
+        break;
+      }
+      case 'clearAssetCache':
+        await vscode.commands.executeCommand('mambo.clearAssetCache');
         break;
       case 'precommit':
         await terminal.runCommand('pre-commit run --all-files', true);
@@ -623,12 +664,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const debugFactory = new MamboDebugAdapterFactory({
     fs,
     arbiter,
-    getDefaults: () => ({ app: state.app, board: state.board, runner: state.runner }),
+    getDefaults: () => ({
+      app: state.app,
+      board: state.board,
+      runner: state.runner,
+      swdSpeedKhz: state.swdSpeedKhz,
+    }),
     hasJspi: () => getCoreAdapter()?.hasGdbJspi?.() ?? false,
     ensureBuiltElf: async (opts) => {
       ensurePrimaryTerminal();
       const parts = ['west', 'build', '-b', opts.board];
       if (opts.debug) parts.push('--debug');
+      if (state.optLevel && state.optLevel !== 'default') {
+        parts.push('--opt', state.optLevel);
+        if (state.optAll) parts.push('--opt-all');
+      }
       if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
       if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
       parts.push(opts.app);
@@ -639,10 +689,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       if (opts.flashBeforeDebug) {
         updateProbeStatusBar('flashing');
         try {
-          const flashRes = await terminal.runCommand(
-            `west flash --board ${opts.board} -r ${opts.runner}`,
-            true
-          );
+          const flashParts = ['west', 'flash', '--board', opts.board, '-r', opts.runner];
+          if (state.swdSpeedKhz > 0) flashParts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+          const flashRes = await terminal.runCommand(flashParts.join(' '), true);
           if (flashRes.exitCode !== 0) {
             const detail = (flashRes.output || '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
             throw new Error(
@@ -668,7 +717,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       if (!core?.openGdbRspSession) {
         throw new Error('当前运行时未启用 @mambo/core Web GDB 硬件探针驱动。');
       }
-      const session = await core.openGdbRspSession(opts);
+      const swdSpeedKhz =
+        opts.swdSpeedKhz && opts.swdSpeedKhz > 0
+          ? opts.swdSpeedKhz
+          : state.swdSpeedKhz > 0
+            ? state.swdSpeedKhz
+            : undefined;
+      const session = await core.openGdbRspSession({ ...opts, swdSpeedKhz });
       debugSessionActive = true;
       updateProbeStatusBar('debugging');
       return session;
@@ -742,6 +797,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           board: state.board,
           app: state.app,
           runner: state.runner,
+          ...(state.swdSpeedKhz > 0 ? { swdSpeedKhz: state.swdSpeedKhz } : {}),
           elfPath: 'build/zephyr/zephyr.elf',
         }
       : {
@@ -751,6 +807,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           board: state.board,
           app: state.app,
           runner: state.runner,
+          ...(state.swdSpeedKhz > 0 ? { swdSpeedKhz: state.swdSpeedKhz } : {}),
           elfPath: 'build/zephyr/zephyr.elf',
           buildBeforeDebug: true,
           flashBeforeDebug: true,
@@ -1021,6 +1078,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       board: state.board,
       app: state.app,
       runner: state.runner,
+      ...(state.swdSpeedKhz > 0 ? { swdSpeedKhz: state.swdSpeedKhz } : {}),
       elfPath: 'build/zephyr/zephyr.elf',
       buildBeforeDebug: true,
       flashBeforeDebug: true,
@@ -1133,6 +1191,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         );
       }
     }],
+    ['mambo.clearAssetCache', async () => {
+      const confirmBtn = '确认清理缓存';
+      const choice = await vscode.window.showWarningMessage(
+        '将清理浏览器本地持久化的 Wasm 编译器、Board SDK 与 GDB 资产缓存（不会删除工作区代码修改），下次编译或调试时将重新拉取。是否继续？',
+        { modal: true },
+        confirmBtn
+      );
+      if (choice !== confirmBtn) return;
+      const core = getCoreAdapter();
+      if (!core?.clearAssetCache) {
+        void vscode.window.showWarningMessage('当前运行时未提供本地工具链缓存清理能力。');
+        return;
+      }
+      const res = await core.clearAssetCache();
+      const details = [
+        `Cache API: ${res.cacheDeleted ? '已删除' : '无缓存或已空'}`,
+        `IndexedDB: ${res.idbDeleted ? '已删除' : '无缓存或已空'}`,
+      ].join('，');
+      void vscode.window.showInformationMessage(`Mambo 本地工具链缓存已清理（${details}）。`);
+    }],
     ['mambo.newTerminal', async () => { openNewWestTerminal(); }],
   ];
   for (const [id, handler] of commands) {
@@ -1160,16 +1238,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     )
   );
 
-  // 7. 统一 MCP Router (6 大域 27 工具 + 3 条通道)
+  // 7. 统一 MCP Router (6 大域 28 工具 + 3 条通道)
   const mcpRouter = new MamboMcpRouter(
     fs,
     arbiter,
     terminal,
     indexer,
     getCoreAdapter,
-    () => ({ app: state.app, board: state.board, runner: state.runner }),
+    () => ({
+      app: state.app,
+      board: state.board,
+      runner: state.runner,
+      swdSpeedKhz: state.swdSpeedKhz,
+      flashVerify: state.flashVerify,
+      flashReset: state.flashReset,
+      optLevel: state.optLevel,
+      optAll: state.optAll,
+    }),
     cfg.get<string>('bridge.wsUrl', 'ws://127.0.0.1:17890')
   );
+  mcpRouter.setPerfettoTraceHost(perfettoView);
   mcpRouter.startAllTransports();
   activeRouter = mcpRouter;
   context.subscriptions.push(mcpRouter);

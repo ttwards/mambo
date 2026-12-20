@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as vscode from 'vscode';
-import type { FlashRunnerId, HardwareAuthMode, SidebarBuildState, SupportedBoardId } from './types';
+import type {
+  BuildOptLevel,
+  FlashRunnerId,
+  HardwareAuthMode,
+  SidebarBuildState,
+  SupportedBoardId,
+} from './types';
 
 export interface SidebarActionHandlers {
   getState(): SidebarBuildState;
@@ -20,6 +26,8 @@ export interface SidebarActionHandlers {
       | 'createPr'
       | 'importRepo'
       | 'openLocalFolder'
+      | 'releaseUsb'
+      | 'clearAssetCache'
   ): Promise<void>;
 }
 
@@ -65,6 +73,21 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         if (msg.runner === 'stlink' || msg.runner === 'cmsis-dap') {
           partial.runner = msg.runner as FlashRunnerId;
         }
+        if (typeof msg.swdSpeedKhz === 'number' && Number.isFinite(msg.swdSpeedKhz) && msg.swdSpeedKhz >= 0) {
+          partial.swdSpeedKhz = Math.round(msg.swdSpeedKhz);
+        }
+        if (typeof msg.flashVerify === 'boolean') partial.flashVerify = msg.flashVerify;
+        if (typeof msg.flashReset === 'boolean') partial.flashReset = msg.flashReset;
+        if (
+          msg.optLevel === 'default' ||
+          msg.optLevel === 'Og' ||
+          msg.optLevel === 'O0' ||
+          msg.optLevel === 'O2' ||
+          msg.optLevel === 'Os'
+        ) {
+          partial.optLevel = msg.optLevel as BuildOptLevel;
+        }
+        if (typeof msg.optAll === 'boolean') partial.optAll = msg.optAll;
         if (typeof msg.pristine === 'boolean') partial.pristine = msg.pristine;
         if (typeof msg.debug === 'boolean') partial.debug = msg.debug;
         if (typeof msg.verbose === 'boolean') partial.verbose = msg.verbose;
@@ -92,6 +115,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
           'createPr',
           'importRepo',
           'openLocalFolder',
+          'releaseUsb',
+          'clearAssetCache',
         ]);
         if (valid.has(msg.action)) {
           await this.handlers.onAction(
@@ -163,6 +188,49 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       grid-template-columns: 1fr 1fr;
       gap: 6px;
     }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .two-col > div > label {
+      margin-top: 0;
+    }
+    details.advanced-box {
+      margin-bottom: 10px;
+      padding: 6px 8px;
+      border: 1px solid var(--vscode-panel-border);
+      border-radius: 4px;
+      background: var(--vscode-sideBarSectionHeader-background, transparent);
+    }
+    details.advanced-box > summary {
+      cursor: pointer;
+      font-size: 11.5px;
+      font-weight: 600;
+      opacity: 0.9;
+      user-select: none;
+      list-style-position: inside;
+    }
+    details.advanced-box[open] > summary {
+      margin-bottom: 6px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid var(--vscode-panel-border);
+    }
+    .mini-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 10px;
+    }
+    .row label.disabled-opt {
+      opacity: 0.45;
+    }
+    button.mini-btn {
+      padding: 5px 6px;
+      font-size: 11px;
+      font-weight: 500;
+    }
     button {
       padding: 7px 8px;
       border: none;
@@ -215,11 +283,27 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <option value="robomaster_board_a">robomaster_board_a (A板 STM32F427)</option>
     </select>
 
-    <label for="runner">Runner (烧录器)</label>
-    <select id="runner">
-      <option value="stlink">stlink (WebUSB)</option>
-      <option value="cmsis-dap">cmsis-dap (WebHID 免驱)</option>
-    </select>
+    <div class="two-col">
+      <div>
+        <label for="runner">Runner (烧录器)</label>
+        <select id="runner">
+          <option value="stlink">stlink (WebUSB)</option>
+          <option value="cmsis-dap">cmsis-dap (WebHID)</option>
+        </select>
+      </div>
+      <div>
+        <label for="swdSpeedKhz">SWD 频率</label>
+        <select id="swdSpeedKhz" title="统一作用于烧录、Web GDB 调试、Perfetto 追踪与 Fault 诊断；飞线长或干扰大时可降频">
+          <option value="0">Auto (1.8M/4M)</option>
+          <option value="4000">4 MHz</option>
+          <option value="1800">1.8 MHz (稳健)</option>
+          <option value="950">950 kHz</option>
+          <option value="480">480 kHz</option>
+          <option value="240">240 kHz</option>
+          <option value="125">125 kHz</option>
+        </select>
+      </div>
+    </div>
 
     <div class="row">
       <label title="纯净重编：清空增量编译缓存后从头编译（保留板卡 SDK 预热基线）"><input type="checkbox" id="pristine" /> --pristine</label>
@@ -227,12 +311,6 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <label title="详细模式：打印每个编译单元与链接步骤的完整命令行"><input type="checkbox" id="verbose" /> -v</label>
       <label title="开启后优先使用 -tracing Board SDK 编译 SystemView 内核事件追踪"><input type="checkbox" id="tracing" /> Tracing (SystemView SDK)</label>
     </div>
-
-    <label for="extraOverlay">Extra Overlay (.overlay)</label>
-    <input type="text" id="extraOverlay" placeholder="可选，例如 app.overlay" />
-
-    <label for="extraConf">Extra Conf (.conf)</label>
-    <input type="text" id="extraConf" placeholder="可选，例如 prj_debug.conf" />
   </div>
 
   <div class="section">
@@ -252,12 +330,46 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     </div>
   </div>
 
-  <div class="section" style="border-bottom: none;">
+  <details class="advanced-box">
+    <summary>高级构建与硬件设置</summary>
+
+    <label for="optLevel">优化等级</label>
+    <select id="optLevel" title="覆写用户源码编译器优化等级，并自动隔离增量 .o 缓存">
+      <option value="default">默认 (SDK)</option>
+      <option value="Og">-Og (调试友好)</option>
+      <option value="O0">-O0 (零优化)</option>
+      <option value="O2">-O2 (速度优先)</option>
+      <option value="Os">-Os (体积优先)</option>
+    </select>
+
+    <div class="row">
+      <label id="optAllLabel" title="连同底层 Zephyr / HAL / Mambo 驱动按所选优化等级全源码重编并缓存到本地（首次约 1.5~2.5 分钟，后续改 main.c 仍秒编）"><input type="checkbox" id="optAll" /> 连同底层 Zephyr/HAL/驱动一并重编 (--opt-all)</label>
+    </div>
+
+    <div class="row">
+      <label title="烧录后逐字节回读 Flash 校验一致性（关闭后附加 --no-verify）"><input type="checkbox" id="flashVerify" /> 100% 回读校验 (--verify)</label>
+      <label title="烧录完成后软复位运行新固件（关闭后保持停核并附加 --no-reset）"><input type="checkbox" id="flashReset" /> 烧录后自动复位 (--reset)</label>
+    </div>
+
+    <label for="extraOverlay">Extra Overlay (.overlay)</label>
+    <input type="text" id="extraOverlay" placeholder="可选，例如 app.overlay" />
+
+    <label for="extraConf">Extra Conf (.conf)</label>
+    <input type="text" id="extraConf" placeholder="可选，例如 prj_debug.conf" />
+
     <label for="authMode">Agent 硬件控制授权</label>
     <select id="authMode">
       <option value="prompt">每次弹窗确认 (默认安全)</option>
       <option value="session_trust">会话信任自动烧录 (仅 Level 1)</option>
     </select>
+
+    <div class="mini-actions">
+      <button class="mini-btn" data-action="releaseUsb" title="停止调试/追踪并立即关闭所有打开的 WebUSB/WebHID 探针句柄">释放 USB 探针</button>
+      <button class="mini-btn" data-action="clearAssetCache" title="清理本地浏览器持久化缓存的 Wasm 工具链、SDK 与 GDB 资源">清理本地工具链缓存</button>
+    </div>
+  </details>
+
+  <div class="section" style="border-bottom: none; padding-bottom: 0;">
     <div class="badge" id="statusBadge">Workspace: - | Dirty: 0</div>
     <p class="motto">You launch a thousand Chromium instances every day &mdash; how about you make sure this is one of them?</p>
   </div>
@@ -268,6 +380,12 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       app: document.getElementById('app'),
       board: document.getElementById('board'),
       runner: document.getElementById('runner'),
+      swdSpeedKhz: document.getElementById('swdSpeedKhz'),
+      optLevel: document.getElementById('optLevel'),
+      optAll: document.getElementById('optAll'),
+      optAllLabel: document.getElementById('optAllLabel'),
+      flashVerify: document.getElementById('flashVerify'),
+      flashReset: document.getElementById('flashReset'),
       pristine: document.getElementById('pristine'),
       debug: document.getElementById('debug'),
       verbose: document.getElementById('verbose'),
@@ -278,12 +396,24 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       statusBadge: document.getElementById('statusBadge'),
     };
 
+    function syncOptAllDisabled() {
+      const isDefault = els.optLevel.value === 'default';
+      els.optAll.disabled = isDefault;
+      els.optAllLabel.classList.toggle('disabled-opt', isDefault);
+    }
+
     function sendUpdate() {
+      syncOptAllDisabled();
       vscode.postMessage({
         type: 'update',
         app: els.app.value,
         board: els.board.value,
         runner: els.runner.value,
+        swdSpeedKhz: Number(els.swdSpeedKhz.value) || 0,
+        optLevel: els.optLevel.value,
+        optAll: els.optAll.checked,
+        flashVerify: els.flashVerify.checked,
+        flashReset: els.flashReset.checked,
         pristine: els.pristine.checked,
         debug: els.debug.checked,
         verbose: els.verbose.checked,
@@ -307,7 +437,21 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         els.runner.value = els.board.value === 'dm_mc02' ? 'cmsis-dap' : 'stlink';
       }
     });
-    ['app', 'board', 'runner', 'pristine', 'debug', 'verbose', 'tracing', 'authMode'].forEach((k) => {
+    [
+      'app',
+      'board',
+      'runner',
+      'swdSpeedKhz',
+      'optLevel',
+      'optAll',
+      'flashVerify',
+      'flashReset',
+      'pristine',
+      'debug',
+      'verbose',
+      'tracing',
+      'authMode',
+    ].forEach((k) => {
       els[k].addEventListener('change', sendUpdate);
     });
 
@@ -334,6 +478,12 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       els.app.value = st.app;
       els.board.value = st.board;
       els.runner.value = st.runner;
+      els.swdSpeedKhz.value = String(typeof st.swdSpeedKhz === 'number' ? st.swdSpeedKhz : 0);
+      els.optLevel.value = st.optLevel || 'default';
+      els.optAll.checked = Boolean(st.optAll);
+      syncOptAllDisabled();
+      els.flashVerify.checked = st.flashVerify !== false;
+      els.flashReset.checked = st.flashReset !== false;
       els.pristine.checked = Boolean(st.pristine);
       els.debug.checked = Boolean(st.debug);
       els.verbose.checked = Boolean(st.verbose);

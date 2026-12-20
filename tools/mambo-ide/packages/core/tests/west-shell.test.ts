@@ -120,7 +120,14 @@ const repoMod = loadBundledModule<typeof import('../../vscode-ext/src/repo-works
 );
 const coreMod = await import('../src/index.ts');
 
-const { MamboWestTerminal, MamboJustBashFs, detectTerminalLocale, buildWelcomeBanner } = westMod;
+const {
+  MamboWestTerminal,
+  MamboJustBashFs,
+  detectTerminalLocale,
+  buildWelcomeBanner,
+  parseSwdSpeedKhz,
+  parseTraceDurationMs,
+} = westMod;
 const { MamboFsProvider } = fsMod;
 const { resolveLlvmBinutilName } = adapterMod;
 const { HardwareArbiter } = arbiterMod;
@@ -698,4 +705,132 @@ test('方向键 ↑/↓ 可调出快捷面板注入命令，且支持 SS3 与 �
   terminal.handleInput('\x1bOB');
   const afterDown = writes.join('').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
   assert.ok(!afterDown.includes('west boards'), `下键未恢复空行: ${afterDown}`);
+});
+
+test('parseSwdSpeedKhz 与 parseTraceDurationMs 单位解析与非法值拦截', () => {
+  assert.equal(parseSwdSpeedKhz('4M'), 4000);
+  assert.equal(parseSwdSpeedKhz('4MHz'), 4000);
+  assert.equal(parseSwdSpeedKhz('1.8M'), 1800);
+  assert.equal(parseSwdSpeedKhz('950k'), 950);
+  assert.equal(parseSwdSpeedKhz('480kHz'), 480);
+  assert.equal(parseSwdSpeedKhz('480'), 480);
+  assert.equal(parseSwdSpeedKhz('1800'), 1800);
+  assert.equal(parseSwdSpeedKhz('1800000'), 1800);
+  assert.equal(parseSwdSpeedKhz('auto'), 0);
+  assert.equal(parseSwdSpeedKhz('0'), 0);
+  assert.equal(parseSwdSpeedKhz(''), undefined);
+  assert.equal(parseSwdSpeedKhz('abc'), undefined);
+  assert.equal(parseSwdSpeedKhz('-480'), undefined);
+  assert.equal(parseSwdSpeedKhz('4G'), undefined);
+
+  assert.equal(parseTraceDurationMs('3'), 3000);
+  assert.equal(parseTraceDurationMs('3s'), 3000);
+  assert.equal(parseTraceDurationMs('3.5s'), 3500);
+  assert.equal(parseTraceDurationMs('3000ms'), 3000);
+  assert.equal(parseTraceDurationMs('500ms'), 500);
+  assert.equal(parseTraceDurationMs('50ms'), undefined);
+  assert.equal(parseTraceDurationMs('500s'), undefined);
+  assert.equal(parseTraceDurationMs('abc'), undefined);
+});
+
+test('west build (--opt / --opt-all / -Os)、west flash (--speed / --no-verify / --no-reset)、west fault-dump 与 west trace --duration 3s', async () => {
+  const buildCalls: Array<Record<string, unknown>> = [];
+  const flashCalls: Array<Record<string, unknown>> = [];
+  const faultCalls: Array<{ runner?: string; swdSpeedKhz?: number }> = [];
+  const traceCalls: Array<Record<string, unknown>> = [];
+  const mockBin = new Uint8Array([0x00, 0x00, 0x02, 0x20, 0x01, 0x01, 0x00, 0x08]);
+  const mockElf = new Uint8Array([0x7f, 0x45, 0x4c, 0x46]);
+
+  const { fs, terminal } = createFixture({
+    async buildFirmware(opts: Record<string, unknown>) {
+      buildCalls.push(opts);
+      return {
+        success: true,
+        board: opts.board,
+        app: opts.app,
+        binBytes: mockBin,
+        elfBytes: mockElf,
+        durationMs: 10,
+        diagnostics: [],
+        stdout: 'ok',
+      };
+    },
+    async flashFirmware(opts: Record<string, unknown>) {
+      flashCalls.push(opts);
+      return {
+        success: true,
+        runner: opts.runner,
+        board: opts.board,
+        bytesWritten: mockBin.byteLength,
+        verified: opts.verify !== false,
+        resetIssued: opts.reset !== false,
+        durationMs: 6,
+        message: 'flashed ok',
+      };
+    },
+    async readFaultRegisters(runner?: string, swdSpeedKhz?: number) {
+      faultCalls.push({ runner, swdSpeedKhz });
+      return { source: 'swd', cfsr: 0, hfsr: 0 };
+    },
+  });
+
+  await fs.writeTextFile('template/CMakeLists.txt', 'project(template)\n');
+  terminal.setPerfettoTraceHost({
+    async openPanel() {},
+    async startCapture(opts) {
+      traceCalls.push(opts ?? {});
+      return { mode: opts?.mode ?? 'swd-kernel', durationMs: opts?.durationMs ?? 3000, sampleCount: 10 };
+    },
+  });
+
+  // 1. west build --opt O0 --opt-all 与简写 -Os
+  const b1 = await terminal.runCommand('west build -b robomaster_board_c --opt O0 --opt-all template', false);
+  assert.equal(b1.exitCode, 0);
+  assert.equal(buildCalls[0].optLevel, 'O0');
+  assert.equal(buildCalls[0].optAll, true);
+
+  const b2 = await terminal.runCommand('west build -Os template', false);
+  assert.equal(b2.exitCode, 0);
+  assert.equal(buildCalls[1].optLevel, 'Os');
+  assert.equal(buildCalls[1].optAll, false);
+
+  const bBad = await terminal.runCommand('west build --opt O9 template', false);
+  assert.equal(bBad.exitCode, 1);
+  assert.ok(bBad.output.includes('无效的优化等级'));
+
+  // 2. west flash --speed 950k --no-verify --no-reset 与非法频率拦截
+  const f1 = await terminal.runCommand('west flash -r stlink --speed 950k --no-verify --no-reset', false);
+  assert.equal(f1.exitCode, 0);
+  assert.equal(flashCalls[0].swdSpeedKhz, 950);
+  assert.equal(flashCalls[0].verify, false);
+  assert.equal(flashCalls[0].reset, false);
+
+  const fBad = await terminal.runCommand('west flash --speed badfreq', false);
+  assert.equal(fBad.exitCode, 1);
+  assert.ok(fBad.output.includes('无效的 SWD 频率参数'));
+
+  // 3. west fault-dump --speed 480k 透传
+  const fdRes = await terminal.runCommand('west fault-dump -r cmsis-dap --speed 480k', false);
+  assert.equal(fdRes.exitCode, 0);
+  assert.deepEqual(faultCalls[0], { runner: 'cmsis-dap', swdSpeedKhz: 480 });
+
+  // 4. west trace --duration 3s / 500ms
+  const t1 = await terminal.runCommand('west trace --mode ring --duration 3s --app template', false);
+  assert.equal(t1.exitCode, 0);
+  assert.equal(traceCalls[0].durationMs, 3000);
+
+  const t2 = await terminal.runCommand('west trace --duration 500ms --app template', false);
+  assert.equal(t2.exitCode, 0);
+  assert.equal(traceCalls[1].durationMs, 500);
+
+  const tBad = await terminal.runCommand('west trace --duration 10ms --app template', false);
+  assert.equal(tBad.exitCode, 1);
+  assert.ok(tBad.output.includes('无效的录制时长'));
+
+  // 5. Tab 补全覆盖新选项
+  assert.ok(terminal.getCompletions('west flash --speed 1').candidates.includes('1.8M'));
+  assert.ok(terminal.getCompletions('west flash --no-').candidates.includes('--no-verify'));
+  assert.ok(terminal.getCompletions('west flash --no-').candidates.includes('--no-reset'));
+  assert.ok(terminal.getCompletions('west build --opt O').candidates.includes('Og'));
+  assert.ok(terminal.getCompletions('west build --opt-').candidates.includes('--opt-all'));
 });

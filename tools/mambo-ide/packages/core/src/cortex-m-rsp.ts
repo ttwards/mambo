@@ -20,6 +20,7 @@ import type { WebHidCmsisDapDriver } from './webhid-cmsis-dap.ts';
 import {
   CORTEX_M_FAULT_REGS,
   decodeCortexMFaults,
+  stlinkKhzToSwdDivisor,
   type CortexMFaultReport,
   type WebUsbStLinkDriver,
 } from './webusb-stlink.ts';
@@ -136,22 +137,38 @@ export interface CortexMSwdTransport {
   close?(): Promise<void>;
 }
 
-/** 将 WebUSB ST-Link 驱动适配为统一 SWD 调试传输层 */
-export function createStLinkDebugTransport(driver: WebUsbStLinkDriver): CortexMSwdTransport {
+/** 将 WebUSB ST-Link 驱动适配为统一 SWD 调试传输层（支持按需透传 SWD 频率） */
+export function createStLinkDebugTransport(
+  driver: WebUsbStLinkDriver,
+  swdSpeedKhz?: number
+): CortexMSwdTransport {
+  let swdReady = swdSpeedKhz === undefined;
+  const ensureSwd = async (): Promise<void> => {
+    if (swdReady) return;
+    swdReady = true;
+    if (!driver.isDebugMode && typeof driver.enterSwd === 'function') {
+      const explicitKhz = swdSpeedKhz && swdSpeedKhz > 0 ? swdSpeedKhz : undefined;
+      await driver.enterSwd(stlinkKhzToSwdDivisor(explicitKhz), explicitKhz);
+    }
+  };
   return {
     get probeName(): string {
       return driver.probeName;
     },
-    readU32(addr: number): Promise<number> {
+    async readU32(addr: number): Promise<number> {
+      await ensureSwd();
       return driver.readU32(addr >>> 0);
     },
-    writeU32(addr: number, value: number): Promise<void> {
+    async writeU32(addr: number, value: number): Promise<void> {
+      await ensureSwd();
       return driver.writeU32(addr >>> 0, value >>> 0);
     },
-    readMem32(addr: number, length: number): Promise<Uint8Array> {
+    async readMem32(addr: number, length: number): Promise<Uint8Array> {
+      await ensureSwd();
       return driver.readMem32(addr >>> 0, length);
     },
-    writeMem32(addr: number, data: Uint8Array): Promise<void> {
+    async writeMem32(addr: number, data: Uint8Array): Promise<void> {
+      await ensureSwd();
       return driver.writeMem32(addr >>> 0, data);
     },
     close(): Promise<void> {
@@ -160,22 +177,38 @@ export function createStLinkDebugTransport(driver: WebUsbStLinkDriver): CortexMS
   };
 }
 
-/** 将 WebHID CMSIS-DAP 驱动适配为统一 SWD 调试传输层 */
-export function createCmsisDapDebugTransport(driver: WebHidCmsisDapDriver): CortexMSwdTransport {
+/** 将 WebHID CMSIS-DAP 驱动适配为统一 SWD 调试传输层（支持按需透传 SWD 频率） */
+export function createCmsisDapDebugTransport(
+  driver: WebHidCmsisDapDriver,
+  swdSpeedKhz?: number
+): CortexMSwdTransport {
+  let swdReady = swdSpeedKhz === undefined;
+  const ensureSwd = async (): Promise<void> => {
+    if (swdReady) return;
+    swdReady = true;
+    if (!driver.isConnected && typeof driver.connectSwd === 'function') {
+      const clockHz = swdSpeedKhz && swdSpeedKhz > 0 ? Math.round(swdSpeedKhz * 1000) : 4_000_000;
+      await driver.connectSwd(clockHz);
+    }
+  };
   return {
     get probeName(): string {
       return driver.probeName;
     },
-    readU32(addr: number): Promise<number> {
+    async readU32(addr: number): Promise<number> {
+      await ensureSwd();
       return driver.readMemU32(addr >>> 0);
     },
-    writeU32(addr: number, value: number): Promise<void> {
+    async writeU32(addr: number, value: number): Promise<void> {
+      await ensureSwd();
       return driver.writeMemU32(addr >>> 0, value >>> 0);
     },
-    readMem32(addr: number, length: number): Promise<Uint8Array> {
+    async readMem32(addr: number, length: number): Promise<Uint8Array> {
+      await ensureSwd();
       return driver.readMem32Block(addr >>> 0, length);
     },
-    writeMem32(addr: number, data: Uint8Array): Promise<void> {
+    async writeMem32(addr: number, data: Uint8Array): Promise<void> {
+      await ensureSwd();
       return driver.writeMem32Block(addr >>> 0, data);
     },
     close(): Promise<void> {

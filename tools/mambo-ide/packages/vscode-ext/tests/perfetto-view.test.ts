@@ -281,6 +281,11 @@ function createBaseBuildState() {
     app: 'samples/gimbal',
     board: 'robomaster_board_c' as const,
     runner: 'stlink' as const,
+    swdSpeedKhz: 0,
+    flashVerify: true,
+    flashReset: true,
+    optLevel: 'default' as const,
+    optAll: false,
     pristine: false,
     debug: false,
     verbose: false,
@@ -989,6 +994,65 @@ test('7. stopCapture 提前中止录制并释放探针，以及 Webview ready �
   assert.ok(res);
   assert.ok(elapsed < 1500, `stopCapture 应尽快中止长时录制，实际耗时 ${elapsed}ms`);
   assert.equal(transport.closedCount, 1);
+
+  provider.dispose();
+});
+
+test('8. Perfetto 二次注入重载机制与 SWD 频率透传 openSwdTraceTransport', async () => {
+  harness.reset();
+
+  const ringAddr = 0x20001000;
+  const regions = buildMamboRingMemory(ringAddr);
+  const transport = createFakeSwdTransport(regions);
+  const openCalls: Array<{ runner: string; board: string; swdSpeedKhz?: number }> = [];
+
+  const adapter = {
+    async openSwdTraceTransport(runner: string, board: string, swdSpeedKhz?: number) {
+      openCalls.push({ runner, board, swdSpeedKhz });
+      return transport;
+    },
+    async getSdkTraceMetadata() {
+      return { cpuFreqHz: 168_000_000 };
+    },
+    async queryElfSymbols() {
+      return [
+        { name: '__mambo_trace_ring', address: ringAddr, addressHex: '0x20001000', size: 1024, section: '.bss', type: 'object' as const },
+      ];
+    },
+  };
+
+  const arbiter = new HardwareArbiter(() => adapter as never);
+  const provider = new PerfettoTraceViewProvider({
+    context: createMockExtensionContext(),
+    arbiter,
+    getCoreAdapter: () => adapter as never,
+    getBuildState: () => ({ ...createBaseBuildState(), swdSpeedKhz: 950 }),
+    getApps: () => ['samples/gimbal'],
+    getLastBuiltElf: (app) => ({
+      elfBytes: new Uint8Array([0x7f, 0x45, 0x4c, 0x46]),
+      app: app ?? 'samples/gimbal',
+      board: 'robomaster_board_c',
+    }),
+  });
+
+  await provider.startCapture({
+    mode: 'mambo-ring',
+    app: 'samples/gimbal',
+    durationMs: 30,
+  });
+
+  assert.equal(openCalls.length, 1);
+  assert.deepEqual(openCalls[0], {
+    runner: 'stlink',
+    board: 'robomaster_board_c',
+    swdSpeedKhz: 950,
+  });
+
+  const html = harness.panels[0].webview.html;
+  assert.ok(html.includes('hasInjectedOnce'), 'Webview 脚本应跟踪首次注入状态以触发二次重载');
+  assert.ok(html.includes('frameReloadSeq'), 'Webview 脚本应维护 iframe 重载序号');
+  assert.ok(html.includes('&_r='), 'Webview 脚本应在重载 iframe 时附加 _r 查询参数');
+  assert.ok(html.includes('reloadPerfettoFrameAndHandshake'), 'Webview 脚本应提供 iframe 重载握手逻辑');
 
   provider.dispose();
 });
