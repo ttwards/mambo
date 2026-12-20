@@ -292,10 +292,14 @@ zephyr_udc0: &usbotg_fs {
 		pinctrl-names = "default";
 	};
 };
+&adc123_common {
+	st,adc-prescaler = <4>;
+	status = "okay";
+};
+
 &adc1 {
 	#address-cells = <1>;
 	#size-cells = <0>;
-	st,adc-prescaler = <4>;
 	status = "okay";
 
 	// vref-mv
