@@ -38,6 +38,10 @@ export interface PerfettoSliceEvent {
   category?: string;
   phase?: 'begin' | 'end' | 'complete' | 'instant';
   args?: Record<string, string | number | boolean>;
+  /** Perfetto TrackEvent.flow_ids (field 47, fixed64): 从本切片发起的因果连线 ID */
+  flowIds?: Array<bigint | number>;
+  /** Perfetto TrackEvent.terminating_flow_ids (field 48, fixed64): 在本切片终止的因果连线 ID */
+  terminatingFlowIds?: Array<bigint | number>;
 }
 
 export interface PerfettoCounterSpec {
@@ -66,6 +70,20 @@ export interface PerfettoSchedSwitchEvent {
   nextPrio?: number;
 }
 
+export interface PerfettoSchedWakingEvent {
+  tsNs: number;
+  cpu?: number;
+  /** 发起唤醒的上下文 PID/TID（ISR 中可为 0 或当前被抢占线程 TID） */
+  wakerPid?: number;
+  /** 被唤醒线程名 */
+  comm: string;
+  /** 被唤醒线程 TID/PID */
+  pid: number;
+  prio?: number;
+  success?: number;
+  targetCpu?: number;
+}
+
 export interface PerfettoTrackSpec {
   uuid: bigint | number;
   parentUuid?: bigint | number;
@@ -85,6 +103,7 @@ export interface PerfettoTraceModel {
   slices?: PerfettoSliceEvent[];
   counterSamples?: PerfettoCounterSample[];
   schedSwitches?: PerfettoSchedSwitchEvent[];
+  schedWakings?: PerfettoSchedWakingEvent[];
 }
 
 export interface PlotterCsvSeries {
@@ -211,6 +230,18 @@ class ProtoWriter {
     this.pos += 8;
   }
 
+  writeFixed64(fieldNumber: number, value: bigint | number): void {
+    const big =
+      typeof value === 'bigint'
+        ? BigInt.asUintN(64, value)
+        : BigInt.asUintN(64, BigInt(Math.trunc(value)));
+    this.writeTag(fieldNumber, WIRE_FIXED64);
+    this.f64View.setBigUint64(0, big, true);
+    this.ensure(8);
+    this.buf.set(this.f64Bytes, this.pos);
+    this.pos += 8;
+  }
+
   writeBytes(fieldNumber: number, bytes: Uint8Array): void {
     this.writeTag(fieldNumber, WIRE_LENGTH_DELIMITED);
     this.writeRawVarintU32(bytes.length);
@@ -328,6 +359,8 @@ function encodeTrackEventSlice(params: {
   name?: string;
   category?: string;
   args?: Record<string, string | number | boolean>;
+  flowIds?: Array<bigint | number>;
+  terminatingFlowIds?: Array<bigint | number>;
 }): Uint8Array {
   const w = new ProtoWriter(64);
   if (params.args) {
@@ -343,6 +376,16 @@ function encodeTrackEventSlice(params: {
   }
   if (params.name !== undefined && params.name.length > 0) {
     w.writeString(23, params.name); // string name = 23
+  }
+  if (params.flowIds) {
+    for (const fid of params.flowIds) {
+      w.writeFixed64(47, toUuidBigInt(fid)); // repeated fixed64 flow_ids = 47
+    }
+  }
+  if (params.terminatingFlowIds) {
+    for (const fid of params.terminatingFlowIds) {
+      w.writeFixed64(48, toUuidBigInt(fid)); // repeated fixed64 terminating_flow_ids = 48
+    }
   }
   return w.finish();
 }
@@ -371,6 +414,26 @@ function encodeSchedSwitchBundle(ev: PerfettoSchedSwitchEvent, tsNs: number): Ui
   fe.writeBytes(4, sw.finish()); // FtraceEvent.sched_switch = 4
 
   const bundle = new ProtoWriter(80);
+  bundle.writeUint32(1, ev.cpu ?? 0); // FtraceEventBundle.cpu = 1
+  bundle.writeBytes(2, fe.finish()); // repeated FtraceEvent event = 2
+  return bundle.finish();
+}
+
+function encodeSchedWakingBundle(ev: PerfettoSchedWakingEvent, tsNs: number): Uint8Array {
+  const wk = new ProtoWriter(40);
+  wk.writeString(1, ev.comm); // SchedWakingFtraceEvent.comm = 1
+  wk.writeInt32(2, ev.pid); // SchedWakingFtraceEvent.pid = 2
+  wk.writeInt32(3, ev.prio ?? 120); // SchedWakingFtraceEvent.prio = 3
+  wk.writeInt32(4, ev.success ?? 1); // SchedWakingFtraceEvent.success = 4
+  wk.writeInt32(5, ev.targetCpu ?? ev.cpu ?? 0); // SchedWakingFtraceEvent.target_cpu = 5
+
+  const wakerPid = ev.wakerPid ?? 0;
+  const fe = new ProtoWriter(56);
+  fe.writeUint64(1, tsNs); // FtraceEvent.timestamp = 1
+  fe.writeUint32(2, wakerPid < 0 ? 0 : wakerPid); // FtraceEvent.pid = 2
+  fe.writeBytes(20, wk.finish()); // FtraceEvent.sched_waking = 20
+
+  const bundle = new ProtoWriter(72);
   bundle.writeUint32(1, ev.cpu ?? 0); // FtraceEventBundle.cpu = 1
   bundle.writeBytes(2, fe.finish()); // repeated FtraceEvent event = 2
   return bundle.finish();
@@ -482,6 +545,8 @@ function encodePerfettoTraceInternal(
           name: slice.name,
           category: slice.category,
           args: slice.args,
+          flowIds: slice.flowIds,
+          terminatingFlowIds: slice.terminatingFlowIds,
         }),
       });
 
@@ -507,6 +572,8 @@ function encodePerfettoTraceInternal(
           name: slice.name,
           category: slice.category,
           args: slice.args,
+          flowIds: slice.flowIds,
+          terminatingFlowIds: slice.terminatingFlowIds,
         }),
       });
     } else if (phase === 'end') {
@@ -533,6 +600,8 @@ function encodePerfettoTraceInternal(
           name: slice.name,
           category: slice.category,
           args: slice.args,
+          flowIds: slice.flowIds,
+          terminatingFlowIds: slice.terminatingFlowIds,
         }),
       });
     }
@@ -547,6 +616,17 @@ function encodePerfettoTraceInternal(
       seqIndex: seqIndex++,
       kind: 'track_event',
       payload: encodeTrackEventCounter(sample.trackUuid, sample.value),
+    });
+  }
+
+  for (const wk of model.schedWakings ?? []) {
+    const tsNs = clampNs(baseTimeNs + wk.tsNs);
+    timedEntries.push({
+      tsNs,
+      sortOrder: 4,
+      seqIndex: seqIndex++,
+      kind: 'ftrace',
+      payload: encodeSchedWakingBundle(wk, tsNs),
     });
   }
 

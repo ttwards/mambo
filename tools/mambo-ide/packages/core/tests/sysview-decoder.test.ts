@@ -481,3 +481,66 @@ test('SystemViewStreamDecoder: 辅助系统事件、DATA_SAMPLE、未闭合切�
   assert.doesNotThrow(() => corruptDecoder.toPftrace());
 });
 
+// ==================== 5. 硬件中断 -> 线程唤醒 & 线程 -> 线程 Flow 因果连线 ====================
+
+test('SystemViewStreamDecoder: ISR 唤醒线程与线程间唤醒自动生成 Flow 因果箭头、sched_waking 与唤醒延迟', () => {
+  const stream = concatBytes([
+    encSysViewPacket(SYSVIEW_EVTID.SYSDESC, encStr('I#26=EXTI4_BMI088'), 0),
+    encSysViewPacket(SYSVIEW_EVTID.TASK_INFO, [...encU32(10), ...encU32(2), ...encStr('imu_workq')], 0),
+    encSysViewPacket(SYSVIEW_EVTID.TASK_INFO, [...encU32(20), ...encU32(5), ...encStr('pid_ctrl')], 0),
+    // t=1000ns: 硬件 EXTI4 中断进入
+    encSysViewPacket(SYSVIEW_EVTID.ISR_ENTER, encU32(26), 1),
+    // t=2000ns: ISR 内唤醒 imu_workq
+    encSysViewPacket(SYSVIEW_EVTID.TASK_START_READY, encU32(10), 1),
+    // t=3000ns: ISR 退出至调度器
+    encSysViewPacket(SYSVIEW_EVTID.ISR_TO_SCHEDULER, [], 1),
+    // t=5000ns: imu_workq 开始执行（唤醒延迟 = 3.0 us）
+    encSysViewPacket(SYSVIEW_EVTID.TASK_START_EXEC, encU32(10), 2),
+    // t=7000ns: imu_workq 内唤醒 pid_ctrl
+    encSysViewPacket(SYSVIEW_EVTID.TASK_START_READY, encU32(20), 2),
+    // t=9000ns: 切换至 pid_ctrl（唤醒延迟 = 2.0 us）
+    encSysViewPacket(SYSVIEW_EVTID.TASK_START_EXEC, encU32(20), 2),
+    // t=12000ns: pid_ctrl 结束进入空闲
+    encSysViewPacket(SYSVIEW_EVTID.IDLE, [], 3),
+  ]);
+
+  const decoder = new SystemViewStreamDecoder({ timestampFreqHz: 1_000_000 }); // 1 tick = 1000ns
+  decoder.feed(stream);
+  assert.deepEqual(decoder.getObservedIrqIds(), [26]);
+
+  const decoded = decoder.finalize('WakeupCausality');
+  const slices = decoded.model.slices ?? [];
+
+  const irqSlice = slices.find((s) => s.category === 'irq' && s.name === 'EXTI4_BMI088');
+  const imuSlice = slices.find((s) => s.category === 'task' && s.name === 'imu_workq');
+  const pidSlice = slices.find((s) => s.category === 'task' && s.name === 'pid_ctrl');
+  assert.ok(irqSlice && imuSlice && pidSlice);
+
+  // 验证中断 -> imu_workq 因果连线与延迟
+  assert.equal(irqSlice.flowIds?.length, 1);
+  assert.equal(irqSlice.args?.woken_tasks, 'imu_workq');
+  assert.deepEqual(imuSlice.terminatingFlowIds, irqSlice.flowIds);
+  assert.equal(imuSlice.args?.woken_by, 'EXTI4_BMI088');
+  assert.equal(imuSlice.args?.waker_kind, 'irq');
+  assert.equal(imuSlice.args?.wakeup_latency_us, 3);
+
+  // 验证 imu_workq -> pid_ctrl 线程间因果连线与延迟
+  assert.equal(imuSlice.flowIds?.length, 1);
+  assert.equal(imuSlice.args?.woken_tasks, 'pid_ctrl');
+  assert.deepEqual(pidSlice.terminatingFlowIds, imuSlice.flowIds);
+  assert.equal(pidSlice.args?.woken_by, 'imu_workq');
+  assert.equal(pidSlice.args?.waker_kind, 'task');
+  assert.equal(pidSlice.args?.wakeup_latency_us, 2);
+
+  // 验证 Ftrace sched_waking 均已生成
+  assert.equal(decoded.model.schedWakings?.length, 2);
+  assert.equal(decoded.model.schedWakings?.[0].comm, 'imu_workq');
+  assert.equal(decoded.model.schedWakings?.[0].tsNs, 2000);
+  assert.equal(decoded.model.schedWakings?.[1].comm, 'pid_ctrl');
+  assert.equal(decoded.model.schedWakings?.[1].tsNs, 7000);
+
+  // 验证编码为 .pftrace 无报错且包含对应 fixed64 flow 字段
+  const pftrace = decoder.toPftrace('WakeupCausality');
+  assert.ok(pftrace.length > 64);
+});
+

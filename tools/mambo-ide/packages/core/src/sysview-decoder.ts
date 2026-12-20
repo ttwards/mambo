@@ -23,6 +23,7 @@ import {
   type PerfettoCounterSpec,
   type PerfettoProcessSpec,
   type PerfettoSchedSwitchEvent,
+  type PerfettoSchedWakingEvent,
   type PerfettoSliceEvent,
   type PerfettoThreadSpec,
   type PerfettoTraceModel,
@@ -949,6 +950,32 @@ export class SystemViewStreamDecoder {
     return this.eventCount;
   }
 
+  /**
+   * 返回已解码事件中出现过的所有中断号（Cortex-M 异常号）。
+   */
+  getObservedIrqIds(): number[] {
+    const ids = new Set<number>();
+    for (const rec of this.records) {
+      if (rec.kind === 'isr_enter') {
+        ids.add(rec.irqId);
+      }
+    }
+    return Array.from(ids).sort((a, b) => a - b);
+  }
+
+  /**
+   * 注入低优先级回退中断名称（例如从 Zephyr `_sw_isr_table` 反解出的真实驱动 ISR 函数名）。
+   * 仅填充尚未被 `opts.isrNameMap` 或 `SYSDESC` 命名的中断号。
+   */
+  applyFallbackIsrNames(fallbackMap: Record<number, string>): void {
+    for (const [k, name] of Object.entries(fallbackMap)) {
+      const irqId = Number.parseInt(k, 10);
+      if (!Number.isInteger(irqId) || !name) continue;
+      if (this.optsIsrNameMap[irqId] || this.isrNames[irqId]) continue;
+      this.isrNames[irqId] = name;
+    }
+  }
+
   private unshrinkId(rawId: number): number {
     if (this.ramBase === 0 && this.idShift === 0) return rawId;
     return rawId * 2 ** this.idShift + this.ramBase;
@@ -1061,6 +1088,7 @@ export class SystemViewStreamDecoder {
     const slices: PerfettoSliceEvent[] = [];
     const counterSamples: PerfettoCounterSample[] = [];
     const schedSwitches: PerfettoSchedSwitchEvent[] = [];
+    const schedWakings: PerfettoSchedWakingEvent[] = [];
 
     let hasIrqTrack = false;
     let hasTimerTrack = false;
@@ -1119,12 +1147,84 @@ export class SystemViewStreamDecoder {
       return uuid;
     };
 
-    // 状态机回放，生成 SchedSwitch / Task Slice / 嵌套 ISR / Marker / Log / Stack Counter
+    // 状态机回放，生成 SchedSwitch / SchedWaking / Task Slice / 嵌套 ISR / Flow 唤醒因果链 / Marker / Log / Stack Counter
+    interface PendingWakeup {
+      flowId: bigint;
+      wakerName: string;
+      wakerKind: 'irq' | 'task' | 'timer';
+      wakeupTsNs: number;
+    }
+
     let currentTaskRawId: number | null = null;
     let currentTaskStartNs = 0;
-    const isrStack: Array<{ irqId: number; startNs: number }> = [];
-    const timerStack: Array<{ timerId: number; startNs: number }> = [];
+    let currentTaskWakeup: PendingWakeup | null = null;
+    let currentTaskFlowIds: bigint[] = [];
+    let currentTaskWokenTasks: string[] = [];
+
+    const isrStack: Array<{
+      irqId: number;
+      startNs: number;
+      flowIds: bigint[];
+      wokenTasks: string[];
+    }> = [];
+    const timerStack: Array<{
+      timerId: number;
+      startNs: number;
+      flowIds: bigint[];
+      wokenTasks: string[];
+    }> = [];
     const markerStacks = new Map<number, number[]>();
+    const pendingWakeups = new Map<number, PendingWakeup>();
+    let nextFlowId = 1n;
+
+    const emitCurrentTaskSlice = (endNs: number, unclosed = false): void => {
+      if (currentTaskRawId === null) return;
+      const meta = taskMetaByRawId.get(currentTaskRawId)!;
+      const uuid = taskUuidByRawId.get(currentTaskRawId)!;
+      const args: Record<string, string | number | boolean> = {
+        priority: meta.priority,
+      };
+      if (unclosed) {
+        args.unclosed = true;
+      }
+      if (currentTaskWakeup) {
+        args.woken_by = currentTaskWakeup.wakerName;
+        args.waker_kind = currentTaskWakeup.wakerKind;
+        if (currentTaskStartNs >= currentTaskWakeup.wakeupTsNs) {
+          args.wakeup_latency_us = Number(
+            ((currentTaskStartNs - currentTaskWakeup.wakeupTsNs) / 1000).toFixed(3),
+          );
+        }
+      }
+      if (currentTaskWokenTasks.length > 0) {
+        args.woken_tasks = currentTaskWokenTasks.join(', ');
+      }
+      const slice: PerfettoSliceEvent = {
+        trackUuid: uuid,
+        tsNs: currentTaskStartNs,
+        durNs: Math.max(0, endNs - currentTaskStartNs),
+        name: meta.name,
+        category: 'task',
+        phase: 'complete',
+        args,
+      };
+      if (currentTaskFlowIds.length > 0) {
+        slice.flowIds = currentTaskFlowIds;
+      }
+      if (currentTaskWakeup) {
+        slice.terminatingFlowIds = [currentTaskWakeup.flowId];
+      }
+      slices.push(slice);
+    };
+
+    const startTaskExec = (rawTaskId: number, tsNs: number): void => {
+      currentTaskRawId = rawTaskId;
+      currentTaskStartNs = tsNs;
+      currentTaskWakeup = pendingWakeups.get(rawTaskId) ?? null;
+      pendingWakeups.delete(rawTaskId);
+      currentTaskFlowIds = [];
+      currentTaskWokenTasks = [];
+    };
 
     let firstTsNs: number | null = null;
     let lastTsNs = 0;
@@ -1142,16 +1242,7 @@ export class SystemViewStreamDecoder {
           if (currentTaskRawId !== null && currentTaskRawId !== rec.rawTaskId) {
             const prevMeta = taskMetaByRawId.get(currentTaskRawId)!;
             const prevTid = taskTidByRawId.get(currentTaskRawId)!;
-            const prevUuid = taskUuidByRawId.get(currentTaskRawId)!;
-            slices.push({
-              trackUuid: prevUuid,
-              tsNs: currentTaskStartNs,
-              durNs: Math.max(0, tsNs - currentTaskStartNs),
-              name: prevMeta.name,
-              category: 'task',
-              phase: 'complete',
-              args: { priority: prevMeta.priority },
-            });
+            emitCurrentTaskSlice(tsNs);
             schedSwitches.push({
               tsNs,
               cpu: 0,
@@ -1163,8 +1254,7 @@ export class SystemViewStreamDecoder {
               nextComm: nextMeta.name,
               nextPrio: nextMeta.priority,
             });
-            currentTaskRawId = rec.rawTaskId;
-            currentTaskStartNs = tsNs;
+            startTaskExec(rec.rawTaskId, tsNs);
           } else if (currentTaskRawId === null) {
             schedSwitches.push({
               tsNs,
@@ -1177,8 +1267,7 @@ export class SystemViewStreamDecoder {
               nextComm: nextMeta.name,
               nextPrio: nextMeta.priority,
             });
-            currentTaskRawId = rec.rawTaskId;
-            currentTaskStartNs = tsNs;
+            startTaskExec(rec.rawTaskId, tsNs);
           }
           break;
         }
@@ -1188,16 +1277,7 @@ export class SystemViewStreamDecoder {
           if (currentTaskRawId !== null) {
             const prevMeta = taskMetaByRawId.get(currentTaskRawId)!;
             const prevTid = taskTidByRawId.get(currentTaskRawId)!;
-            const prevUuid = taskUuidByRawId.get(currentTaskRawId)!;
-            slices.push({
-              trackUuid: prevUuid,
-              tsNs: currentTaskStartNs,
-              durNs: Math.max(0, tsNs - currentTaskStartNs),
-              name: prevMeta.name,
-              category: 'task',
-              phase: 'complete',
-              args: { priority: prevMeta.priority },
-            });
+            emitCurrentTaskSlice(tsNs);
             schedSwitches.push({
               tsNs,
               cpu: 0,
@@ -1210,13 +1290,16 @@ export class SystemViewStreamDecoder {
               nextPrio: 120,
             });
             currentTaskRawId = null;
+            currentTaskWakeup = null;
+            currentTaskFlowIds = [];
+            currentTaskWokenTasks = [];
           }
           break;
         }
 
         case 'isr_enter': {
           ensureIrqTrack();
-          isrStack.push({ irqId: rec.irqId, startNs: tsNs });
+          isrStack.push({ irqId: rec.irqId, startNs: tsNs, flowIds: [], wokenTasks: [] });
           break;
         }
 
@@ -1225,25 +1308,33 @@ export class SystemViewStreamDecoder {
           const top = isrStack.pop();
           if (top) {
             const irqName = this.resolveIsrName(top.irqId);
-            slices.push({
+            const args: Record<string, string | number | boolean> = {
+              irqId: top.irqId,
+              toScheduler: rec.toScheduler,
+            };
+            if (top.wokenTasks.length > 0) {
+              args.woken_tasks = top.wokenTasks.join(', ');
+            }
+            const irqSlice: PerfettoSliceEvent = {
               trackUuid: UUID_IRQ_TRACK,
               tsNs: top.startNs,
               durNs: Math.max(0, tsNs - top.startNs),
               name: irqName,
               category: 'irq',
               phase: 'complete',
-              args: {
-                irqId: top.irqId,
-                toScheduler: rec.toScheduler,
-              },
-            });
+              args,
+            };
+            if (top.flowIds.length > 0) {
+              irqSlice.flowIds = top.flowIds;
+            }
+            slices.push(irqSlice);
           }
           break;
         }
 
         case 'timer_enter': {
           ensureTimerTrack();
-          timerStack.push({ timerId: rec.timerId, startNs: tsNs });
+          timerStack.push({ timerId: rec.timerId, startNs: tsNs, flowIds: [], wokenTasks: [] });
           break;
         }
 
@@ -1253,15 +1344,25 @@ export class SystemViewStreamDecoder {
           if (top) {
             const timerName =
               this.resourceNames.get(top.timerId) ?? `Timer#${top.timerId}`;
-            slices.push({
+            const args: Record<string, string | number | boolean> = {
+              timerId: top.timerId,
+            };
+            if (top.wokenTasks.length > 0) {
+              args.woken_tasks = top.wokenTasks.join(', ');
+            }
+            const timerSlice: PerfettoSliceEvent = {
               trackUuid: UUID_TIMER_TRACK,
               tsNs: top.startNs,
               durNs: Math.max(0, tsNs - top.startNs),
               name: timerName,
               category: 'timer',
               phase: 'complete',
-              args: { timerId: top.timerId },
-            });
+              args,
+            };
+            if (top.flowIds.length > 0) {
+              timerSlice.flowIds = top.flowIds;
+            }
+            slices.push(timerSlice);
           }
           break;
         }
@@ -1366,8 +1467,74 @@ export class SystemViewStreamDecoder {
           break;
         }
 
-        case 'task_start_ready':
+        case 'task_start_ready': {
+          const targetMeta = taskMetaByRawId.get(rec.rawTaskId);
+          const targetTid = taskTidByRawId.get(rec.rawTaskId);
+          if (targetMeta && targetTid !== undefined) {
+            schedWakings.push({
+              tsNs,
+              cpu: 0,
+              wakerPid:
+                currentTaskRawId !== null ? (taskTidByRawId.get(currentTaskRawId) ?? 0) : 0,
+              comm: targetMeta.name,
+              pid: targetTid,
+              prio: targetMeta.priority,
+              success: 1,
+              targetCpu: 0,
+            });
+
+            if (isrStack.length > 0) {
+              const topIsr = isrStack[isrStack.length - 1];
+              const flowId = nextFlowId++;
+              topIsr.flowIds.push(flowId);
+              if (!topIsr.wokenTasks.includes(targetMeta.name)) {
+                topIsr.wokenTasks.push(targetMeta.name);
+              }
+              pendingWakeups.set(rec.rawTaskId, {
+                flowId,
+                wakerName: this.resolveIsrName(topIsr.irqId),
+                wakerKind: 'irq',
+                wakeupTsNs: tsNs,
+              });
+            } else if (timerStack.length > 0) {
+              const topTimer = timerStack[timerStack.length - 1];
+              const timerName =
+                this.resourceNames.get(topTimer.timerId) ?? `Timer#${topTimer.timerId}`;
+              const flowId = nextFlowId++;
+              topTimer.flowIds.push(flowId);
+              if (!topTimer.wokenTasks.includes(targetMeta.name)) {
+                topTimer.wokenTasks.push(targetMeta.name);
+              }
+              pendingWakeups.set(rec.rawTaskId, {
+                flowId,
+                wakerName: timerName,
+                wakerKind: 'timer',
+                wakeupTsNs: tsNs,
+              });
+            } else if (currentTaskRawId !== null && currentTaskRawId !== rec.rawTaskId) {
+              const wakerMeta = taskMetaByRawId.get(currentTaskRawId);
+              if (wakerMeta) {
+                const flowId = nextFlowId++;
+                currentTaskFlowIds.push(flowId);
+                if (!currentTaskWokenTasks.includes(targetMeta.name)) {
+                  currentTaskWokenTasks.push(targetMeta.name);
+                }
+                pendingWakeups.set(rec.rawTaskId, {
+                  flowId,
+                  wakerName: wakerMeta.name,
+                  wakerKind: 'task',
+                  wakeupTsNs: tsNs,
+                });
+              }
+            }
+          }
+          break;
+        }
+
         case 'task_stop_ready':
+          pendingWakeups.delete(rec.rawTaskId);
+          break;
+
         case 'task_create':
         case 'task_terminate':
           // 任务已注册到 taskMetaByRawId；此处无需额外冗余切片，保持时间轴清晰
@@ -1377,43 +1544,55 @@ export class SystemViewStreamDecoder {
 
     // 自动闭合末尾尚未结束的活动任务 / ISR / Timer 切片，避免丢失尾段执行区间
     if (currentTaskRawId !== null && lastTsNs >= currentTaskStartNs) {
-      const prevMeta = taskMetaByRawId.get(currentTaskRawId)!;
-      const prevUuid = taskUuidByRawId.get(currentTaskRawId)!;
-      slices.push({
-        trackUuid: prevUuid,
-        tsNs: currentTaskStartNs,
-        durNs: Math.max(0, lastTsNs - currentTaskStartNs),
-        name: prevMeta.name,
-        category: 'task',
-        phase: 'complete',
-        args: { priority: prevMeta.priority, unclosed: true },
-      });
+      emitCurrentTaskSlice(lastTsNs, true);
     }
 
     while (isrStack.length > 0) {
       const top = isrStack.pop()!;
-      slices.push({
+      const args: Record<string, string | number | boolean> = {
+        irqId: top.irqId,
+        unclosed: true,
+      };
+      if (top.wokenTasks.length > 0) {
+        args.woken_tasks = top.wokenTasks.join(', ');
+      }
+      const irqSlice: PerfettoSliceEvent = {
         trackUuid: UUID_IRQ_TRACK,
         tsNs: top.startNs,
         durNs: Math.max(0, lastTsNs - top.startNs),
         name: this.resolveIsrName(top.irqId),
         category: 'irq',
         phase: 'complete',
-        args: { irqId: top.irqId, unclosed: true },
-      });
+        args,
+      };
+      if (top.flowIds.length > 0) {
+        irqSlice.flowIds = top.flowIds;
+      }
+      slices.push(irqSlice);
     }
 
     while (timerStack.length > 0) {
       const top = timerStack.pop()!;
-      slices.push({
+      const args: Record<string, string | number | boolean> = {
+        timerId: top.timerId,
+        unclosed: true,
+      };
+      if (top.wokenTasks.length > 0) {
+        args.woken_tasks = top.wokenTasks.join(', ');
+      }
+      const timerSlice: PerfettoSliceEvent = {
         trackUuid: UUID_TIMER_TRACK,
         tsNs: top.startNs,
         durNs: Math.max(0, lastTsNs - top.startNs),
         name: this.resourceNames.get(top.timerId) ?? `Timer#${top.timerId}`,
         category: 'timer',
         phase: 'complete',
-        args: { timerId: top.timerId, unclosed: true },
-      });
+        args,
+      };
+      if (top.flowIds.length > 0) {
+        timerSlice.flowIds = top.flowIds;
+      }
+      slices.push(timerSlice);
     }
 
     // 整理对外暴露的 isrNames（包含发现并解析过的中断名）
@@ -1438,6 +1617,7 @@ export class SystemViewStreamDecoder {
       slices,
       counterSamples,
       schedSwitches,
+      schedWakings,
     };
 
     return {

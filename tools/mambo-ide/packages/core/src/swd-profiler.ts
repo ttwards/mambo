@@ -1215,6 +1215,28 @@ async function runModeASwdKernel(opts: TraceCaptureOptions): Promise<TraceCaptur
     }
   }
 
+  if (consecutiveErrors < MAX_CONSECUTIVE_SWD_ERRORS && irqCounts.size > 0) {
+    const resolvedIrqs = await resolveZephyrSwIsrNames(
+      opts,
+      Array.from(irqCounts.keys()),
+      symIndex
+    );
+    if (Object.keys(resolvedIrqs).length > 0) {
+      for (const s of slices) {
+        if (s.category === 'irq' && typeof s.args?.irqNum === 'number') {
+          const id = s.args.irqNum;
+          if (!opts.isrNameMap?.[id] && resolvedIrqs[id]) {
+            s.name = resolvedIrqs[id];
+          }
+        }
+      }
+      opts = {
+        ...opts,
+        isrNameMap: { ...resolvedIrqs, ...(opts.isrNameMap ?? {}) },
+      };
+    }
+  }
+
   const processes: PerfettoProcessSpec[] = [{ pid: 1, name: opts.board || 'Zephyr RTOS' }];
   const perfettoThreads: PerfettoThreadSpec[] = [];
   const tracks: PerfettoTrackSpec[] = [
@@ -1548,10 +1570,47 @@ async function runModeBMamboRing(opts: TraceCaptureOptions): Promise<TraceCaptur
   const irqCounts = new Map<number, number>();
   let totalSliceBegins = 0;
 
-  // 若录制前缓冲里已有历史事件，最多取最近一圈，避免读空槽或重复计丢弃
-  let hostReadIdx =
-    header.writeIdx > header.capacity ? (header.writeIdx - header.capacity) >>> 0 : 0;
-  let droppedCount = header.dropped;
+  function closeAllOpenStacks(tsNs: number): void {
+    for (const [trackUuid, stack] of openStacks.entries()) {
+      const cat = trackUuid === mainThreadTrackUuid ? 'trace' : 'irq-trace';
+      while (stack.length > 0) {
+        const popped = stack.pop()!;
+        slices.push({
+          trackUuid,
+          tsNs,
+          name: popped.name,
+          category: cat,
+          phase: 'end',
+        });
+      }
+    }
+  }
+
+  // 启动时记录初始指针与固件历史丢包基线：
+  // - 若录制前缓冲已经回绕/溢出（如 MCU 上电运行几十秒后才点录制），直接从当前 write_idx 重新开始，
+  //   并将目标 read_idx 同步追平，绝不把录制前的历史事件算进本次丢包或混入半截旧帧；
+  // - 若缓冲尚未回绕且未丢包（如冷启动首帧或离线静态快照），保留未消费的干净初始事件。
+  const initialWriteIdx = header.writeIdx >>> 0;
+  const initialReadIdx = header.readIdx >>> 0;
+  let baselineDropped = header.dropped >>> 0;
+  const initialPending = (initialWriteIdx - initialReadIdx) >>> 0;
+  const preCaptureOverflowed =
+    baselineDropped > 0 || initialPending > header.capacity || initialWriteIdx > header.capacity;
+
+  let hostReadIdx = preCaptureOverflowed ? initialWriteIdx : initialReadIdx;
+  if (preCaptureOverflowed && opts.transport.writeMem32) {
+    try {
+      await opts.transport.writeMem32((header.addr + RING_OFF_READ_IDX) >>> 0, hostReadIdx);
+      const refreshedMeta = await opts.transport.readMemory((header.addr + RING_OFF_WRITE_IDX) >>> 0, 16);
+      baselineDropped = readU32LE(refreshedMeta, 8);
+    } catch {
+      // 同步初始 read_idx 失败时容错忽略，仍保留初始 baselineDropped
+    }
+  }
+
+  let windowFwDropped = 0;
+  let windowRingOverruns = 0;
+  const getDroppedCount = () => windowFwDropped + windowRingOverruns;
   let sampleCount = 0;
   let consecutiveErrors = 0;
   let transientErrors = 0;
@@ -1659,8 +1718,11 @@ async function runModeBMamboRing(opts: TraceCaptureOptions): Promise<TraceCaptur
       const curWriteIdx = readU32LE(metaBuf, 0);
       const fwDropped = readU32LE(metaBuf, 8);
       const curStrCount = readU32LE(metaBuf, 12);
-      if (fwDropped > droppedCount) {
-        droppedCount = fwDropped;
+      if (fwDropped >= baselineDropped) {
+        const fwDelta = (fwDropped - baselineDropped) >>> 0;
+        if (fwDelta > windowFwDropped) {
+          windowFwDropped = fwDelta;
+        }
       }
       if (curStrCount > stringTable.length) {
         await syncStrings(curStrCount);
@@ -1668,7 +1730,9 @@ async function runModeBMamboRing(opts: TraceCaptureOptions): Promise<TraceCaptur
 
       let delta = (curWriteIdx - hostReadIdx) >>> 0;
       if (delta > header.capacity) {
-        droppedCount += delta - header.capacity;
+        // 发生环形缓冲溢出跳跃：先自动闭合当前所有打开栈中的未闭合 BEGIN slice，防止火焰图层次错乱
+        closeAllOpenStacks(lastEventTsNs);
+        windowRingOverruns += delta - header.capacity;
         hostReadIdx = (curWriteIdx - header.capacity) >>> 0;
         delta = header.capacity;
       }
@@ -1735,7 +1799,7 @@ async function runModeBMamboRing(opts: TraceCaptureOptions): Promise<TraceCaptur
           elapsedMs: el,
           sampleCount,
           eventCount: slices.length + counterSamples.length,
-          droppedCount,
+          droppedCount: getDroppedCount(),
           sampleRateHz: Math.round((sampleCount * 1000) / el),
           threadCount: tracks.length,
         });
@@ -1765,18 +1829,8 @@ async function runModeBMamboRing(opts: TraceCaptureOptions): Promise<TraceCaptur
   }
 
   // 自动闭合录制结束时仍未弹出栈的 BEGIN 事件，保证火焰图完整
-  for (const [trackUuid, stack] of openStacks.entries()) {
-    while (stack.length > 0) {
-      const popped = stack.pop()!;
-      slices.push({
-        trackUuid,
-        tsNs: lastEventTsNs,
-        name: popped.name,
-        category: 'trace',
-        phase: 'end',
-      });
-    }
-  }
+  closeAllOpenStacks(lastEventTsNs);
+  const droppedCount = getDroppedCount();
 
   if (transientErrors > 0) {
     notes.push(`采集期间发生 ${transientErrors} 次瞬态 SWD 读取异常，已自动容错恢复`);
@@ -1852,11 +1906,91 @@ interface RttUpChannelInfo {
   rdOff: number;
 }
 
+interface RttChannelPair {
+  up: RttUpChannelInfo;
+  down?: RttUpChannelInfo;
+}
+
+const SYSVIEW_HOST_CMD_START = 0x01;
+const SYSVIEW_HOST_CMD_STOP = 0x02;
+const SYSVIEW_HOST_CMD_GET_TASKLIST = 0x04;
+const SYSVIEW_HOST_CMD_GET_SYSDESC = 0x05;
+
+async function writeRttDownBytes(
+  transport: SwdTraceTransport,
+  down: RttUpChannelInfo,
+  payload: readonly number[]
+): Promise<boolean> {
+  if (!transport.writeMem32 || down.sizeOfBuffer < 8 || payload.length === 0) {
+    return false;
+  }
+  try {
+    const wrOffAddr = (down.descAddr + 12) >>> 0;
+    const rdOffAddr = (down.descAddr + 16) >>> 0;
+    let wrOff = (await transport.readMem32(wrOffAddr)) >>> 0;
+    const rdOff = (await transport.readMem32(rdOffAddr)) >>> 0;
+    if (wrOff >= down.sizeOfBuffer || rdOff >= down.sizeOfBuffer) return false;
+
+    const used = wrOff >= rdOff ? wrOff - rdOff : down.sizeOfBuffer - rdOff + wrOff;
+    const free = down.sizeOfBuffer - 1 - used;
+    if (free < payload.length) return false;
+
+    for (const byte of payload) {
+      const byteAddr = (down.pBuffer + wrOff) >>> 0;
+      const alignedAddr = (byteAddr & ~3) >>> 0;
+      const shift = (byteAddr & 3) * 8;
+      const curWord = (await transport.readMem32(alignedAddr)) >>> 0;
+      const nextWord = ((curWord & ~(0xff << shift)) | ((byte & 0xff) << shift)) >>> 0;
+      await transport.writeMem32(alignedAddr, nextWord);
+      wrOff = (wrOff + 1) % down.sizeOfBuffer;
+    }
+    await transport.writeMem32(wrOffAddr, wrOff);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 利用 Zephyr `_sw_isr_table` + ELF 符号表自动反解 Cortex-M NVIC 外部中断的真实驱动 ISR 名称。
+ * 无需为每颗 MCU 维护硬编码中断表，跨 STM32F4/H7 等任意 Cortex-M 通用。
+ */
+async function resolveZephyrSwIsrNames(
+  opts: TraceCaptureOptions,
+  irqIds: readonly number[],
+  symIndex: SymbolIndex
+): Promise<Record<number, string>> {
+  const resolved: Record<number, string> = {};
+  const isrTableSym = symIndex.findByName('_sw_isr_table');
+  if (!isrTableSym) return resolved;
+
+  const maxEntries =
+    isrTableSym.size >= 8 ? Math.floor(isrTableSym.size / 8) : 256;
+
+  for (const irqId of irqIds) {
+    if (irqId < 16) continue;
+    const nvicIrq = irqId - 16;
+    if (nvicIrq >= maxEntries) continue;
+    try {
+      // struct _isr_table_entry { const void *arg; void (*isr)(const void *); } (每项 8 字节)
+      const isrPtr = (await opts.transport.readMem32((isrTableSym.address + nvicIrq * 8 + 4) >>> 0)) >>> 0;
+      if (isrPtr === 0 || isrPtr === 0xffffffff) continue;
+      const fnName = symIndex.resolveFunction(isrPtr);
+      if (fnName && fnName !== 'z_irq_spurious' && !fnName.startsWith('z_irq_spurious')) {
+        resolved[irqId] = `IRQ#${irqId} (${fnName})`;
+      }
+    } catch {
+      // 单个中断表项不可读时跳过
+    }
+  }
+  return resolved;
+}
+
 async function locateSeggerRttChannel(
   opts: TraceCaptureOptions,
   sramRanges: readonly SramRange[],
   notes: string[]
-): Promise<RttUpChannelInfo> {
+): Promise<RttChannelPair> {
   const symIndex = new SymbolIndex(opts.symbols);
   let rttAddr: number | null = null;
 
@@ -1910,6 +2044,7 @@ async function locateSeggerRttChannel(
 
   const hdrBuf = await opts.transport.readMemory(rttAddr, SEGGER_RTT_HDR_SIZE);
   const maxUp = readU32LE(hdrBuf, 16);
+  const maxDown = readU32LE(hdrBuf, 20);
   if (maxUp < 1 || maxUp > 32) {
     throw new Error(`_SEGGER_RTT 控制块异常: MaxNumUpBuffers=${maxUp}`);
   }
@@ -1965,7 +2100,51 @@ async function locateSeggerRttChannel(
   notes.push(
     `选中 RTT 上行通道 #${selected.channelIndex} ("${selected.name}"), buf=${formatHex32(selected.pBuffer)}, size=${selected.sizeOfBuffer}B`
   );
-  return selected;
+
+  // 同步探测对应下行通道（用于发送 SystemView START/GET_SYSDESC/GET_TASKLIST 主机握手命令）
+  let down: RttUpChannelInfo | undefined;
+  if (maxDown >= 1 && maxDown <= 32) {
+    try {
+      const downTableAddr = (upTableAddr + maxUp * SEGGER_RTT_DESC_SIZE) >>> 0;
+      const downBuf = await opts.transport.readMemory(downTableAddr, maxDown * SEGGER_RTT_DESC_SIZE);
+      const downChannels: RttUpChannelInfo[] = [];
+      for (let i = 0; i < maxDown; i++) {
+        const off = i * SEGGER_RTT_DESC_SIZE;
+        const sNamePtr = readU32LE(downBuf, off);
+        const pBuffer = readU32LE(downBuf, off + 4);
+        const sizeOfBuffer = readU32LE(downBuf, off + 8);
+        const wrOff = readU32LE(downBuf, off + 12);
+        const rdOff = readU32LE(downBuf, off + 16);
+        if (pBuffer === 0 || sizeOfBuffer < 8 || sizeOfBuffer > 1024 * 1024) continue;
+        let name = `Down#${i}`;
+        if (sNamePtr !== 0) {
+          try {
+            const nameBuf = await opts.transport.readMemory(sNamePtr, 32);
+            const decoded = decodeCString(nameBuf, 0, 32).trim();
+            if (isPrintableAscii(decoded)) name = decoded;
+          } catch {
+            // 忽略只读区名称不可读
+          }
+        }
+        downChannels.push({
+          channelIndex: i,
+          descAddr: (downTableAddr + off) >>> 0,
+          name,
+          pBuffer,
+          sizeOfBuffer,
+          wrOff,
+          rdOff,
+        });
+      }
+      down =
+        downChannels.find((ch) => ch.name.toLowerCase().includes('sysview')) ??
+        downChannels.find((ch) => ch.channelIndex === selected.channelIndex);
+    } catch {
+      // 下行通道探测失败不影响只读上行采集
+    }
+  }
+
+  return { up: selected, down };
 }
 
 async function runModeCSysviewRtt(opts: TraceCaptureOptions): Promise<TraceCaptureResult> {
@@ -1975,8 +2154,26 @@ async function runModeCSysviewRtt(opts: TraceCaptureOptions): Promise<TraceCaptu
   const notes: string[] = [];
   const sramRanges = resolveSramRanges(opts.board, opts.sramRanges);
   const cpuFreqHz = opts.cpuFreqHz ?? defaultCpuFreqForBoard(opts.board);
+  const symIndex = new SymbolIndex(opts.symbols);
 
-  const channel = await locateSeggerRttChannel(opts, sramRanges, notes);
+  const { up: channel, down: downChannel } = await locateSeggerRttChannel(opts, sramRanges, notes);
+
+  // 通过 SystemView RTT Down Channel 发送 STOP -> START -> GET_SYSDESC -> GET_TASKLIST 握手，
+  // 确保无论固件是否开机自启，均完整获取 INIT 频率、SYSDESC 与全部线程元数据。
+  let handshakeSent = false;
+  if (downChannel) {
+    handshakeSent = await writeRttDownBytes(opts.transport, downChannel, [
+      SYSVIEW_HOST_CMD_STOP,
+      SYSVIEW_HOST_CMD_START,
+      SYSVIEW_HOST_CMD_GET_SYSDESC,
+      SYSVIEW_HOST_CMD_GET_TASKLIST,
+    ]);
+    if (handshakeSent) {
+      notes.push(
+        `已通过 RTT 下行通道 #${downChannel.channelIndex} ("${downChannel.name}") 发送 SystemView START + SYSDESC + TASKLIST 握手`
+      );
+    }
+  }
 
   const decoder = new SystemViewStreamDecoder({
     cpuFreqHz,
@@ -2082,6 +2279,22 @@ async function runModeCSysviewRtt(opts: TraceCaptureOptions): Promise<TraceCaptu
     }
   }
 
+  if (handshakeSent && downChannel) {
+    await writeRttDownBytes(opts.transport, downChannel, [SYSVIEW_HOST_CMD_STOP]);
+  }
+
+  // 自动从 Zephyr `_sw_isr_table` 反解实际触发过的硬件外设中断 ISR 驱动函数名
+  const observedIrqIds = decoder.getObservedIrqIds();
+  if (observedIrqIds.length > 0 && consecutiveErrors < MAX_CONSECUTIVE_SWD_ERRORS) {
+    const resolvedIrqs = await resolveZephyrSwIsrNames(opts, observedIrqIds, symIndex);
+    if (Object.keys(resolvedIrqs).length > 0) {
+      decoder.applyFallbackIsrNames(resolvedIrqs);
+      notes.push(
+        `已通过 Zephyr _sw_isr_table 解析 ${Object.keys(resolvedIrqs).length} 个硬件中断驱动名`
+      );
+    }
+  }
+
   if (transientErrors > 0) {
     notes.push(`采集期间发生 ${transientErrors} 次瞬态 SWD 读取异常，已自动容错恢复`);
   }
@@ -2094,22 +2307,50 @@ async function runModeCSysviewRtt(opts: TraceCaptureOptions): Promise<TraceCaptu
   const droppedCount = decoded.droppedEvents;
   const sampleRateHz = Math.round((eventCount * 1000) / totalElapsedMs);
 
+  // 统计各线程真实 CPU 占用与各硬件中断触发次数
+  const taskDurByName = new Map<string, number>();
+  let totalTaskDurNs = 0;
+  const irqHits = new Map<number, { name: string; count: number }>();
+  for (const s of decoded.model.slices ?? []) {
+    if (s.category === 'task') {
+      const dur = Math.max(0, s.durNs ?? 0);
+      taskDurByName.set(s.name, (taskDurByName.get(s.name) ?? 0) + dur);
+      totalTaskDurNs += dur;
+    } else if (s.category === 'irq' && typeof s.args?.irqId === 'number') {
+      const id = s.args.irqId;
+      const cur = irqHits.get(id);
+      if (cur) {
+        cur.count += 1;
+      } else {
+        irqHits.set(id, { name: s.name, count: 1 });
+      }
+    }
+  }
+  const cpuDenomNs = Math.max(decoded.durationNs, totalTaskDurNs, 1);
+
   const threads: TraceThreadSummary[] = decoded.tasks.map((t) => ({
     addressHex: formatHex32(t.id),
     name: t.name,
     priority: t.priority,
     state: 'ACTIVE',
-    cpuPercent: 0,
+    cpuPercent: Number((((taskDurByName.get(t.name) ?? 0) / cpuDenomNs) * 100).toFixed(1)),
     stackSize: t.stackSize ?? 0,
     stackUsedBytes: 0,
     stackPeakPercent: 0,
   }));
 
-  const irqs: TraceIrqSummary[] = Object.entries(decoded.isrNames).map(([k, name]) => ({
-    irqNum: Number.parseInt(k, 10),
-    name,
-    samples: 0,
-  }));
+  const irqs: TraceIrqSummary[] = Array.from(irqHits.entries())
+    .map(([irqNum, info]) => ({
+      irqNum,
+      name: info.name,
+      samples: info.count,
+    }))
+    .sort((a, b) => b.samples - a.samples);
+  if (irqs.length === 0) {
+    for (const [k, name] of Object.entries(decoded.isrNames)) {
+      irqs.push({ irqNum: Number.parseInt(k, 10), name, samples: 0 });
+    }
+  }
 
   opts.onProgress?.({
     mode: 'sysview-rtt',

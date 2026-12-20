@@ -624,6 +624,85 @@ test('Mode C (sysview-rtt): _SEGGER_RTT 魔数扫描、环形回绕读取与 Sys
   assert.ok(traceText.includes('CAN1_RX0'), 'pftrace 应包含解码后的中断名 CAN1_RX0');
 });
 
+test('Mode C (sysview-rtt): RTT Down 通道自动握手与 Zephyr _sw_isr_table 驱动 ISR 名称反解', async () => {
+  const RTT_ADDR = 0x20003000;
+  const NAME1_ADDR = 0x20003220;
+  const UP1_BUF_ADDR = 0x20003400;
+  const DOWN1_BUF_ADDR = 0x20003600;
+  const SW_ISR_TABLE_ADDR = 0x20004000;
+  const transport = new VirtualCortexMTransport(0x20000000, 32 * 1024);
+
+  transport.writeAscii(RTT_ADDR, 'SEGGER RTT', 16);
+  transport.writeU32(RTT_ADDR + 16, 2); // MaxUp=2
+  transport.writeU32(RTT_ADDR + 20, 2); // MaxDown=2
+  transport.writeAscii(NAME1_ADDR, 'SysView', 16);
+
+  // _sw_isr_table[10] (对应 Cortex-M irqId = 16 + 10 = 26, STM32 EXTI4) -> stm32_exti_isr @ 0x08005401
+  transport.writeU32(SW_ISR_TABLE_ADDR + 10 * 8 + 0, 0);
+  transport.writeU32(SW_ISR_TABLE_ADDR + 10 * 8 + 4, 0x08005401);
+
+  // SystemView 流：不写 SYSDESC 中的 I#26，验证 _sw_isr_table 自动反解与 ISR->线程唤醒因果
+  const svStream = new Uint8Array([
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    9, ...encodeUleb128(0x100), ...encodeUleb128(1), ...encodeSysViewString('imu_workq'), ...encodeUleb128(10),
+    2, ...encodeUleb128(26), ...encodeUleb128(100), // ISR_ENTER(26)
+    6, ...encodeUleb128(0x100), ...encodeUleb128(50), // TASK_START_READY(imu_workq)
+    18, ...encodeUleb128(50), // ISR_TO_SCHEDULER
+    4, ...encodeUleb128(0x100), ...encodeUleb128(100), // TASK_START_EXEC(imu_workq)
+    17, ...encodeUleb128(500), // IDLE
+  ]);
+  for (let i = 0; i < svStream.length; i++) {
+    transport.sram[(UP1_BUF_ADDR - 0x20000000) + i] = svStream[i];
+  }
+
+  // Up#1 ("SysView")
+  const up1 = RTT_ADDR + 24 + 24;
+  transport.writeU32(up1 + 0, NAME1_ADDR);
+  transport.writeU32(up1 + 4, UP1_BUF_ADDR);
+  transport.writeU32(up1 + 8, 256);
+  transport.writeU32(up1 + 12, svStream.length);
+  transport.writeU32(up1 + 16, 0);
+
+  // Down#1 ("SysView") 位于 aUp[0..1] 之后: RTT_ADDR + 24 + 2*24 + 1*24
+  const down1 = RTT_ADDR + 24 + 2 * 24 + 24;
+  transport.writeU32(down1 + 0, NAME1_ADDR);
+  transport.writeU32(down1 + 4, DOWN1_BUF_ADDR);
+  transport.writeU32(down1 + 8, 32);
+  transport.writeU32(down1 + 12, 0);
+  transport.writeU32(down1 + 16, 0);
+
+  const result = await runSwdTraceCapture({
+    mode: 'sysview-rtt',
+    transport,
+    board: 'robomaster_board_c',
+    durationMs: 30,
+    cpuFreqHz: 168_000_000,
+    symbols: [
+      { name: '_SEGGER_RTT', address: RTT_ADDR, size: 120, type: 'object' },
+      { name: '_sw_isr_table', address: SW_ISR_TABLE_ADDR, size: 64 * 8, type: 'object' },
+      { name: 'stm32_exti_isr', address: 0x08005400, size: 0x80, type: 'function' },
+    ],
+  });
+
+  // 1) 验证 RTT Down Channel 写入了 STOP(0x02), START(0x01), GET_SYSDESC(0x05), GET_TASKLIST(0x04) 及收尾 STOP(0x02)
+  assert.equal(transport.readU32Sync(down1 + 12), 5);
+  const downOff = DOWN1_BUF_ADDR - 0x20000000;
+  assert.deepEqual(Array.from(transport.sram.subarray(downOff, downOff + 5)), [0x02, 0x01, 0x05, 0x04, 0x02]);
+
+  // 2) 验证 _sw_isr_table 反解出真实驱动名且带真实命中次数与 CPU 占比
+  const extiIrq = result.irqs.find((q) => q.irqNum === 26);
+  assert.ok(extiIrq, `应解析出 irqNum=26，实际=${JSON.stringify(result.irqs)}`);
+  assert.equal(extiIrq.name, 'IRQ#26 (stm32_exti_isr)');
+  assert.equal(extiIrq.samples, 1);
+
+  const imuTh = result.threads.find((t) => t.name === 'imu_workq');
+  assert.ok(imuTh && imuTh.cpuPercent > 0, `应统计 imu_workq 真实 CPU%，实际=${JSON.stringify(result.threads)}`);
+
+  const traceText = Buffer.from(result.pftrace).toString('latin1');
+  assert.ok(traceText.includes('IRQ#26 (stm32_exti_isr)'));
+  assert.ok(traceText.includes('woken_by'));
+});
+
 // ==================== 5. AbortSignal 提前取消与资源安全性 ====================
 
 test('AbortSignal 可在长录制期间立即优雅中止并保留合法 .pftrace', async () => {
@@ -654,6 +733,114 @@ test('AbortSignal 可在长录制期间立即优雅中止并保留合法 .pftrac
 
   assert.ok(elapsed < 1000, `AbortSignal 应快速终止，实际耗时 ${elapsed.toFixed(1)}ms`);
   assertValidPerfettoBytes(res.pftrace);
+});
+
+test('Mode B (mambo-ring): 忽略录制前历史丢包并在窗口环形溢出时自动闭合火焰图切片', async () => {
+  const RING_ADDR = 0x20002800;
+  const CAPACITY = 8;
+  const MAX_STRINGS = 4;
+  const STR_LEN = 24;
+  const CPU_HZ = 168_000_000;
+  const STRINGS_ADDR = RING_ADDR + 0x28;
+  const EVENTS_ADDR = STRINGS_ADDR + MAX_STRINGS * STR_LEN;
+
+  const writeRingEvent = (
+    tr: VirtualCortexMTransport,
+    slotIdx: number,
+    cyccnt: number,
+    type: number,
+    strId: number,
+    valueU32: number
+  ) => {
+    const base = EVENTS_ADDR + (slotIdx & (CAPACITY - 1)) * 16;
+    tr.writeU32(base + 0, cyccnt);
+    tr.writeU16(base + 4, type);
+    tr.writeU16(base + 6, strId);
+    tr.writeU32(base + 8, valueU32);
+    tr.writeU32(base + 12, 0);
+  };
+
+  // 场景 1：MCU 已上电跑几十秒（write_idx = 316180, dropped = 315156），点录制后仅产生 2 条正常事件，丢包应为 0
+  let poll1 = 0;
+  const trPreHistory = new VirtualCortexMTransport(0x20000000, 32 * 1024, (addr) => {
+    if (addr === RING_ADDR + 0x18) {
+      poll1++;
+      // poll1 === 1 是启动时刷新 baselineDropped；poll1 === 2 时写入录制窗口内的 2 条新事件
+      if (poll1 === 2) {
+        writeRingEvent(trPreHistory, 316180, 100_000, 1, 0, 0); // BEGIN ctrl_loop
+        writeRingEvent(trPreHistory, 316181, 108_400, 2, 0, 0); // END ctrl_loop
+        trPreHistory.writeU32(RING_ADDR + 0x18, 316182);
+      }
+    }
+  });
+  trPreHistory.writeU32(RING_ADDR + 0x00, MAMBO_TRACE_MAGIC);
+  trPreHistory.writeU32(RING_ADDR + 0x04, 1);
+  trPreHistory.writeU32(RING_ADDR + 0x08, CPU_HZ);
+  trPreHistory.writeU32(RING_ADDR + 0x0c, CAPACITY);
+  trPreHistory.writeU32(RING_ADDR + 0x10, MAX_STRINGS);
+  trPreHistory.writeU32(RING_ADDR + 0x14, STR_LEN);
+  trPreHistory.writeU32(RING_ADDR + 0x18, 316180);
+  trPreHistory.writeU32(RING_ADDR + 0x1c, 1024);
+  trPreHistory.writeU32(RING_ADDR + 0x20, 315156); // 录制前历史丢包
+  trPreHistory.writeU32(RING_ADDR + 0x24, 1);
+  trPreHistory.writeAscii(STRINGS_ADDR, 'ctrl_loop', STR_LEN);
+
+  const resClean = await runSwdTraceCapture({
+    mode: 'mambo-ring',
+    transport: trPreHistory,
+    board: 'robomaster_board_c',
+    durationMs: 35,
+    symbols: [{ name: '__mambo_trace_ring', address: RING_ADDR, size: 512, type: 'object' }],
+  });
+  assert.equal(resClean.droppedCount, 0, '录制前的历史 dropped 绝不应算入本次录制丢包');
+  assert.equal(resClean.sampleCount, 2, '应仅采集录制启动后的 2 条新事件');
+  assert.equal(trPreHistory.readU32Sync(RING_ADDR + 0x1c), 316182, '应将 read_idx 同步追平');
+
+  // 场景 2：录制窗口内先读到一个未闭合 BEGIN，随后发生环形缓冲溢出跳跃 (delta > capacity)，必须自动闭合旧栈再继续
+  let poll2 = 0;
+  const trOverrun = new VirtualCortexMTransport(0x20000000, 32 * 1024, (addr) => {
+    if (addr === RING_ADDR + 0x18) {
+      poll2++;
+      if (poll2 === 2) {
+        // 先写入一条未闭合 BEGIN
+        writeRingEvent(trOverrun, 100, 10_000, 1, 0, 0); // BEGIN outer_task (未闭合)
+        trOverrun.writeU32(RING_ADDR + 0x18, 101);
+      } else if (poll2 === 3) {
+        // 突发跳跃 12 条（> capacity=8），触发 4 条窗口溢出，并写入新的一对闭合事件
+        for (let k = 105; k < 113; k++) {
+          const isEnd = (k - 105) % 2 === 1;
+          writeRingEvent(trOverrun, k, 20_000 + (k - 105) * 1000, isEnd ? 2 : 1, 1, 0);
+        }
+        trOverrun.writeU32(RING_ADDR + 0x18, 113);
+      }
+    }
+  });
+  trOverrun.writeU32(RING_ADDR + 0x00, MAMBO_TRACE_MAGIC);
+  trOverrun.writeU32(RING_ADDR + 0x04, 1);
+  trOverrun.writeU32(RING_ADDR + 0x08, CPU_HZ);
+  trOverrun.writeU32(RING_ADDR + 0x0c, CAPACITY);
+  trOverrun.writeU32(RING_ADDR + 0x10, MAX_STRINGS);
+  trOverrun.writeU32(RING_ADDR + 0x14, STR_LEN);
+  trOverrun.writeU32(RING_ADDR + 0x18, 100);
+  trOverrun.writeU32(RING_ADDR + 0x1c, 0);
+  trOverrun.writeU32(RING_ADDR + 0x20, 999);
+  trOverrun.writeU32(RING_ADDR + 0x24, 2);
+  trOverrun.writeAscii(STRINGS_ADDR, 'outer_task', STR_LEN);
+  trOverrun.writeAscii(STRINGS_ADDR + STR_LEN, 'inner_job', STR_LEN);
+
+  const resOverrun = await runSwdTraceCapture({
+    mode: 'mambo-ring',
+    transport: trOverrun,
+    board: 'robomaster_board_c',
+    durationMs: 40,
+    symbols: [{ name: '__mambo_trace_ring', address: RING_ADDR, size: 512, type: 'object' }],
+  });
+  assert.equal(resOverrun.droppedCount, 4, '应精确统计窗口内溢出 12 - 8 = 4 条，不含录制前 999');
+  assertValidPerfettoBytes(resOverrun.pftrace);
+  // 校验 pftrace 中 outer_task 与 inner_job 均有对应切片（未因溢出崩溃或缺失闭合）
+  const traceText = Buffer.from(resOverrun.pftrace).toString('latin1');
+  assert.ok(traceText.includes('outer_task'));
+  assert.ok(traceText.includes('inner_job'));
 });
 
 // ==================== 6. mambo_trace.h GCC C99/C11 零警告语法验证 ====================

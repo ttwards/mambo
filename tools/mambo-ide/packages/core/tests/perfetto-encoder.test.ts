@@ -543,3 +543,82 @@ test('encodePerfettoTrace & mergePlotterCountersIntoTrace: 显式 begin/end 与�
   assert.deepEqual(unchanged, externalPftrace);
 });
 
+// ==================== 7. Flow 因果连线 (fixed64 47/48) 与 Ftrace sched_waking (field 20) ====================
+
+test('encodePerfettoTrace: TrackEvent flow_ids/terminating_flow_ids (fixed64) 与 Ftrace sched_waking (20)', () => {
+  const bytes = encodePerfettoTrace({
+    tracks: [
+      { uuid: 100n, name: 'IRQ' },
+      { uuid: 101n, name: 'imu_thread', pid: 1, tid: 7 },
+    ],
+    slices: [
+      {
+        trackUuid: 100n,
+        tsNs: 1000,
+        durNs: 400,
+        name: 'IRQ#26 (stm32_exti_isr)',
+        category: 'irq',
+        phase: 'complete',
+        flowIds: [42n],
+      },
+      {
+        trackUuid: 101n,
+        tsNs: 1600,
+        durNs: 800,
+        name: 'imu_thread',
+        category: 'task',
+        phase: 'complete',
+        terminatingFlowIds: [42n],
+        args: { woken_by: 'IRQ#26 (stm32_exti_isr)', wakeup_latency_us: 0.4 },
+      },
+    ],
+    schedWakings: [
+      {
+        tsNs: 1200,
+        cpu: 0,
+        wakerPid: 0,
+        comm: 'imu_thread',
+        pid: 7,
+        prio: -14,
+        success: 1,
+        targetCpu: 0,
+      },
+    ],
+  });
+
+  const pkts = decodeTracePackets(bytes);
+  // 2 TrackDescriptor + IRQ BEGIN(1000) + sched_waking(1200) + IRQ END(1400) + Task BEGIN(1600) + Task END(2400)
+  assert.equal(pkts.length, 7);
+
+function decodeFixed64(f: WireField | undefined): bigint {
+  assert.ok(f && f.fixed64 !== undefined && f.fixed64.length === 8, 'Expected fixed64 field');
+  return new DataView(f.fixed64.buffer, f.fixed64.byteOffset, 8).getBigUint64(0, true);
+}
+
+  // IRQ BEGIN (ts=1000) 应携带 fixed64 flow_ids = 47 (wireType = 1)
+  const irqBegin = readProtobufFields(getField(pkts[2], 11)!.bytes!);
+  const flowOut = getField(irqBegin, 47);
+  assert.ok(flowOut, 'IRQ BEGIN 应编码 flow_ids (field 47)');
+  assert.equal(flowOut.wireType, 1, 'flow_ids 必须使用 Protobuf fixed64 (wireType=1)');
+  assert.equal(decodeFixed64(flowOut), 42n);
+
+  // Ftrace sched_waking (ts=1200): FtraceEvent.sched_waking = 20
+  assert.equal(Number(getField(pkts[3], 8)!.varint), 1200);
+  const bundle = readProtobufFields(getField(pkts[3], 1)!.bytes!);
+  const fe = readProtobufFields(getField(bundle, 2)!.bytes!);
+  assert.equal(Number(getField(fe, 1)!.varint), 1200);
+  const wk = readProtobufFields(getField(fe, 20)!.bytes!);
+  assert.equal(decodeString(getField(wk, 1)), 'imu_thread');
+  assert.equal(Number(getField(wk, 2)!.varint), 7);
+  assert.equal(Number(decodeSignedInt64(getField(wk, 3)!.varint)), -14);
+  assert.equal(Number(getField(wk, 4)!.varint), 1);
+  assert.equal(Number(getField(wk, 5)!.varint), 0);
+
+  // Task BEGIN (ts=1600) 应携带 fixed64 terminating_flow_ids = 48 (wireType = 1)
+  const taskBegin = readProtobufFields(getField(pkts[5], 11)!.bytes!);
+  const flowIn = getField(taskBegin, 48);
+  assert.ok(flowIn, 'Task BEGIN 应编码 terminating_flow_ids (field 48)');
+  assert.equal(flowIn.wireType, 1, 'terminating_flow_ids 必须使用 Protobuf fixed64 (wireType=1)');
+  assert.equal(decodeFixed64(flowIn), 42n);
+});
+
