@@ -621,4 +621,3 @@ function decodeFixed64(f: WireField | undefined): bigint {
   assert.equal(flowIn.wireType, 1, 'terminating_flow_ids 必须使用 Protobuf fixed64 (wireType=1)');
   assert.equal(decodeFixed64(flowIn), 42n);
 });
-
