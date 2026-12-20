@@ -13,6 +13,19 @@
       }
     }
   },
+  "gdbWasm": {
+    "package": "arm-none-eabi-gdb-wasm",
+    "version": "17.2.0-alpha.3",
+    "upstream": "https://github.com/carlosperate/arm-none-eabi-gdb-wasm",
+    "files": {
+      "dist/gdb.wasm": {
+        "sha256": "c373e6d548ddcb793987c59189816a1cf6131b33bf4cca76f57647be78deed98"
+      },
+      "dist/gdb.js": {
+        "sha256": "9048e306f59a4523813498af2b822156cbe58a221af3b2ba62ff350ffcc0ba89"
+      }
+    }
+  },
   "vscodeWeb": {
     "channel": "stable",
     "version": "1.151.1",
