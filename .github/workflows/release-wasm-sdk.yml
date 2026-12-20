@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Wasm Toolchain & Board SDK
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      rebuild_toolchain:
+        description: 'Force rebuild llvm-arm.wasm from upstream source'
+        type: boolean
+        default: true
+      release_vsix:
+        description: 'Package and publish VSIX extension bundles'
+        type: boolean
+        default: true
+  push:
+    branches: [master]
+    paths:
+      - 'west.yml'
+      - 'boards/**'
+      - 'tools/mambo-ide/scripts/build_wasm_toolchain.sh'
+      - 'tools/mambo-ide/scripts/export_board_sdk.mjs'
+      - '.github/workflows/release-wasm-sdk.yml'
+
+permissions:
+  contents: write
+
+env:
+  WASM_RELEASE_TAG: wasm-toolchain-v1
+  SDK_RELEASE_TAG: web-sdk-latest
+  VSIX_RELEASE_TAG: vscode-ext-latest
+  PLOTTER_REPO: CaptainKAZ/web-serial-plotter
+  PLOTTER_REF: 0cf09307a255f4934ad40d53141f388166aa0f16
+  WASI_SDK_VERSION: '29.0'
+  WASI_SDK_TAG: wasi-sdk-29
+  LLVM_COMMIT: 97196c8eeb1d495fa43bb8af2fb26af5ef5b89fb
+
+jobs:
+  build-wasm-toolchain:
+    name: Build llvm-arm.wasm (WASI)
+    runs-on: ubuntu-22.04
+    if: github.event_name != 'workflow_dispatch' || inputs.rebuild_toolchain != false
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build curl ca-certificates tar gzip \
+            python3 clang lld g++ make xz-utils ccache
+
+      - name: Cache ccache for LLVM WASI build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: wasm-llvm-ccache-${{ env.WASI_SDK_TAG }}-${{ env.LLVM_COMMIT }}-${{ hashFiles('tools/mambo-ide/scripts/build_wasm_toolchain.sh') }}
+          restore-keys: |
+            wasm-llvm-ccache-${{ env.WASI_SDK_TAG }}-${{ env.LLVM_COMMIT }}-
+            wasm-llvm-ccache-
+
+      - name: Build reproducible llvm-arm.wasm from upstream sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WASI_SDK_VERSION: ${{ env.WASI_SDK_VERSION }}
+          WASI_SDK_TAG: ${{ env.WASI_SDK_TAG }}
+          LLVM_COMMIT: ${{ env.LLVM_COMMIT }}
+          WORK_DIR: ${{ runner.temp }}/wasm-build
+          OUT_DIR: ${{ runner.temp }}/wasm-out
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+        run: |
+          export CCACHE_DIR="${HOME}/.cache/ccache"
+          mkdir -p "${CCACHE_DIR}"
+          chmod +x tools/mambo-ide/scripts/build_wasm_toolchain.sh
+          bash tools/mambo-ide/scripts/build_wasm_toolchain.sh
+
+      - name: Upload toolchain workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-toolchain-v1
+          path: |
+            ${{ runner.temp }}/wasm-out/llvm-arm.wasm.gz
+            ${{ runner.temp }}/wasm-out/clang-res-bundle.json.gz
+            ${{ runner.temp }}/wasm-out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish wasm-toolchain-v1 release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.WASM_RELEASE_TAG }}
+          name: Mambo Wasm Toolchain v1
+          body: |
+            Reproducible Clang + LLD unified Wasm driver compiled from authoritative upstream sources:
+            - `WebAssembly/wasi-sdk` (`wasi-sdk-29`)
+            - `YoWASP/llvm-project` (`97196c8eeb1d495fa43bb8af2fb26af5ef5b89fb`)
+          files: |
+            ${{ runner.temp }}/wasm-out/llvm-arm.wasm.gz
+            ${{ runner.temp }}/wasm-out/clang-res-bundle.json.gz
+            ${{ runner.temp }}/wasm-out/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-board-sdk:
+    name: Export Board SDK (${{ matrix.board }})
+    needs: [build-wasm-toolchain]
+    if: always() && (needs.build-wasm-toolchain.result == 'success' || needs.build-wasm-toolchain.result == 'skipped')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: robomaster_board_c
+            sample: samples/motor/dji_m3508_demo
+          - board: robomaster_board_a
+            sample: samples/motor/dji_m3508_demo
+          - board: dm_mc02
+            sample: samples/motor/dm_demo
+    steps:
+      - name: Checkout Mambo repository
+        uses: actions/checkout@v4
+        with:
+          path: mambo
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Zephyr host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git cmake ninja-build gperf ccache dfu-util \
+            device-tree-compiler wget python3-dev python3-pip \
+            python3-setuptools python3-wheel xz-utils file make \
+            gcc gcc-multilib g++-multilib libsdl2-dev libmagic1 gzip
+
+      - name: Install West
+        run: |
+          pip install --upgrade pip
+          pip install west
+
+      - name: Cache Zephyr SDK and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ~/.local/share/zephyr-sdk
+          key: ${{ runner.os }}-zephyr-sdk-${{ hashFiles('mambo/west.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-zephyr-sdk-
+
+      - name: Initialize West workspace
+        run: |
+          west init -l mambo
+          west update
+          west zephyr-export
+          pip install -r zephyr/scripts/requirements.txt
+
+      - name: Install arm-zephyr-eabi SDK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          west sdk install --install-base ~/.local/share/zephyr-sdk \
+            -t arm-zephyr-eabi \
+            --personal-access-token "$GITHUB_TOKEN"
+
+      - name: Download wasm toolchain artifact
+        if: needs.build-wasm-toolchain.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-toolchain-v1
+          path: ${{ runner.temp }}/wasm-toolchain
+
+      - name: Download wasm toolchain from release fallback
+        if: needs.build-wasm-toolchain.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "${{ runner.temp }}/wasm-toolchain"
+          gh release download "${{ env.WASM_RELEASE_TAG }}" \
+            --repo "${{ github.repository }}" \
+            --dir "${{ runner.temp }}/wasm-toolchain" \
+            --pattern "*.gz"
+
+      - name: Build board sample to generate compile database
+        run: |
+          west build -b "${{ matrix.board }}" "mambo/${{ matrix.sample }}" --pristine
+
+      - name: Export 3-tier transparent Board SDK
+        run: |
+          gzip -d -c "${{ runner.temp }}/wasm-toolchain/llvm-arm.wasm.gz" > "${{ runner.temp }}/wasm-toolchain/llvm-arm.wasm"
+          mkdir -p "${{ runner.temp }}/sdk-out/${{ matrix.board }}"
+          node mambo/tools/mambo-ide/scripts/export_board_sdk.mjs \
+            --workspace "${{ github.workspace }}" \
+            --build-dir "${{ github.workspace }}/build" \
+            --board "${{ matrix.board }}" \
+            --out "${{ runner.temp }}/sdk-out/${{ matrix.board }}" \
+            --wasm "${{ runner.temp }}/wasm-toolchain/llvm-arm.wasm" \
+            --clang-res "${{ runner.temp }}/wasm-toolchain/clang-res-bundle.json.gz"
+          tar -czf "${{ runner.temp }}/sdk-${{ matrix.board }}.tar.gz" \
+            -C "${{ runner.temp }}/sdk-out" "${{ matrix.board }}"
+          mv "${{ runner.temp }}/sdk-${{ matrix.board }}.tar.gz" \
+            "${{ runner.temp }}/sdk-out/${{ matrix.board }}/sdk-${{ matrix.board }}.tar.gz"
+
+      - name: Upload per-board SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: board-sdk-${{ matrix.board }}
+          path: ${{ runner.temp }}/sdk-out/${{ matrix.board }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-board-sdk-release:
+    name: Publish web-sdk-latest release
+    needs: [build-board-sdk]
+    if: always() && needs.build-board-sdk.result == 'success'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all board SDK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: board-sdk-*
+          path: ${{ runner.temp }}/all-sdks
+
+      - name: Collect flat release assets
+        run: |
+          mkdir -p "${{ runner.temp }}/release-assets"
+          for board in robomaster_board_c robomaster_board_a dm_mc02; do
+            src="${{ runner.temp }}/all-sdks/board-sdk-${board}"
+            cp "${src}/sdk-${board}.tar.gz" "${{ runner.temp }}/release-assets/"
+            for f in manifest.json isa-runtime.bin.gz sdk-sources.json.gz prewarmed-objs.bin.gz; do
+              if [ -f "${src}/${f}" ]; then
+                cp "${src}/${f}" "${{ runner.temp }}/release-assets/${board}-${f}"
+              fi
+            done
+          done
+          (cd "${{ runner.temp }}/release-assets" && sha256sum * > SHA256SUMS.txt)
+          ls -lh "${{ runner.temp }}/release-assets"
+
+      - name: Publish web-sdk-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.SDK_RELEASE_TAG }}
+          name: Mambo Web Board SDK (Latest)
+          body: |
+            3-tier transparent Board SDK bundles for `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02`.
+            Each compressed tier artifact is kept strictly under 25 MB for Cloudflare Pages and GitHub Pages compatibility.
+          files: ${{ runner.temp }}/release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-vsix-release:
+    name: Publish vscode-ext-latest VSIX release
+    if: github.event_name != 'workflow_dispatch' || inputs.release_vsix != false
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout Mambo repository
+        uses: actions/checkout@v4
+        with:
+          path: mambo
+
+      - name: Checkout web-serial-plotter at pinned ref
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PLOTTER_REPO }}
+          ref: ${{ env.PLOTTER_REF }}
+          path: web-serial-plotter
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build mambo-vscode extension from source
+        working-directory: mambo/tools/mambo-ide
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+
+      - name: Build serial-plotter-vscode extension from source
+        working-directory: web-serial-plotter
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:vscode-ext
+          echo "PLOTTER_EXT_DIR=$(pwd)/packages/vscode-ext" >> "${GITHUB_ENV}"
+
+      - name: Package VSIX bundles
+        run: |
+          mkdir -p "${{ runner.temp }}/vsix-out"
+          node mambo/tools/mambo-ide/scripts/package_vsix.mjs \
+            --ext-dir "${{ github.workspace }}/mambo/tools/mambo-ide/packages/vscode-ext" \
+            --license "${{ github.workspace }}/mambo/LICENSE" \
+            --out "${{ runner.temp }}/vsix-out/mambo-vscode.vsix"
+          node mambo/tools/mambo-ide/scripts/package_vsix.mjs \
+            --ext-dir "${PLOTTER_EXT_DIR}" \
+            --license "${{ github.workspace }}/web-serial-plotter/LICENSE" \
+            --out "${{ runner.temp }}/vsix-out/serial-plotter-vscode.vsix"
+          (cd "${{ runner.temp }}/vsix-out" && sha256sum *.vsix > SHA256SUMS.txt)
+          ls -lh "${{ runner.temp }}/vsix-out"
+
+      - name: Publish vscode-ext-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VSIX_RELEASE_TAG }}
+          name: Mambo VS Code Extensions (Latest VSIX)
+          body: |
+            Desktop & Web-compatible `.vsix` extension bundles built from source:
+            - `serial-plotter-vscode.vsix` (`captainkaz.serial-plotter-vscode`)
+            - `mambo-vscode.vsix` (`ttwards.mambo-vscode`, depends on `serial-plotter-vscode`)
+          files: |
+            ${{ runner.temp }}/vsix-out/*.vsix
+            ${{ runner.temp }}/vsix-out/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
