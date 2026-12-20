@@ -13,8 +13,8 @@ manifest:
   projects:
     - name: zephyr
       remote: zephyrproject-rtos
-      # Pinned to the Zephyr commit validated by the sample build matrix.
-      revision: 6085aadeb337f27ee7411fa2ecbe8cf49164e360
+      # Pinned to Zephyr v4.5.1 (validated by the sample build matrix).
+      revision: 4e66dbffab0d56bca34990519c5d1cdcc98dcf36
       import:
         # By using name-allowlist we can clone only the modules that are
         # strictly needed by the application.
