@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "llvmArm": {
+    "package": "microbit-clang-wasm",
+    "version": "21.11.0-alpha.1",
+    "upstream": "https://github.com/carlosperate/microbit-clang-wasm",
+    "files": {
+      "gen/llvm.core.wasm": {
+        "sha256": "21ae6e9371064766efadd978ddc81cb9573669072583b7d9f4fc49c1c810b7ec"
+      },
+      "gen/llvm-resources.tar": {
+        "sha256": "fc2ef6bae7758f381e894670f0fa07bf3b7fff4e4b326d91f650aa4490c469af"
+      }
+    }
+  },
+  "vscodeWeb": {
+    "channel": "stable",
+    "version": "1.151.1",
+    "commit": "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d",
+    "sha256": "dea6c1c09c46ec1223fff110a5c0a87bb154cbad8cf18a30f1ab10c01f1988d7"
+  },
+  "plotter": {
+    "repo": "CaptainKAZ/web-serial-plotter",
+    "branch": "refactor/v3",
+    "commit": "0cf09307a255f4934ad40d53141f388166aa0f16"
+  }
+}

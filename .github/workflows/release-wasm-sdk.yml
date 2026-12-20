@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       rebuild_toolchain:
-        description: 'Force rebuild llvm-arm.wasm from upstream source'
+        description: 'Force compile llvm-arm.wasm from upstream source instead of using verified prebuilt npm package'
         type: boolean
-        default: true
+        default: false
       release_vsix:
         description: 'Package and publish VSIX extension bundles'
         type: boolean
@@ -18,7 +18,7 @@ on:
     paths:
       - 'west.yml'
       - 'boards/**'
-      - 'tools/mambo-ide/scripts/build_wasm_toolchain.sh'
+      - 'tools/mambo-ide/upstream-pins.json'
       - 'tools/mambo-ide/scripts/export_board_sdk.mjs'
       - '.github/workflows/release-wasm-sdk.yml'
 
@@ -29,30 +29,41 @@ env:
   WASM_RELEASE_TAG: wasm-toolchain-v1
   SDK_RELEASE_TAG: web-sdk-latest
   VSIX_RELEASE_TAG: vscode-ext-latest
-  PLOTTER_REPO: CaptainKAZ/web-serial-plotter
-  PLOTTER_REF: 0cf09307a255f4934ad40d53141f388166aa0f16
   WASI_SDK_VERSION: '29.0'
   WASI_SDK_TAG: wasi-sdk-29
   LLVM_COMMIT: 97196c8eeb1d495fa43bb8af2fb26af5ef5b89fb
 
 jobs:
-  build-wasm-toolchain:
-    name: Build llvm-arm.wasm (WASI)
+  prepare-wasm-toolchain:
+    name: Prepare Wasm Toolchain (Upstream Prebuilt / Optional Source Build)
     runs-on: ubuntu-22.04
-    if: github.event_name != 'workflow_dispatch' || inputs.rebuild_toolchain != false
     timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch verified upstream LLVM + GDB Wasm packages (fast path)
+        if: github.event_name != 'workflow_dispatch' || inputs.rebuild_toolchain != true
+        run: |
+          node tools/mambo-ide/scripts/fetch_upstream_toolchains.mjs \
+            --pins tools/mambo-ide/upstream-pins.json \
+            --out-dir "${{ runner.temp }}/wasm-out"
+
+      - name: Install source build dependencies (manual rebuild only)
+        if: github.event_name == 'workflow_dispatch' && inputs.rebuild_toolchain == true
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build curl ca-certificates tar gzip \
             python3 clang lld g++ make xz-utils ccache
 
-      - name: Cache ccache for LLVM WASI build
+      - name: Cache ccache for LLVM WASI build (manual rebuild only)
+        if: github.event_name == 'workflow_dispatch' && inputs.rebuild_toolchain == true
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
@@ -61,7 +72,8 @@ jobs:
             wasm-llvm-ccache-${{ env.WASI_SDK_TAG }}-${{ env.LLVM_COMMIT }}-
             wasm-llvm-ccache-
 
-      - name: Build reproducible llvm-arm.wasm from upstream sources
+      - name: Build reproducible llvm-arm.wasm from upstream sources (manual rebuild only)
+        if: github.event_name == 'workflow_dispatch' && inputs.rebuild_toolchain == true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           WASI_SDK_VERSION: ${{ env.WASI_SDK_VERSION }}
@@ -95,20 +107,16 @@ jobs:
           tag_name: ${{ env.WASM_RELEASE_TAG }}
           name: Mambo Wasm Toolchain v1
           body: |
-            Reproducible Clang + LLD unified Wasm driver compiled from authoritative upstream sources:
-            - `WebAssembly/wasi-sdk` (`wasi-sdk-29`)
-            - `YoWASP/llvm-project` (`97196c8eeb1d495fa43bb8af2fb26af5ef5b89fb`)
+            Verified ARM LLVM (Clang + LLD + binutils) & GDB Wasm toolchain assets pinned in `tools/mambo-ide/upstream-pins.json`.
           files: |
-            ${{ runner.temp }}/wasm-out/llvm-arm.wasm.gz
-            ${{ runner.temp }}/wasm-out/clang-res-bundle.json.gz
-            ${{ runner.temp }}/wasm-out/SHA256SUMS.txt
+            ${{ runner.temp }}/wasm-out/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-board-sdk:
     name: Export Board SDK (${{ matrix.board }})
-    needs: [build-wasm-toolchain]
-    if: always() && (needs.build-wasm-toolchain.result == 'success' || needs.build-wasm-toolchain.result == 'skipped')
+    needs: [prepare-wasm-toolchain]
+    if: always() && needs.prepare-wasm-toolchain.result == 'success'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
@@ -177,22 +185,10 @@ jobs:
             --personal-access-token "$GITHUB_TOKEN"
 
       - name: Download wasm toolchain artifact
-        if: needs.build-wasm-toolchain.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: wasm-toolchain-v1
           path: ${{ runner.temp }}/wasm-toolchain
-
-      - name: Download wasm toolchain from release fallback
-        if: needs.build-wasm-toolchain.result == 'skipped'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "${{ runner.temp }}/wasm-toolchain"
-          gh release download "${{ env.WASM_RELEASE_TAG }}" \
-            --repo "${{ github.repository }}" \
-            --dir "${{ runner.temp }}/wasm-toolchain" \
-            --pattern "*.gz"
 
       - name: Build board sample to generate compile database
         run: |
@@ -271,11 +267,22 @@ jobs:
         with:
           path: mambo
 
+      - name: Read pinned plotter ref from upstream-pins.json
+        id: pins
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          pins = json.loads(pathlib.Path("mambo/tools/mambo-ide/upstream-pins.json").read_text(encoding="utf-8"))
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"plotter_repo={pins['plotter']['repo']}\n")
+              fh.write(f"plotter_ref={pins['plotter']['commit']}\n")
+          PY
+
       - name: Checkout web-serial-plotter at pinned ref
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.PLOTTER_REPO }}
-          ref: ${{ env.PLOTTER_REF }}
+          repository: ${{ steps.pins.outputs.plotter_repo }}
+          ref: ${{ steps.pins.outputs.plotter_ref }}
           path: web-serial-plotter
 
       - name: Setup Node.js
@@ -314,7 +321,7 @@ jobs:
           (cd "${{ runner.temp }}/vsix-out" && sha256sum *.vsix > SHA256SUMS.txt)
           ls -lh "${{ runner.temp }}/vsix-out"
 
-      - name: Publish vscode-ext-latest release
+      - name: Publish vscode-ext-latest VSIX release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.VSIX_RELEASE_TAG }}

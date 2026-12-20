@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Roll Upstream Web IDE Toolchains
+
+on:
+  schedule:
+    # Weekly Monday 02:00 UTC rolling update check
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      auto_merge:
+        description: 'Automatically merge PR when all verification gates pass'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: roll-upstream-pins
+  cancel-in-progress: false
+
+jobs:
+  roll-and-verify:
+    name: Check, Verify & Auto-Merge Upstream Pins
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: mambo
+          fetch-depth: 0
+
+      - name: Setup Node.js 24 (for JSPI GDB Wasm tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check upstream releases and recompute SHA-256 pins
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node mambo/tools/mambo-ide/scripts/check_upstream_updates.mjs \
+            --pins "${{ github.workspace }}/mambo/tools/mambo-ide/upstream-pins.json" \
+            --write \
+            --summary-out "${{ runner.temp }}/roll-summary.md"
+
+      - name: Read updated pin metadata
+        if: steps.check.outputs.has_updates == 'true'
+        id: pins
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          pins = json.loads(pathlib.Path("mambo/tools/mambo-ide/upstream-pins.json").read_text(encoding="utf-8"))
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"plotter_repo={pins['plotter']['repo']}\n")
+              fh.write(f"plotter_ref={pins['plotter']['commit']}\n")
+              fh.write(f"vscode_web_commit={pins['vscodeWeb']['commit']}\n")
+              fh.write(f"vscode_web_sha256={pins['vscodeWeb'].get('sha256', '')}\n")
+          PY
+
+      - name: Gate 1 - Supply-chain provenance & extension build
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          node mambo/tools/mambo-ide/scripts/verify_clean_provenance.mjs --repo mambo
+          cd mambo/tools/mambo-ide
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+
+      - name: Gate 2 - Fetch verified upstream LLVM + GDB Wasm & run M4/M7/LLD smoke test
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          node mambo/tools/mambo-ide/scripts/fetch_upstream_toolchains.mjs \
+            --pins "${{ github.workspace }}/mambo/tools/mambo-ide/upstream-pins.json" \
+            --out-dir "${{ runner.temp }}/assets/toolchain" \
+            --smoke-test
+
+      - name: Gate 3 - Run full unit test suite (including live GDB 17 JSPI integration test)
+        if: steps.check.outputs.has_updates == 'true'
+        working-directory: mambo/tools/mambo-ide
+        run: |
+          node --experimental-wasm-jspi --experimental-wasm-exnref --test packages/core/tests/*.test.ts
+
+      - name: Gate 4 - Build updated web-serial-plotter & dry-run full Pages bundle
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          git clone "https://github.com/${{ steps.pins.outputs.plotter_repo }}.git" web-serial-plotter
+          git -C web-serial-plotter checkout "${{ steps.pins.outputs.plotter_ref }}"
+          (cd web-serial-plotter && npm install --no-audit --no-fund && npm run build:vscode-ext)
+
+          commit="${{ steps.pins.outputs.vscode_web_commit }}"
+          expected_sha="${{ steps.pins.outputs.vscode_web_sha256 }}"
+          mkdir -p "${{ runner.temp }}/vscode-web"
+          curl -fsSL --retry 3 -o "${{ runner.temp }}/vscode-web.tar.gz" \
+            "https://update.code.visualstudio.com/commit:${commit}/web-standalone/stable"
+          if [ -n "${expected_sha}" ]; then
+            printf '%s  %s\n' "${expected_sha}" "${{ runner.temp }}/vscode-web.tar.gz" | sha256sum -c -
+          fi
+          tar -xzf "${{ runner.temp }}/vscode-web.tar.gz" -C "${{ runner.temp }}/vscode-web" --strip-components=1
+
+          node mambo/tools/mambo-ide/scripts/build_gh_pages.mjs \
+            --vscode-web-dir "${{ runner.temp }}/vscode-web" \
+            --mambo-ext-dir "${{ github.workspace }}/mambo/tools/mambo-ide/packages/vscode-ext" \
+            --plotter-ext-dir "${{ github.workspace }}/web-serial-plotter/packages/vscode-ext" \
+            --assets-dir "${{ runner.temp }}/assets" \
+            --repo-root "${{ github.workspace }}/mambo" \
+            --out-dir "${{ runner.temp }}/pages-dist"
+
+      - name: Create PR and auto-merge verified upstream roll
+        if: steps.check.outputs.has_updates == 'true'
+        working-directory: mambo
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_merge || true }}
+        run: |
+          base_branch="${{ github.ref_name }}"
+          roll_branch="chore/roll-upstream-pins-${base_branch//\//-}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${roll_branch}"
+          git add tools/mambo-ide/upstream-pins.json
+          if git diff --cached --quiet; then
+            echo "No staged changes in upstream-pins.json."
+            exit 0
+          fi
+
+          summary="$(cat "${{ runner.temp }}/roll-summary.md")"
+          git commit -m "chore(mambo-ide): roll verified upstream toolchains"
+          git push --force-with-lease origin "${roll_branch}"
+
+          pr_body="$(cat <<EOF
+          Automated upstream toolchain pin update (all verification gates PASSED):
+
+          ${summary}
+
+          ### Verified Gates
+          - Clean supply-chain provenance check
+          - Full extension build (\`@mambo/core\`, \`mambo-vscode\`, \`@mambo/cli\`)
+          - Upstream SHA-256 verification + Cortex-M4F/M7DP compile + \`ld.lld\` + \`llvm-objcopy\` + \`llvm-size\` smoke test
+          - Full unit test suite (including live \`arm-none-eabi-gdb-wasm\` JSPI test)
+          - Full \`vscode-web\` + \`web-serial-plotter\` + \`build_gh_pages.mjs\` static bundle assembly
+          EOF
+          )"
+
+          existing_pr="$(gh pr list --repo "${{ github.repository }}" --head "${roll_branch}" --base "${base_branch}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${existing_pr}" ]; then
+            gh pr edit "${existing_pr}" --repo "${{ github.repository }}" --body "${pr_body}"
+            pr_num="${existing_pr}"
+          else
+            pr_url="$(gh pr create --repo "${{ github.repository }}" --base "${base_branch}" --head "${roll_branch}" --title "chore(mambo-ide): roll verified upstream toolchains" --body "${pr_body}")"
+            pr_num="${pr_url##*/}"
+          fi
+          echo "Rolling PR #${pr_num} ready."
+
+          if [ "${AUTO_MERGE}" = "true" ]; then
+            if ! gh pr merge "${pr_num}" --repo "${{ github.repository }}" --squash --delete-branch; then
+              gh pr merge "${pr_num}" --repo "${{ github.repository }}" --auto --squash --delete-branch || true
+            fi
+            # Trigger Pages redeploy on updated base branch (GITHUB_TOKEN merges do not re-trigger push workflows)
+            gh workflow run deploy-web-ide.yml --repo "${{ github.repository }}" --ref "${base_branch}" || true
+          fi
