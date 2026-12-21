@@ -49,8 +49,8 @@ export interface Stm32PackageIndex {
 
 function buildPinList(raw: readonly (readonly [string, string])[]): readonly PackagePinSpec[] {
   return raw.map(([pos, name]) => {
-    const m = name.match(/^(P[A-K]\d{1,2})(?:_C)?$/);
-    const gpio = m ? m[1] : undefined;
+    const m = name.match(/^(P[A-K]\d{1,2})(?:_C|[-/].*)?$/i);
+    const gpio = m ? m[1].toUpperCase() : undefined;
     const kind: PackagePinKind = gpio
       ? 'gpio'
       : /^(VDD|VSS|VDDA|VSSA|VREF|VBAT|VCAP|PDR_ON|BYPASS_REG|VDD33USB|VDD50USB|VDDLDO)/.test(name)

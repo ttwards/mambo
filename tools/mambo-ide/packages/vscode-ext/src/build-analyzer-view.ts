@@ -431,6 +431,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
   <title>Mambo: Build Analyzer</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;
@@ -614,7 +615,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
     .treemap-wrap {
       position: relative;
       width: 100%;
-      height: 210px;
+      height: clamp(148px, 26vh, 230px);
       border: 1px solid var(--vscode-panel-border);
       border-radius: 5px;
       overflow: hidden;
@@ -695,7 +696,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
     input[type="text"] {
       height: 24px;
       padding: 2px 8px;
-      width: 210px;
+      width: min(210px, 42vw);
       font-size: 12px;
       background: var(--vscode-input-background);
       color: var(--vscode-input-foreground);
@@ -806,7 +807,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
         </div>
       </div>
       <div class="treemap-wrap" id="treemapWrap">
-        <svg id="treemapSvg" class="treemap-svg" viewBox="0 0 1000 260" preserveAspectRatio="none"></svg>
+        <svg id="treemapSvg" class="treemap-svg"></svg>
       </div>
     </section>
 
@@ -870,6 +871,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
         noticeBar: document.getElementById('noticeBar'),
         tmFlashBtn: document.getElementById('tmFlashBtn'),
         tmRamBtn: document.getElementById('tmRamBtn'),
+        treemapWrap: document.getElementById('treemapWrap'),
         treemapSvg: document.getElementById('treemapSvg'),
         tmTooltip: document.getElementById('tmTooltip'),
         tabSymbolsBtn: document.getElementById('tabSymbolsBtn'),
@@ -1045,6 +1047,10 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
       function renderTreemap() {
         const svgNS = 'http://www.w3.org/2000/svg';
         els.treemapSvg.textContent = '';
+        const wrapW = Math.max(240, Math.round((els.treemapWrap && els.treemapWrap.clientWidth) || 1000));
+        const wrapH = Math.max(120, Math.round((els.treemapWrap && els.treemapWrap.clientHeight) || 210));
+        els.treemapSvg.setAttribute('viewBox', '0 0 ' + wrapW + ' ' + wrapH);
+
         const rects =
           currentState && currentState.treemap
             ? currentState.treemap[treemapMode] || []
@@ -1052,16 +1058,21 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
 
         if (rects.length === 0) {
           const t = document.createElementNS(svgNS, 'text');
-          t.setAttribute('x', '500');
-          t.setAttribute('y', '134');
+          t.setAttribute('x', String(Math.round(wrapW / 2)));
+          t.setAttribute('y', String(Math.round(wrapH / 2 + 5)));
           t.setAttribute('text-anchor', 'middle');
           t.setAttribute('fill', 'currentColor');
           t.setAttribute('opacity', '0.6');
-          t.setAttribute('font-size', '14');
+          t.setAttribute('font-size', '13');
           t.textContent = '暂无模块 Treemap 数据';
           els.treemapSvg.appendChild(t);
           return;
         }
+
+        const scaleX = wrapW / 1000;
+        const scaleY = wrapH / 260;
+        const defs = document.createElementNS(svgNS, 'defs');
+        els.treemapSvg.appendChild(defs);
 
         rects.forEach((node, idx) => {
           const g = document.createElementNS(svgNS, 'g');
@@ -1070,12 +1081,18 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
           g.setAttribute('class', 'tm-node' + (isDimmed ? ' dimmed' : ''));
 
           const pad = 1.5;
-          const w = Math.max(1, node.width - pad * 2);
-          const h = Math.max(1, node.height - pad * 2);
+          const nx = node.x * scaleX;
+          const ny = node.y * scaleY;
+          const nw = node.width * scaleX;
+          const nh = node.height * scaleY;
+          const rx = nx + pad;
+          const ry = ny + pad;
+          const w = Math.max(1, nw - pad * 2);
+          const h = Math.max(1, nh - pad * 2);
 
           const rect = document.createElementNS(svgNS, 'rect');
-          rect.setAttribute('x', (node.x + pad).toFixed(1));
-          rect.setAttribute('y', (node.y + pad).toFixed(1));
+          rect.setAttribute('x', rx.toFixed(1));
+          rect.setAttribute('y', ry.toFixed(1));
           rect.setAttribute('width', w.toFixed(1));
           rect.setAttribute('height', h.toFixed(1));
           rect.setAttribute('rx', '3');
@@ -1084,25 +1101,40 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
           rect.setAttribute('stroke-width', isSelected ? '2.5' : '1');
           g.appendChild(rect);
 
-          if (w >= 72 && h >= 28) {
+          if (w >= 54 && h >= 24) {
+            const clipId = 'tm-clip-' + idx;
+            const clip = document.createElementNS(svgNS, 'clipPath');
+            clip.setAttribute('id', clipId);
+            const clipRect = document.createElementNS(svgNS, 'rect');
+            clipRect.setAttribute('x', (rx + 3).toFixed(1));
+            clipRect.setAttribute('y', (ry + 2).toFixed(1));
+            clipRect.setAttribute('width', Math.max(1, w - 6).toFixed(1));
+            clipRect.setAttribute('height', Math.max(1, h - 4).toFixed(1));
+            clip.appendChild(clipRect);
+            defs.appendChild(clip);
+
+            const txtGroup = document.createElementNS(svgNS, 'g');
+            txtGroup.setAttribute('clip-path', 'url(#' + clipId + ')');
+
             const label = document.createElementNS(svgNS, 'text');
-            label.setAttribute('x', (node.x + pad + 7).toFixed(1));
-            label.setAttribute('y', (node.y + pad + 17).toFixed(1));
+            label.setAttribute('x', (rx + 7).toFixed(1));
+            label.setAttribute('y', (ry + 17).toFixed(1));
             label.setAttribute('fill', '#ffffff');
             label.setAttribute('font-size', '12');
             label.setAttribute('font-weight', '600');
-            label.textContent = node.label.slice(0, Math.max(4, Math.floor(w / 9)));
-            g.appendChild(label);
+            label.textContent = node.label;
+            txtGroup.appendChild(label);
 
-            if (h >= 44) {
+            if (h >= 40 && w >= 66) {
               const sub = document.createElementNS(svgNS, 'text');
-              sub.setAttribute('x', (node.x + pad + 7).toFixed(1));
-              sub.setAttribute('y', (node.y + pad + 33).toFixed(1));
+              sub.setAttribute('x', (rx + 7).toFixed(1));
+              sub.setAttribute('y', (ry + 33).toFixed(1));
               sub.setAttribute('fill', 'rgba(255,255,255,0.88)');
               sub.setAttribute('font-size', '11');
               sub.textContent = fmtBytes(node.value) + ' · ' + node.percent.toFixed(1) + '%';
-              g.appendChild(sub);
+              txtGroup.appendChild(sub);
             }
+            g.appendChild(txtGroup);
           }
 
           g.addEventListener('mouseenter', (ev) => {
@@ -1115,12 +1147,12 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
               '%)' +
               (node.deltaBytes ? '  Δ ' + fmtDelta(node.deltaBytes) : '');
             els.tmTooltip.style.display = 'block';
-            els.tmTooltip.style.left = Math.min(window.innerWidth - 350, ev.clientX + 12) + 'px';
-            els.tmTooltip.style.top = Math.min(window.innerHeight - 60, ev.clientY + 12) + 'px';
+            els.tmTooltip.style.left = Math.max(8, Math.min(window.innerWidth - 350, ev.clientX + 12)) + 'px';
+            els.tmTooltip.style.top = Math.max(8, Math.min(window.innerHeight - 60, ev.clientY + 12)) + 'px';
           });
           g.addEventListener('mousemove', (ev) => {
-            els.tmTooltip.style.left = Math.min(window.innerWidth - 350, ev.clientX + 12) + 'px';
-            els.tmTooltip.style.top = Math.min(window.innerHeight - 60, ev.clientY + 12) + 'px';
+            els.tmTooltip.style.left = Math.max(8, Math.min(window.innerWidth - 350, ev.clientX + 12)) + 'px';
+            els.tmTooltip.style.top = Math.max(8, Math.min(window.innerHeight - 60, ev.clientY + 12)) + 'px';
           });
           g.addEventListener('mouseleave', () => {
             els.tmTooltip.style.display = 'none';
@@ -1132,6 +1164,22 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
           });
 
           els.treemapSvg.appendChild(g);
+        });
+      }
+
+      if (typeof ResizeObserver === 'function' && els.treemapWrap) {
+        let tmResizeRaf = 0;
+        const ro = new ResizeObserver(() => {
+          if (tmResizeRaf) cancelAnimationFrame(tmResizeRaf);
+          tmResizeRaf = requestAnimationFrame(() => {
+            tmResizeRaf = 0;
+            if (currentState) renderTreemap();
+          });
+        });
+        ro.observe(els.treemapWrap);
+      } else {
+        window.addEventListener('resize', () => {
+          if (currentState) renderTreemap();
         });
       }
 

@@ -755,8 +755,13 @@ test('7b. dts-pinout-analyzer & stm32-packages: UFBGA176/LQFP100 真实封装、
         package: 'LQFP64',
         pins: [
           ['1', 'VBAT'],
-          ['14', 'PA0'],
+          ['3', 'PC14-OSC32_IN'],
+          ['4', 'PC15-OSC32_OUT'],
+          ['5', 'PH0-OSC_IN'],
+          ['6', 'PH1-OSC_OUT'],
+          ['14', 'PA0-WKUP'],
           ['15', 'PA1'],
+          ['16', 'PC2_C'],
           ['64', 'VDD'],
         ],
       },
@@ -766,7 +771,11 @@ test('7b. dts-pinout-analyzer & stm32-packages: UFBGA176/LQFP100 真实封装、
   const g474Pkg = lookupMcuPackageFromIndex('STM32G474RET6', mockIndex);
   assert.equal(g474Pkg?.displayName, 'LQFP64');
   assert.equal(g474Pkg?.kind, 'LQFP');
-  assert.equal(g474Pkg?.gpioCount, 2);
+  assert.equal(g474Pkg?.gpioCount, 7);
+  assert.equal(g474Pkg?.pins.find((p) => p.pos === '3')?.gpio, 'PC14');
+  assert.equal(g474Pkg?.pins.find((p) => p.pos === '5')?.gpio, 'PH0');
+  assert.equal(g474Pkg?.pins.find((p) => p.pos === '14')?.gpio, 'PA0');
+  assert.equal(g474Pkg?.pins.find((p) => p.pos === '16')?.gpio, 'PC2');
 });
 
 test('7c. webusb-stlink & webhid-cmsis-dap: open() 握手失败自动回滚 releaseInterface + close()，绝不泄漏句柄', async () => {

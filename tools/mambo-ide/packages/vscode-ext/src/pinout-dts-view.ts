@@ -340,6 +340,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
   <title>Mambo: Pinout &amp; DTS Inspector</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;
@@ -436,7 +437,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
     }
     input[type="text"] {
       height: 24px;
-      width: 210px;
+      width: min(210px, 42vw);
       padding: 2px 8px;
       font-size: 12px;
       background: var(--vscode-input-background);
@@ -459,10 +460,14 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
     .main-split {
       flex: 1;
       min-height: 0;
+      overflow: hidden;
       display: grid;
-      grid-template-columns: minmax(420px, 1.15fr) minmax(340px, 0.85fr);
+      grid-template-columns: minmax(0, 1.2fr) minmax(280px, 0.8fr);
     }
     .left-pane {
+      min-width: 0;
+      min-height: 0;
+      height: 100%;
       display: flex;
       flex-direction: column;
       border-right: 1px solid var(--vscode-panel-border);
@@ -482,18 +487,17 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
     .svg-stage {
       flex: 1;
       min-height: 0;
+      min-width: 0;
       overflow: auto;
       display: flex;
-      align-items: center;
-      justify-content: center;
+      align-items: flex-start;
+      justify-content: flex-start;
       padding: 12px;
     }
     .chip-svg {
-      width: 100%;
-      height: auto;
       display: block;
-      transform-origin: center top;
-      transition: transform 0.12s ease;
+      margin: auto;
+      flex-shrink: 0;
     }
     .legend-bar {
       padding: 5px 12px;
@@ -569,12 +573,25 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       flex-shrink: 0;
     }
     .right-pane {
+      min-width: 0;
+      min-height: 0;
+      height: 100%;
       overflow-y: auto;
       padding: 10px 12px;
       background: var(--vscode-sideBar-background, var(--vscode-editor-background));
       display: flex;
       flex-direction: column;
       gap: 10px;
+    }
+    @media (max-width: 820px) {
+      .main-split {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(260px, 55%) 1fr;
+      }
+      .left-pane {
+        border-right: none;
+        border-bottom: 1px solid var(--vscode-panel-border);
+      }
     }
     .section-title {
       font-size: 11.5px;
@@ -853,11 +870,26 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         els.modePkgBtn.classList.remove('primary');
         renderDiagram();
       });
+      function applySvgZoom(svg) {
+        if (!svg) return;
+        const baseW = Number(svg.dataset.baseW) || 640;
+        const baseH = Number(svg.dataset.baseH) || 640;
+        if (zoomScale === 1) {
+          svg.style.width = '100%';
+          svg.style.height = '100%';
+          svg.style.maxWidth = '100%';
+          svg.style.maxHeight = '100%';
+        } else {
+          svg.style.maxWidth = 'none';
+          svg.style.maxHeight = 'none';
+          svg.style.width = Math.round(baseW * zoomScale) + 'px';
+          svg.style.height = Math.round(baseH * zoomScale) + 'px';
+        }
+      }
       function updateZoom(next) {
         zoomScale = Math.max(0.6, Math.min(2.4, Math.round(next * 10) / 10));
         if (els.zoomLabel) els.zoomLabel.textContent = Math.round(zoomScale * 100) + '%';
-        const svg = els.diagramStage.querySelector('svg');
-        if (svg) svg.style.transform = zoomScale === 1 ? '' : 'scale(' + zoomScale + ')';
+        applySvgZoom(els.diagramStage.querySelector('svg'));
       }
       els.zoomOutBtn.addEventListener('click', () => updateZoom(zoomScale - 0.2));
       els.zoomInBtn.addEventListener('click', () => updateZoom(zoomScale + 0.2));
@@ -985,7 +1017,9 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         const totalW = marginLeft + gridW + marginRight;
         const totalH = marginTop + gridH + marginBottom;
         svg.setAttribute('viewBox', '0 0 ' + totalW + ' ' + totalH);
-        svg.style.maxWidth = Math.max(560, totalW) + 'px';
+        svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+        svg.dataset.baseW = String(totalW);
+        svg.dataset.baseH = String(totalH);
 
         // 顶部芯片丝印信息
         const titleTxt = document.createElementNS(svgNS, 'text');
@@ -1139,7 +1173,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           label.setAttribute('font-weight', isAssigned || isConflict ? '700' : '500');
           label.setAttribute('opacity', isAssigned || isConflict ? '1' : ball.kind === 'gpio' ? '0.72' : '0.6');
           const shortName = ball.kind === 'gpio'
-            ? ball.name
+            ? (ball.gpio || ball.name)
             : ball.name.replace(/^VSS.*/, 'GND').replace(/^VDDA/, 'VDDA').replace(/^VDD.*/, 'VDD').slice(0, 5);
           label.textContent = shortName;
           g.appendChild(label);
@@ -1190,7 +1224,9 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         const totalW = bodySide + padX * 2;
         const totalH = bodySide + padY * 2;
         svg.setAttribute('viewBox', '0 0 ' + totalW + ' ' + totalH);
-        svg.style.maxWidth = Math.max(660, totalW) + 'px';
+        svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+        svg.dataset.baseW = String(totalW);
+        svg.dataset.baseH = String(totalH);
 
         const bodyX = padX;
         const bodyY = padY;
@@ -1361,9 +1397,10 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           text.setAttribute('opacity', isAssigned || isConflict ? '1' : '0.62');
           text.setAttribute('font-size', '9.5');
           text.setAttribute('font-weight', isSelected || isConflict || isAssigned ? '700' : '400');
+          const pinLabel = pinSpec.gpio || pinSpec.name;
           const shortLbl = isAssigned
-            ? '#' + pinSpec.pos + ' ' + pinSpec.name + ' ' + (isConflict ? '⚠冲突' : assigned[0].peripheral + (assigned[0].signal ? ':' + assigned[0].signal : ''))
-            : '#' + pinSpec.pos + ' ' + pinSpec.name;
+            ? '#' + pinSpec.pos + ' ' + pinLabel + ' ' + (isConflict ? '⚠冲突' : assigned[0].peripheral + (assigned[0].signal ? ':' + assigned[0].signal : ''))
+            : '#' + pinSpec.pos + ' ' + pinLabel;
           text.textContent = shortLbl.slice(0, side === 1 || side === 3 ? 16 : 24);
           g.appendChild(text);
 
@@ -1468,7 +1505,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           const svg = pkgSpec.kind === 'BGA'
             ? renderBgaSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter)
             : renderLqfpSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter);
-          if (zoomScale !== 1) svg.style.transform = 'scale(' + zoomScale + ')';
+          applySvgZoom(svg);
           els.diagramStage.appendChild(svg);
           return;
         }

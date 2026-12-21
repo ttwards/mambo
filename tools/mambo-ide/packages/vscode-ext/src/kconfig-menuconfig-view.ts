@@ -367,6 +367,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
   <title>Mambo: Kconfig Menuconfig</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;
@@ -437,7 +438,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
       border-color: var(--vscode-focusBorder, #007acc);
     }
     #searchInput {
-      width: 260px;
+      width: min(260px, 46vw);
       font-family: var(--mambo-mono-font);
     }
     .toggle-label {
@@ -482,14 +483,27 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
     .workspace {
       flex: 1;
       min-height: 0;
+      overflow: hidden;
       display: grid;
-      grid-template-columns: 230px 1fr;
+      grid-template-columns: minmax(170px, 230px) minmax(0, 1fr);
     }
     .cat-sidebar {
+      min-width: 0;
+      min-height: 0;
       border-right: 1px solid var(--vscode-panel-border);
       background: var(--vscode-sideBar-background, var(--vscode-editor-background));
       overflow-y: auto;
       padding: 8px;
+    }
+    @media (max-width: 680px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(120px, 32%) 1fr;
+      }
+      .cat-sidebar {
+        border-right: none;
+        border-bottom: 1px solid var(--vscode-panel-border);
+      }
     }
     .cat-title {
       font-size: 10.5px;
@@ -534,6 +548,8 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
       font-weight: 700;
     }
     .symbols-pane {
+      min-width: 0;
+      min-height: 0;
       overflow-y: auto;
       padding: 10px 14px;
       display: flex;

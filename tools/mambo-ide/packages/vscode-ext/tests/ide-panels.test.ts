@@ -132,6 +132,9 @@ const mockVscode = {
     file: (fsPath: string) => makeUri(`file://${fsPath.startsWith('/') ? '' : '/'}${fsPath}`),
     parse: (raw: string) => makeUri(raw),
   },
+  extensions: {
+    getExtension: () => undefined,
+  },
   workspace: {
     fs: {
       async writeFile(uri: MockUri, content: Uint8Array): Promise<void> {
@@ -226,6 +229,9 @@ const crashMod = loadBundledModule<typeof import('../src/crash-inspector-view.ts
 const consoleMod = loadBundledModule<typeof import('../src/target-console-view.ts')>(
   'packages/vscode-ext/src/target-console-view.ts'
 );
+const arbiterMod = loadBundledModule<typeof import('../src/hardware-arbiter.ts')>(
+  'packages/vscode-ext/src/hardware-arbiter.ts'
+);
 
 function assertStrictWebviewHtmlSecurity(html: string, panelName: string): void {
   const cspMatch = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html);
@@ -256,6 +262,14 @@ function assertStrictWebviewHtmlSecurity(html: string, panelName: string): void 
   assert.ok(
     html.includes('var(--vscode-'),
     `${panelName}: 必须使用 VS Code 原生主题 CSS 变量`
+  );
+  assert.ok(
+    /html\s*\{[^}]*height:\s*100%/.test(html),
+    `${panelName}: 必须显式设置 html { height: 100%; } 防止 body 高度退化导致分栏溢出视口`
+  );
+  assert.ok(
+    !html.includes('preserveAspectRatio="none"'),
+    `${panelName}: 禁止使用 preserveAspectRatio="none" 导致 SVG 文字非等比拉伸撕扯`
   );
 }
 
@@ -1034,4 +1048,54 @@ test('Live Watch ring wraps chronologically and preserves spikes', async () => {
   assert.deepEqual(rows[0], [904, 0]);
   assert.ok(capture.trend().includes(99));
   assert.ok(capture.trend().length <= 64);
+});
+
+test('HardwareArbiter.flashAtomic 烧录期间必须实时触发探针占用/释放生命周期回调（含异常回滚）', async () => {
+  const events: Array<{ flashing: boolean; runner: string }> = [];
+  let shouldThrow = false;
+  const arbiter = new arbiterMod.HardwareArbiter(() => ({
+    flashFirmware: async (opts) => {
+      assert.equal(events.length > 0 && events[events.length - 1].flashing, true, '烧录执行时必须已进入 flashing 占用态');
+      if (shouldThrow) throw new Error('transfer error');
+      return {
+        success: true,
+        runner: opts.runner,
+        board: opts.board,
+        bytesWritten: 1024,
+        verified: true,
+        resetIssued: true,
+        durationMs: 10,
+        message: 'ok',
+      };
+    },
+  }));
+  arbiter.setFlashLifecycleListener((flashing, runner) => {
+    events.push({ flashing, runner });
+  });
+
+  const okRes = await arbiter.flashAtomic({
+    board: 'robomaster_board_c',
+    runner: 'stlink',
+    initiator: 'user',
+    powerDisconnectedConfirmed: true,
+  });
+  assert.equal(okRes.success, true);
+  assert.deepEqual(events, [
+    { flashing: true, runner: 'stlink' },
+    { flashing: false, runner: 'stlink' },
+  ]);
+
+  events.length = 0;
+  shouldThrow = true;
+  const errRes = await arbiter.flashAtomic({
+    board: 'dm_mc02',
+    runner: 'cmsis-dap',
+    initiator: 'user',
+    powerDisconnectedConfirmed: true,
+  });
+  assert.equal(errRes.success, false);
+  assert.deepEqual(events, [
+    { flashing: true, runner: 'cmsis-dap' },
+    { flashing: false, runner: 'cmsis-dap' },
+  ]);
 });

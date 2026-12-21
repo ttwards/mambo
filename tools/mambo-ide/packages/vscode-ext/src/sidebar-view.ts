@@ -196,31 +196,74 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       color: var(--vscode-descriptionForeground, var(--vscode-foreground));
       margin: 0 0 6px 0;
     }
-    .probe-bar {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding: 7px 8px;
-      margin-bottom: 10px;
-      border-radius: 4px;
-      border: 1px solid var(--vscode-panel-border);
-      background: var(--vscode-editorWidget-background, var(--vscode-sideBarSectionHeader-background, transparent));
-    }
-    .probe-bar.busy {
-      border-color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
-    }
-    .probe-bar-head {
+    .probe-strip {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 6px;
+      margin-top: 8px;
+      padding-top: 7px;
+      border-top: 1px dashed var(--vscode-panel-border);
       font-size: 11px;
+      color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+    }
+    .probe-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .probe-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--vscode-charts-green, #4ec9b0);
+      opacity: 0.72;
+    }
+    .probe-strip.busy .probe-dot {
+      background: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
+      opacity: 1;
+      animation: probePulse 1.4s ease-in-out infinite;
+    }
+    @keyframes probePulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .probe-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 11px;
+    }
+    .probe-strip.busy .probe-text {
+      color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
       font-weight: 600;
     }
-    .probe-bar-actions {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 5px;
+    .probe-inline-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    button.link-chip {
+      padding: 2px 6px;
+      font-size: 10.5px;
+      font-weight: 500;
+      line-height: 1.3;
+      border-radius: 3px;
+      border: 1px solid var(--vscode-panel-border);
+      background: transparent;
+      color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+    }
+    button.link-chip:hover {
+      background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+      color: var(--vscode-foreground);
+    }
+    .probe-strip.busy button.link-chip.release-btn {
+      border-color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
+      color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
     }
     .btn-grid {
       display: grid;
@@ -392,20 +435,21 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
 
   <div class="section">
     <div class="group-label">调试与实时观测</div>
-    <div class="probe-bar" id="probeBar">
-      <div class="probe-bar-head">
-        <span id="probeHolderText">硬件探针: 空闲</span>
-      </div>
-      <div class="probe-bar-actions">
-        <button class="mini-btn" data-action="selectProbe" title="在多台已连接的 ST-Link / CMSIS-DAP 探针间指定当前目标">切换探针</button>
-        <button class="mini-btn" data-action="releaseUsb" title="停止调试/追踪并彻底释放 ST-Link / CMSIS-DAP 所有跨线程 USB/HID 句柄">释放 USB 探针</button>
-      </div>
-    </div>
     <div class="btn-grid">
       <button data-action="debug" title="启动 Web GDB 硬件调试 (F5)；进入 Run &amp; Debug 窗口后可使用 SVD 外设、Live Watch 与 Hex Memory">Debug (F5)</button>
       <button data-action="openPlotter" title="打开 ARES RTT 示波器与 Stream 终端">RTT Plotter</button>
       <button data-action="openPerfettoTrace" title="打开 Perfetto 实时追踪面板，采集 Cortex-M 线程调度、热点与变量曲线">Perfetto Trace</button>
       <button data-action="openCrashInspector" title="可视化解析 Cortex-M HardFault / BusFault 寄存器与调用栈（不自动抢占探针，支持离线 JSON 导入）">Crash Inspector</button>
+    </div>
+    <div class="probe-strip" id="probeBar">
+      <div class="probe-status">
+        <span class="probe-dot" aria-hidden="true"></span>
+        <span class="probe-text" id="probeHolderText">探针空闲</span>
+      </div>
+      <div class="probe-inline-actions">
+        <button class="link-chip" data-action="selectProbe" title="在多台已连接的 ST-Link / CMSIS-DAP 探针间指定当前目标">切换</button>
+        <button class="link-chip release-btn" data-action="releaseUsb" title="停止调试/追踪并彻底释放 ST-Link / CMSIS-DAP 所有跨线程 USB/HID 句柄">释放</button>
+      </div>
     </div>
   </div>
 
@@ -476,7 +520,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     <div class="status-panel">
       <div class="badge" id="statusBadge">Workspace: - | Dirty: 0</div>
       <div class="badge badge-sub" id="probePwaBadge">
-        <span id="probePwaText">探针: 自动 | 离线 PWA: 在线</span><span id="sdkOverrideBadge" class="badge-accent" hidden></span>
+        <span id="probePwaText">离线 PWA: 在线</span><span id="sdkOverrideBadge" class="badge-accent" hidden></span>
       </div>
     </div>
     <p class="motto">You launch a thousand Chromium instances every day &mdash; how about you make sure this is one of them?</p>
@@ -607,19 +651,29 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       const probeLabel =
         typeof st.activeProbeLabel === 'string' && st.activeProbeLabel.trim()
           ? st.activeProbeLabel.trim()
-          : '自动';
+          : '';
       const holder =
         typeof st.probeHolder === 'string' && st.probeHolder.trim()
           ? st.probeHolder.trim()
           : '空闲';
+      const isBusy = Boolean(st.probeBusy);
       if (els.probeHolderText) {
-        els.probeHolderText.textContent = '硬件探针 (' + probeLabel + '): ' + holder;
+        let displayText = holder;
+        if (!isBusy) {
+          displayText = holder === '已释放' ? '探针已释放' : '探针空闲';
+          if (probeLabel && probeLabel !== '自动' && probeLabel !== '自动选择') {
+            displayText += ' · ' + probeLabel;
+          }
+        }
+        els.probeHolderText.textContent = displayText;
+        els.probeHolderText.title =
+          '硬件探针 (' + (probeLabel || '自动') + '): ' + holder;
       }
       if (els.probeBar) {
-        els.probeBar.classList.toggle('busy', Boolean(st.probeBusy));
+        els.probeBar.classList.toggle('busy', isBusy);
       }
       const pwaStatus = st.offlineReady ? '已就绪' : '在线';
-      els.probePwaText.textContent = '探针: ' + probeLabel + ' | 离线 PWA: ' + pwaStatus;
+      els.probePwaText.textContent = '离线 PWA: ' + pwaStatus;
       const overrideCount =
         typeof st.sdkOverrideCount === 'number' && Number.isFinite(st.sdkOverrideCount) && st.sdkOverrideCount > 0
           ? Math.floor(st.sdkOverrideCount)
