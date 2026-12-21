@@ -6,7 +6,7 @@
 
 ## 1. 三端接入方式
 
-同一套 6 大域 35 个 MCP 工具通过 `MamboMcpRouter` 同时暴露到三个通道，共享统一的 Level 0/1/2 物理安全门禁：
+同一套 6 大域 37 个 MCP 工具通过 `MamboMcpRouter` 同时暴露到三个通道，共享统一的 Level 0/1/2 物理安全门禁：
 
 | 通道 | 传输机制 | 适用场景 | 关键入口 |
 | :--- | :--- | :--- | :--- |
@@ -46,14 +46,14 @@
 - 多标签页同时在线时，会话路由优先级为：显式 `sessionId` > `usbAuthorized === true`（优先 `focused`）> `focused === true` > 最新活跃会话。
 - 资源端点：`mambo://skills/mambo` 提供本仓库 `skills/mambo/SKILL.md` 契约文本。
 
-## 2. 6 大域 35 个 MCP 工具速查表
+## 2. 6 大域 37 个 MCP 工具速查表
 
 安全门禁定义（`HardwareArbiter.enforceSafetyGate` / `enforceHardwareWriteGate`）：
-- **Level 0（免确认只读/工作区）**：文件读写、编辑器与 LSP 符号查询、构建与内存占用分析、Kconfig 热编辑、DeviceTree 引脚复用与冲突审查、多探针列表/切换/别名管理、硬件状态与 ELF 符号查询、Live Watch 只读监视/采样、示波器只读统计/会话控制、故障寄存器与调用栈解码、非停核实时追踪采集、pre-commit 检查、可复现现场包导出/解析。
+- **Level 0（免确认只读/工作区）**：文件读写、编辑器与 LSP 符号查询、构建与内存占用分析、Kconfig 热编辑、DeviceTree 引脚复用与冲突审查、多探针列表/切换/别名管理、硬件状态与 ELF 符号查询、Live Watch 只读监视/采样/CSV 导出、Web GDB 只读检视（`status`、`bt`、`info`、`disassemble`、`x/`、`p`）、示波器只读统计/会话控制、故障寄存器与调用栈解码、非停核实时追踪采集与 PerfettoSQL 查询、pre-commit 检查、可复现现场包导出/解析。
 - **Level 1（需硬件授权与断电确认）**：`hajimi_west_flash` 与用户侧 `west flash` / `Build & Flash`（`HardwareArbiter.flashAtomic` 会在擦写复位前弹出原生模态断电确认框，要求确认已断开 24V 动力电或架空车轮；Agent 侧默认 `prompt` 模式每次弹窗确认，仅在用户显式选择 `session_trust` 后才在同一会话内自动放行）。
-- **Level 2（强物理安全门禁）**：`hajimi_hw_control`、`hajimi_swd_access_symbol`（`mode: "write"`）、`hajimi_target_io`（`action: "write"`）、`hajimi_live_watch`（`action: "write"`）。无论是否启用 `session_trust`，均强制弹窗并要求确认电机/XT30 动力电源已断开或已落实物理防护。在 UI 侧，CMSIS-SVD 外设寄存器写回、Hex Memory 内存写入与 Live Watch 在线改写同样经由 `enforceHardwareWriteGate` 强制触发 Level 2 模态确认。
+- **Level 2（强物理安全门禁）**：`hajimi_hw_control`、`hajimi_swd_access_symbol`（`mode: "write"`）、`hajimi_target_io`（`action: "write"`）、`hajimi_live_watch`（`action: "write"`）、`hajimi_debug_session`（`start`/`stop` 或断点/单步/续行/改寄存器/写内存/复位等非只读 GDB 命令）。无论是否启用 `session_trust`，均强制弹窗并要求确认电机/XT30 动力电源已断开或已落实物理防护。在 UI 侧，CMSIS-SVD 外设寄存器写回、Hex Memory 内存写入与 Live Watch 在线改写同样经由 `enforceHardwareWriteGate` 强制触发 Level 2 模态确认。
 
-6 大域分布：`fs`（8）+ `editor`（4）+ `build`（5）+ `hw`（9）+ `plotter`（4）+ `workflow`（5）= **35 个工具**。
+6 大域分布：`fs`（8）+ `editor`（4）+ `build`（5）+ `hw`（10）+ `plotter`（4）+ `workflow`（6）= **37 个工具**。
 
 | # | 域 | 工具名 | 功能与核心参数 / 返回要点 | 门禁级别 |
 | :-: | :--- | :--- | :--- | :---: |
@@ -81,19 +81,21 @@
 | 22 | `hw` | `hajimi_swd_access_symbol` | SWD 读写目标 SRAM 符号（`mode: "read"\|"write"`, `address`, `size`, `type?`, `value?`, `powerDisconnectedConfirmed?`） | read: L0 / **write: L2** |
 | 23 | `hw` | `hajimi_target_io` | 读写目标板 UART/RTT 控制台 IO（`action: "read"\|"write"`, `payload?`, `powerDisconnectedConfirmed?`） | read: L0 / **write: L2** |
 | 24 | `hw` | `hajimi_dts_pinout` | 查询目标板 DeviceTree 引脚复用映射、DMA 分配与冲突检测结果，返回 `dtsPath`、`healthScore`、`healthGrade`、`conflicts` 及可选 `peripherals`/`pins`/`dmas`（`board?`, `category?`, `conflictsOnly?`） | Level 0 |
-| 25 | `hw` | `hajimi_live_watch` | 非停核 SWD Live Watch 实时监视变量：列表/增删/采样（只读）或在线改写目标 SRAM 变量值（`action: "list"\|"add"\|"remove"\|"sample"\|"write"` [必填], `expression?`, `type?: "u8"\|"i8"\|"u16"\|"i16"\|"u32"\|"i32"\|"f32"\|"f64"\|"bool"\|"hex32"`, `value?`, `runner?: "stlink"\|"cmsis-dap"`, `board?`, `powerDisconnectedConfirmed?`） | read (`list`/`add`/`remove`/`sample`): L0 / **`write`: L2** |
+| 25 | `hw` | `hajimi_live_watch` | 非停核 SWD Live Watch 实时监视变量：列表/增删/采样/直接导出 CSV 波形（只读）或在线改写目标 SRAM 变量值（`action: "list"\|"add"\|"remove"\|"sample"\|"export_csv"\|"write"` [必填], `expression?`, `type?`, `value?`, `sampleCount?`, `maxRows?=2000`, `runner?`, `board?`, `powerDisconnectedConfirmed?`） | `list`/`add`/`remove`/`sample`/`export_csv`: L0 / **`write`: L2** |
 | 26 | `hw` | `hajimi_probe_manage` | 枚举、切换或别名标记已授权的 ST-Link / CMSIS-DAP 调试探针，按 `(kind, vendorId, productId, serialNumber)` 稳定 ID 记忆首选序列号（`action: "list"\|"select"\|"alias"` [必填], `kind?: "stlink"\|"cmsis-dap"`, `probeId?`, `alias?`） | Level 0 |
-| 27 | `plotter` | `hajimi_plotter_session` | 代理 `captainkaz.serial-plotter-vscode` 会话控制（`action: "open"\|"status"\|"suspend"\|"resume"`, `mode?: "rtt"\|"serial"\|"swd"`, `board?`, `baudRate?`） | Level 0 |
-| 28 | `plotter` | `hajimi_plotter_configure_math_views` | 配置示波器虚拟数学轴与波形视图（`config`） | Level 0 |
-| 29 | `plotter` | `hajimi_plotter_get_channel_stats` | 读取通道统计指标：均值、极值、RMS、抖动等（`channels?`） | Level 0 |
-| 30 | `plotter` | `hajimi_plotter_get_fft_report` | 读取指定通道双时基 FFT 频谱报告（`channel`, `options?`） | Level 0 |
-| 31 | `workflow` | `hajimi_diagnose_fault` | 读取并解码 Cortex-M Fault 寄存器（`CFSR`/`HFSR`/`DFSR`/`AFSR`/`MMFAR`/`BFAR`/`ICSR`），结合 Crash Inspector 按 ARMv7-M 压栈规约解出 MSP/PSP/FPU 异常帧与 ELF/Thumb-2 `BL`/`BLX` 多帧调用栈 Backtrace，输出根因诊断建议 | Level 0 |
-| 32 | `workflow` | `hajimi_trace_capture` | 非停核采集 Cortex-M 实时追踪并注入 Perfetto UI，返回结构化诊断摘要（`app` [必填], `mode?: "swd-kernel"\|"mambo-ring"\|"sysview-rtt"`, `durationMs?=3000` [500–30000], `watchSymbols?`） | Level 0 |
-| 33 | `workflow` | `hajimi_run_precommit` | 运行内置静态规范检查：SPDX 头、LF 换行、行尾空白（`allFiles?`） | Level 0 |
-| 34 | `workflow` | `hajimi_git_create_pr` | 基于本地 SecretStorage PAT（或桌面端 VS Code 原生 GitHub OAuth）直调 GitHub REST API 执行 Fork -> Tree -> Commit -> Ref -> PR（`title`, `repo?`, `base?`, `branch?`, `body?`） | Level 0 |
-| 35 | `workflow` | `hajimi_repro_bundle` | 导出或校验解析一键可复现现场分享包（`schemaVersion: 1`，含 Unified Diff、板卡/App/构建参数、可选 Trace/Plotter/Crash 快照及 FIPS 180-4 SHA-256 校验；`<= 6 KB` 生成 `?repro=` 短链，超限输出 `.mambo-repro.json`）（`action: "export"\|"inspect"` [必填], `title?`, `notes?`, `includeTrace?`, `bundleJson?`） | Level 0 |
+| 27 | `hw` | `hajimi_debug_session` | 控制内置 `arm-none-eabi-gdb` Wasm 调试会话并直接执行 GDB 控制台/MI 命令（`action: "status"\|"start"\|"stop"\|"exec"` [必填], `command?`, `commands?`, `app?`, `board?`, `runner?`, `request?: "launch"\|"attach"`, `buildBeforeDebug?`, `flashBeforeDebug?`, `runToEntryPoint?`, `timeoutMs?`, `powerDisconnectedConfirmed?`）；支持 `disassemble /m main`、`x/16i $pc`、`bt full`、`info locals/threads` 等只读命令及完整断点/单步控制 | `status`/只读 GDB: L0 / **`start`/`stop`/控制写命令: L2** |
+| 28 | `plotter` | `hajimi_plotter_session` | 代理 `captainkaz.serial-plotter-vscode` 会话控制（`action: "open"\|"status"\|"suspend"\|"resume"`, `mode?: "rtt"\|"serial"\|"swd"`, `board?`, `baudRate?`） | Level 0 |
+| 29 | `plotter` | `hajimi_plotter_configure_math_views` | 配置示波器虚拟数学轴与波形视图（`config`） | Level 0 |
+| 30 | `plotter` | `hajimi_plotter_get_channel_stats` | 读取通道统计指标：均值、极值、RMS、抖动等（`channels?`） | Level 0 |
+| 31 | `plotter` | `hajimi_plotter_get_fft_report` | 读取指定通道双时基 FFT 频谱报告（`channel`, `options?`） | Level 0 |
+| 32 | `workflow` | `hajimi_diagnose_fault` | 读取并解码 Cortex-M Fault 寄存器（`CFSR`/`HFSR`/`DFSR`/`AFSR`/`MMFAR`/`BFAR`/`ICSR`），结合 Crash Inspector 按 ARMv7-M 压栈规约解出 MSP/PSP/FPU 异常帧与 ELF/Thumb-2 `BL`/`BLX` 多帧调用栈 Backtrace，输出根因诊断建议 | Level 0 |
+| 33 | `workflow` | `hajimi_trace_capture` | 非停核采集 Cortex-M 实时追踪并注入 Perfetto UI，返回结构化诊断摘要（`app` [必填], `mode?: "swd-kernel"\|"mambo-ring"\|"sysview-rtt"`, `durationMs?=3000` [500–30000], `watchSymbols?`） | Level 0 |
+| 34 | `workflow` | `hajimi_trace_query` | 对当前会话最新 `.pftrace`（含 Mode A/B/C 录制、导入的 `.pftrace`/`.SVDat` 与叠加的 ARES Plotter CSV 波形）执行只读 PerfettoSQL 查询，内置 `slice`/`sched_slice`/`counter`/`thread`/`track`/`flow`/`irq`/`hotspot` 8 张表（`sql` [必填], `maxRows?=200` [上限 1000]） | Level 0 |
+| 35 | `workflow` | `hajimi_run_precommit` | 运行内置静态规范检查：SPDX 头、LF 换行、行尾空白（`allFiles?`） | Level 0 |
+| 36 | `workflow` | `hajimi_git_create_pr` | 基于本地 SecretStorage PAT（或桌面端 VS Code 原生 GitHub OAuth）直调 GitHub REST API 执行 Fork -> Tree -> Commit -> Ref -> PR（`title`, `repo?`, `base?`, `branch?`, `body?`） | Level 0 |
+| 37 | `workflow` | `hajimi_repro_bundle` | 导出或校验解析一键可复现现场分享包（`schemaVersion: 1`，含 Unified Diff、板卡/App/构建参数、可选 Trace/Plotter/Crash 快照及 FIPS 180-4 SHA-256 校验；`<= 6 KB` 生成 `?repro=` 短链，超限输出 `.mambo-repro.json`）（`action: "export"\|"inspect"` [必填], `title?`, `notes?`, `includeTrace?`, `bundleJson?`） | Level 0 |
 
-> 注：在工具目录元数据中，`hajimi_swd_access_symbol`、`hajimi_target_io`、`hajimi_live_watch` 均以最高潜在风险标记 `safetyLevel: 2`；在 `MamboMcpRouter.invokeTool` 运行时，只读分支（`read` / `list` / `add` / `remove` / `sample`）按 Level 0 放行，写分支（`write`）一律强制触发 Level 2 物理安全确认门禁。
+> 注：在工具目录元数据中，`hajimi_swd_access_symbol`、`hajimi_target_io`、`hajimi_live_watch`、`hajimi_debug_session` 均以最高潜在风险标记 `safetyLevel: 2`；在 `MamboMcpRouter.invokeTool` 运行时，只读分支（`read` / `list` / `add` / `remove` / `sample` / `export_csv` / `status` / 只读 GDB 命令）按 Level 0 放行，写/控制分支一律强制触发 Level 2 物理安全确认门禁。
 
 ## 3. Web Shell 与原生 ARM `binutils` 诊断范式
 

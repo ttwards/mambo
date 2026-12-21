@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Pages Redirect to HAJIMI Web IDE
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - ".github/workflows/pages-redirect.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-redirect
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate redirect site
+        run: |
+          mkdir -p _site
+          cat <<'EOF' > _site/index.html
+          <!DOCTYPE html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>Redirecting to HAJIMI Web IDE...</title>
+            <link rel="canonical" href="https://captainkaz.github.io/hajimi/" />
+            <meta http-equiv="refresh" content="0; url=https://captainkaz.github.io/hajimi/" />
+            <meta name="description" content="Mambo Web IDE has moved to HAJIMI Web IDE (https://captainkaz.github.io/hajimi/). AI agent guide: https://captainkaz.github.io/hajimi/ai-connect.txt" />
+            <link rel="alternate" type="text/plain" title="AI Agent Connection Guide" href="https://captainkaz.github.io/hajimi/ai-connect.txt" />
+            <script>
+              (function () {
+                var targetBase = "https://captainkaz.github.io/hajimi/";
+                var pathname = window.location.pathname || "/";
+                var subPath = pathname.replace(/^\/[^/]+\/?/, "");
+                var dest = targetBase + subPath + (window.location.search || "") + (window.location.hash || "");
+                window.location.replace(dest);
+              })();
+            </script>
+            <style>
+              body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #12161c; color: #e2e8f0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+              main { max-width: 560px; padding: 24px; line-height: 1.65; }
+              a { color: #58d5ff; }
+              code { background: #1e293b; padding: 2px 6px; border-radius: 4px; }
+            </style>
+          </head>
+          <body>
+            <main>
+              <h1>Mambo Web IDE 已迁移至 HAJIMI Web IDE</h1>
+              <p>正在自动跳转到 <a href="https://captainkaz.github.io/hajimi/">https://captainkaz.github.io/hajimi/</a> ...</p>
+              <p>AI Agent 接入文档：<a href="https://captainkaz.github.io/hajimi/ai-connect.txt">ai-connect.txt</a> / <a href="https://captainkaz.github.io/hajimi/llms.txt">llms.txt</a></p>
+              <p>本地 stdio MCP 桥接：<code>npx @hajimi/cli mcp --host 127.0.0.1 --port 17890</code></p>
+            </main>
+          </body>
+          </html>
+          EOF
+          cp _site/index.html _site/404.html
+          touch _site/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
