@@ -27,6 +27,7 @@ export const LEGACY_SIDEBAR_ACTIONS = [
 ] as const;
 
 export const EXTRA_SIDEBAR_ACTIONS = [
+  'motorBench',
   'openBuildAnalyzer',
   'openPinoutInspector',
   'openMenuconfig',
@@ -387,6 +388,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       <button class="primary" data-action="buildAndFlash">Build &amp; Flash</button>
       <button data-action="build">West Build</button>
       <button data-action="flash">West Flash</button>
+      <button data-action="motorBench" title="编译台架固件，或确认后烧录、测量探针与 CAN 反馈">台架自动化测试</button>
     </div>
   </div>
 
