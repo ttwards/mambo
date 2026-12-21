@@ -44,6 +44,15 @@
 		angle-offset = "0";
 	};
 
+	continuous: continuous {
+		compatible = "ares,steerwheel";
+		steer-motor = <&steer_motor>;
+		wheel-motor = <&steer_drive_motor>;
+		wheel-radius = "0.1";
+		angle-offset = "0";
+		multi_turn;
+	};
+
 	calibrated: calibrated {
 		compatible = "ares,steerwheel";
 		steer-motor = <&steer_motor>;
