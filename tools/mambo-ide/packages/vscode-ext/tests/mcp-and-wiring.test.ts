@@ -583,7 +583,7 @@ test('1. 三处 MCP 工具清单 (MAMBO_MCP_TOOLS / MAMBO_CLI_TOOLS / package.js
 
 // ==================== 测试 2：package.json 全部命令/视图在 extension.ts 注册 ====================
 
-test('2. package.json 声明的全部 38 个命令与 3 个视图均在 extension.ts 源码中存在注册', () => {
+test('2. package.json 声明的全部命令与 5 个视图均在 extension.ts 源码中存在注册', () => {
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as {
     contributes: {
       commands: Array<{ command: string }>;
@@ -601,8 +601,8 @@ test('2. package.json 声明的全部 38 个命令与 3 个视图均在 extensio
   const allViewIds = Object.values(pkg.contributes.views).flatMap((list) => list.map((v) => v.id));
   assert.deepEqual(
     allViewIds.sort(),
-    ['mambo.liveWatch', 'mambo.peripherals', 'mambo.sidebar'],
-    'package.json 应声明全部 3 个核心视图'
+    ['mambo.hexMemory', 'mambo.liveWatch', 'mambo.peripherals', 'mambo.registers', 'mambo.rtosThreads', 'mambo.sidebar'],
+    'package.json 应声明全部 6 个核心视图'
   );
   assert.ok(
     src.includes('registerWebviewViewProvider(MamboSidebarViewProvider.viewType'),
@@ -611,6 +611,18 @@ test('2. package.json 声明的全部 38 个命令与 3 个视图均在 extensio
   assert.ok(
     src.includes('registerWebviewViewProvider(MamboLiveWatchViewProvider.viewType'),
     'extension.ts 必须注册 mambo.liveWatch 视图'
+  );
+  assert.ok(
+    src.includes('registerWebviewViewProvider(MamboHexMemoryPanel.viewType'),
+    'extension.ts 必须注册下边栏 mambo.hexMemory 视图'
+  );
+  assert.ok(
+    src.includes('registerWebviewViewProvider(MamboRtosThreadsViewProvider.viewType'),
+    'extension.ts 必须注册下边栏 mambo.rtosThreads 视图'
+  );
+  assert.ok(
+    src.includes('registerWebviewViewProvider(MamboRegistersViewProvider.viewType'),
+    'extension.ts 必须注册侧边栏 mambo.registers 视图'
   );
   assert.ok(
     src.includes('createTreeView(SvdPeripheralViewProvider.viewType'),

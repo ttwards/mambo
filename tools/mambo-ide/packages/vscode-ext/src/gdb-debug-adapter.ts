@@ -13,11 +13,13 @@ import {
   type MiNotifyAsyncRecord,
   type MiResultRecord,
   type MiTuple,
+  type MiValue,
 } from './gdb-mi-parser';
 import { HardwareArbiter } from './hardware-arbiter';
 import { MamboFsProvider, normalizeMamboPath } from './mambo-fs-provider';
 import type {
   FlashRunnerId,
+  RtosThreadSnapshot,
   SerialPlotterExtensionApi,
   SupportedBoardId,
 } from './types';
@@ -37,6 +39,7 @@ export interface RspSessionHandle {
   feedBytes(bytes: Uint8Array): void;
   readTargetMemory(addr: number, length: number): Promise<Uint8Array>;
   writeTargetU32(addr: number, value: number): Promise<void>;
+  listRtosThreads?(forceRefresh?: boolean): Promise<readonly RtosThreadSnapshot[]>;
   dispose(): Promise<void>;
 }
 
@@ -453,6 +456,108 @@ function buildChildEvaluateName(parentExpr: string, childExp: string, parentType
   return isPointer ? `(${parentExpr})->${childExp}` : `${parentExpr}.${childExp}`;
 }
 
+export interface DapDisassembledInstruction {
+  address: string;
+  instructionBytes?: string;
+  instruction: string;
+  symbol?: string;
+  location?: DapSource;
+  line?: number;
+  endLine?: number;
+}
+
+export interface CoreRegisterSnapshotEntry {
+  readonly name: string;
+  readonly rawHex: string;
+  readonly numericValue?: number;
+  readonly group: 'core' | 'special' | 'fpu';
+}
+
+/**
+ * 解析 GDB MI `-data-disassemble` 输出（同时兼容 `-- 5` / `-- 1` 源码混合结构 `src_and_asm_line`
+ * 与 `-- 4` / `-- 0` 平铺汇编指令），将每段对应 C 源码仅在首条指令上标注 `location` / `line`，
+ * 严格遵循 DAP 规范，使 VS Code Disassembly View 与 C 代码视图实时同步高亮而不重复插行。
+ */
+export function parseMiDisassembleResult(
+  asmInsns: MiValue | undefined,
+  resolveSource: (file?: string, fullname?: string) => DapSource | undefined,
+  maxCount: number,
+  resolveSymbols = true,
+  fallbackAddr = '0x00000000'
+): DapDisassembledInstruction[] {
+  const out: DapDisassembledInstruction[] = [];
+  const rawList = miArray(asmInsns);
+  let lastSourceLineKey = '';
+
+  const pushInstructionTuple = (
+    tup: MiTuple,
+    groupSource?: DapSource,
+    groupLine?: number
+  ): boolean => {
+    if (out.length >= maxCount) return false;
+    const addr = miString(tup.address) ?? fallbackAddr;
+    const inst = miString(tup.inst) ?? '';
+    const opcodes = miString(tup.opcodes)?.trim();
+    const funcName = miString(tup['func-name']);
+    const off = miString(tup.offset);
+    const entry: DapDisassembledInstruction = {
+      address: addr,
+      instruction: inst,
+      ...(opcodes ? { instructionBytes: opcodes } : {}),
+      ...(resolveSymbols && funcName
+        ? { symbol: off && off !== '0' ? `${funcName}+${off}` : funcName }
+        : {}),
+    };
+
+    if (groupSource && groupLine !== undefined && groupLine > 0) {
+      const srcKey = `${groupSource.path ?? groupSource.sourceReference ?? groupSource.name ?? ''}:${groupLine}`;
+      if (srcKey !== lastSourceLineKey) {
+        entry.location = groupSource;
+        entry.line = groupLine;
+        entry.endLine = groupLine;
+        lastSourceLineKey = srcKey;
+      }
+    } else if (groupSource === undefined && groupLine === undefined) {
+      lastSourceLineKey = '';
+    }
+
+    out.push(entry);
+    return out.length < maxCount;
+  };
+
+  for (const item of rawList) {
+    if (out.length >= maxCount) break;
+    const tup = miTuple(item);
+    if (!tup) continue;
+
+    const srcGroup = miTuple(tup.src_and_asm_line) ?? ('line_asm_insn' in tup ? tup : undefined);
+    if (srcGroup && 'line_asm_insn' in srcGroup) {
+      const file = miString(srcGroup.file);
+      const fullname = miString(srcGroup.fullname);
+      const lineNum = miNumber(srcGroup.line);
+      const source = lineNum && lineNum > 0 ? resolveSource(file, fullname) : undefined;
+      const groupInsns = miArray(srcGroup.line_asm_insn);
+      for (const insnVal of groupInsns) {
+        const insnTup = miTuple(insnVal);
+        if (!insnTup) continue;
+        if (!pushInstructionTuple(insnTup, source, lineNum)) break;
+      }
+      continue;
+    }
+
+    pushInstructionTuple(tup);
+  }
+
+  return out;
+}
+
+function classifyCortexRegisterGroup(regName: string): 'core' | 'special' | 'fpu' {
+  const lower = regName.toLowerCase();
+  if (/^(?:r\d{1,2}|sp|lr|pc)$/.test(lower)) return 'core';
+  if (/^(?:s\d{1,2}|d\d{1,2}|fpscr|f\d)$/.test(lower)) return 'fpu';
+  return 'special';
+}
+
 function mapMiStopReasonToDap(miReason: string | undefined, signalName?: string): {
   dapReason: string;
   description?: string;
@@ -587,6 +692,46 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
     });
   }
 
+  async getRtosThreads(forceRefresh = false): Promise<readonly RtosThreadSnapshot[]> {
+    return this.enqueueMemoryOp(async () => {
+      const rsp = this.requireRspSession();
+      if (!rsp.listRtosThreads) return [];
+      return rsp.listRtosThreads(forceRefresh);
+    });
+  }
+
+  async readCoreRegistersSnapshot(): Promise<CoreRegisterSnapshotEntry[]> {
+    if (!this.isTargetStopped() || !this.gdbProcess) {
+      return [];
+    }
+    const vars = await this.fetchRegisterVariables();
+    return vars.map((v) => {
+      const raw = v.value.trim();
+      const parsed = /^0x[0-9a-f]+$/i.test(raw)
+        ? parseInt(raw, 16) >>> 0
+        : /^-?\d+$/.test(raw)
+          ? Number(raw) >>> 0
+          : undefined;
+      return {
+        name: v.name,
+        rawHex: parsed !== undefined ? formatHex32(parsed) : raw,
+        ...(parsed !== undefined ? { numericValue: parsed } : {}),
+        group: classifyCortexRegisterGroup(v.name),
+      };
+    });
+  }
+
+  async writeCoreRegister(regName: string, expr: string): Promise<void> {
+    if (!this.isTargetStopped() || !this.gdbProcess) {
+      throw new Error('仅在目标 CPU 停核暂停时允许修改核心寄存器。');
+    }
+    const cleanName = regName.trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanName)) {
+      throw new Error(`非法寄存器名: ${regName}`);
+    }
+    await this.sendMiCommand(`-gdb-set $${cleanName} = ${expr.trim()}`);
+  }
+
   private requireRspSession(): RspSessionHandle {
     if (!this.rspSession || this.disposed) {
       throw new Error('当前没有活跃的硬件 RSP 调试连接。');
@@ -644,6 +789,9 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
           return;
         case 'setDataBreakpoints':
           await this.handleSetDataBreakpoints(req, args);
+          return;
+        case 'setInstructionBreakpoints':
+          await this.handleSetInstructionBreakpoints(req, args);
           return;
         case 'setExceptionBreakpoints':
           this.sendResponse(req, { breakpoints: [] });
@@ -734,6 +882,7 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
       supportsHitConditionalBreakpoints: true,
       supportsEvaluateForHovers: true,
       supportsDisassembleRequest: true,
+      supportsInstructionBreakpoints: true,
       supportsSteppingGranularity: true,
       supportsReadMemoryRequest: true,
       supportsWriteMemoryRequest: true,
@@ -1767,6 +1916,7 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
   }
 
   private dataBreakpointIds: number[] = [];
+  private instructionBreakpointIds: number[] = [];
 
   private async handleDataBreakpointInfo(
     req: DapRequest,
@@ -1834,6 +1984,72 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
     this.sendResponse(req, { breakpoints: results });
   }
 
+  private async handleSetInstructionBreakpoints(
+    req: DapRequest,
+    args: Record<string, unknown>
+  ): Promise<void> {
+    await this.waitForGdbReady();
+    if (this.instructionBreakpointIds.length > 0 && this.gdbProcess) {
+      await this.sendMiCommand(`-break-delete ${this.instructionBreakpointIds.join(' ')}`).catch(
+        () => undefined
+      );
+      this.instructionBreakpointIds = [];
+    }
+    const requested = Array.isArray(args.breakpoints)
+      ? (args.breakpoints as Array<{
+          instructionReference?: string;
+          offset?: number;
+          condition?: string;
+          hitCondition?: string;
+        }>)
+      : [];
+    const results: Array<{
+      verified: boolean;
+      id?: number;
+      instructionReference?: string;
+      message?: string;
+    }> = [];
+    for (const bp of requested) {
+      const ref = (bp.instructionReference ?? '').trim();
+      if (!ref || !this.gdbProcess) {
+        results.push({ verified: false, message: '调试会话未就绪或指令地址无效' });
+        continue;
+      }
+      const off = typeof bp.offset === 'number' && Number.isFinite(bp.offset) ? bp.offset : 0;
+      const addr = ((parseMemoryAddress(ref) + off) & ~1) >>> 0;
+      const addrHex = formatHex32(addr);
+      const flags: string[] = ['-h'];
+      if (bp.condition && bp.condition.trim()) {
+        flags.push('-c', quoteMiString(bp.condition.trim()));
+      }
+      if (bp.hitCondition && /^\d+$/.test(bp.hitCondition.trim())) {
+        const ignore = Math.max(0, Number(bp.hitCondition.trim()) - 1);
+        if (ignore > 0) flags.push('-i', String(ignore));
+      }
+      try {
+        const res = await this.sendMiCommand(`-break-insert ${flags.join(' ')} *${addrHex}`);
+        const bkpt = miTuple(res.results.bkpt);
+        const id = miNumber(bkpt?.number);
+        const actualAddr = miString(bkpt?.addr) ?? addrHex;
+        if (id !== undefined) {
+          this.instructionBreakpointIds.push(id);
+        }
+        results.push({
+          verified: true,
+          ...(id !== undefined ? { id } : {}),
+          instructionReference: actualAddr,
+        });
+      } catch (err) {
+        results.push({
+          verified: false,
+          instructionReference: addrHex,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    this.sendResponse(req, { breakpoints: results });
+  }
+
   private async handleDisassemble(req: DapRequest, args: Record<string, unknown>): Promise<void> {
     await this.waitForGdbReady();
     const baseAddr = parseMemoryAddress(String(args.memoryReference ?? '0'));
@@ -1843,33 +2059,34 @@ export class MamboGdbDebugAdapter implements vscode.DebugAdapter {
       1,
       Math.min(256, typeof args.instructionCount === 'number' ? args.instructionCount : 64)
     );
-    const startAddr = Math.max(0, (baseAddr + byteOffset + instructionOffset * 2) >>> 0);
-    // Thumb instructions are 2 or 4 bytes; request generous span and trim to instructionCount
+    const resolveSymbols = args.resolveSymbols !== false;
+    // Cortex-M Thumb 指令为 2 字节对齐；清除 LSB 位防止奇数 PC 引发反汇编错位
+    const alignedBase = (baseAddr & ~1) >>> 0;
+    const startAddr = Math.max(0, ((alignedBase + byteOffset + instructionOffset * 2) & ~1) >>> 0);
+    // Thumb-2 指令为 2 或 4 字节；按最大宽度请求后再裁剪为精确 instructionCount 条
     const endAddr = (startAddr + instructionCount * 4) >>> 0;
 
-    const miRes = await this.sendMiCommand(
-      `-data-disassemble -s ${formatHex32(startAddr)} -e ${formatHex32(endAddr)} -- 0`
-    );
-    const asmList = miArray(miRes.results.asm_insns);
-    const instructions: Array<{
-      address: string;
-      instruction: string;
-      symbol?: string;
-    }> = [];
-    for (const item of asmList) {
-      const tup = miTuple(item);
-      if (!tup) continue;
-      const addr = miString(tup.address) ?? formatHex32(startAddr);
-      const inst = miString(tup.inst) ?? '';
-      const funcName = miString(tup['func-name']);
-      const off = miString(tup.offset);
-      instructions.push({
-        address: addr,
-        instruction: inst,
-        ...(funcName ? { symbol: off ? `${funcName}+${off}` : funcName } : {}),
-      });
-      if (instructions.length >= instructionCount) break;
+    // 优先使用 GDB MI mode 5（源码行 + 机器码字节 opcodes + 汇编），与代码视图实时双向同步；
+    // 遇到无源码或旧版 GDB 时依次平滑降级至 mode 1 / 4 / 0。
+    let miRes: MiResultRecord | null = null;
+    for (const mode of [5, 1, 4, 0]) {
+      try {
+        miRes = await this.sendMiCommand(
+          `-data-disassemble -s ${formatHex32(startAddr)} -e ${formatHex32(endAddr)} -- ${mode}`
+        );
+        break;
+      } catch {
+        if (mode === 0) throw new Error(`反汇编失败 (${formatHex32(startAddr)}..${formatHex32(endAddr)})`);
+      }
     }
+
+    const instructions = parseMiDisassembleResult(
+      miRes?.results.asm_insns,
+      (file, fullname) => this.toVscodeSource(file, fullname),
+      instructionCount,
+      resolveSymbols,
+      formatHex32(startAddr)
+    );
     this.sendResponse(req, { instructions });
   }
 

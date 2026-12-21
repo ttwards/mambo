@@ -38,6 +38,12 @@ export interface PerfettoViewDeps {
     app: string,
     board: SupportedBoardId
   ) => Promise<{ elfBytes: Uint8Array; app: string; board: SupportedBoardId } | undefined>;
+  /** 录制前确认板内固件与手头 ELF 一致（按需弹窗询问是否先编译并烧录，Mode C 自动启用 --tracing） */
+  ensureTargetFirmwareSynced?: (opts: {
+    app: string;
+    board: SupportedBoardId;
+    mode: TraceCaptureMode;
+  }) => Promise<{ proceed: boolean; elfBytes?: Uint8Array }>;
   onProbeStateChange?: (state: 'idle' | 'tracing' | 'released', detail?: string) => void;
 }
 
@@ -582,8 +588,29 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
     const board = buildState.board;
     const runner = buildState.runner;
 
+    // 录制前确认板内固件与当前手头 ELF 一致，避免拿着新 ELF 符号地址误读旧固件 SRAM
+    let syncedElfBytes: Uint8Array | undefined;
+    if (this.deps.ensureTargetFirmwareSynced) {
+      this.postStatus('building', '正在核验板内固件与 ELF 一致性...');
+      const syncRes = await this.deps.ensureTargetFirmwareSynced({
+        app: targetApp,
+        board,
+        mode,
+      });
+      if (!syncRes.proceed) {
+        this.postStatus('idle', '空闲');
+        this.postNotice('warning', '已取消录制：未确认板内固件与当前 ELF 一致。');
+        return undefined;
+      }
+      if (syncRes.elfBytes && syncRes.elfBytes.byteLength > 0) {
+        syncedElfBytes = syncRes.elfBytes;
+      }
+    }
+
     // 获取与目标 App + Board 匹配的 ELF（缺失时尝试按需构建）
-    let built = this.deps.getLastBuiltElf?.(targetApp);
+    let built = syncedElfBytes
+      ? { elfBytes: syncedElfBytes, app: targetApp, board }
+      : this.deps.getLastBuiltElf?.(targetApp);
     if (built && (built.app !== targetApp || built.board !== board)) {
       built = undefined;
     }

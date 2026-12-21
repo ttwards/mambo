@@ -251,12 +251,14 @@ export function computeChangedOffsets(
 }
 
 /**
- * VS Code Editor Tab：`Mambo: Hex Memory Inspector` (`mambo.hexMemory`)
+ * VS Code 下边栏 Panel（Debug 专属 Tab）与可选独立面板：`Mambo: Hex Memory` (`mambo.hexMemory`)
  * 16 字节/行等宽 Hex + ASCII 网格、单步变更琥珀色高亮、多类型实时解码检视与受安全门禁保护的内存写入。
  */
-export class MamboHexMemoryPanel implements vscode.Disposable {
+export class MamboHexMemoryPanel implements vscode.WebviewViewProvider, vscode.Disposable {
   static readonly viewType = 'mambo.hexMemory';
 
+  private view: vscode.WebviewView | undefined;
+  private viewProviderRegistered = false;
   private panel: vscode.WebviewPanel | undefined;
   private address = 0x20000000;
   private length = 256;
@@ -276,9 +278,101 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
 
   constructor(private readonly deps: HexMemoryViewDeps) {}
 
+  /** 标记已注册为下边栏 WebviewViewProvider，后续 openPanel 优先聚焦下边栏 Tab 而非新开编辑器页签 */
+  markViewProviderRegistered(): void {
+    this.viewProviderRegistered = true;
+  }
+
+  resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.view = webviewView;
+    this.viewProviderRegistered = true;
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.html = this.renderHtml(webviewView.webview);
+
+    const msgDisp = webviewView.webview.onDidReceiveMessage((msg: Record<string, unknown>) => {
+      void this.handleWebviewMessage(msg);
+    });
+    const visDisp = webviewView.onDidChangeVisibility?.(() => {
+      if (webviewView.visible) {
+        const inDebug = this.deps.isDebugSessionActive ? this.deps.isDebugSessionActive() : this.debugSessionActive;
+        this.debugSessionActive = inDebug;
+        if (this.bytes.byteLength === 0 && !this.notice) {
+          this.notice = inDebug
+            ? {
+                level: 'info',
+                text: '已挂载于下边栏并复用当前 Web GDB 调试会话。点击「读取」或芯片段即可查看实时内存。',
+              }
+            : {
+                level: 'info',
+                text: 'Hex Memory 为 Debug 模式专用下边栏视图：请按 F5 启动 Web GDB 调试会话后点击「读取」。',
+              };
+        }
+        this.pushState();
+      }
+    });
+    const dispDisp = webviewView.onDidDispose(() => {
+      this.stopAutoTrack();
+      if (this.view === webviewView) {
+        this.view = undefined;
+      }
+      msgDisp.dispose();
+      visDisp?.dispose();
+      dispDisp.dispose();
+    });
+    this.disposables.push(msgDisp, dispDisp);
+    if (visDisp) this.disposables.push(visDisp);
+
+    const inDebug = this.deps.isDebugSessionActive ? this.deps.isDebugSessionActive() : this.debugSessionActive;
+    this.debugSessionActive = inDebug;
+    if (this.bytes.byteLength === 0 && !this.notice) {
+      this.notice = inDebug
+        ? {
+            level: 'info',
+            text: '已复用当前 Web GDB 调试会话（不会额外打开 USB 句柄）。点击「读取」或下方芯片段即可查看实时内存。',
+          }
+        : {
+            level: 'info',
+            text: 'Hex Memory 为 Debug 模式专用工具：不会自动抢占 ST-Link / CMSIS-DAP。请按 F5 启动 Web GDB 调试会话后点击「读取」。',
+          };
+    }
+    this.pushState();
+  }
+
   async openPanel(initial?: { addressOrSymbol?: string; length?: number }): Promise<void> {
     if (initial?.length && VALID_LENGTHS.has(initial.length)) {
       this.length = initial.length;
+    }
+
+    const inDebug = this.deps.isDebugSessionActive ? this.deps.isDebugSessionActive() : true;
+    this.debugSessionActive = inDebug;
+
+    // 生产宿主已注册为下边栏 Debug 专属 Tab 时，优先直接聚焦下边栏视图，绝不另开编辑器页签遮挡代码/反汇编视图
+    if (this.viewProviderRegistered) {
+      if (this.view) {
+        this.view.show?.(false);
+      } else if (inDebug && typeof vscode.commands?.executeCommand === 'function') {
+        await Promise.resolve(vscode.commands.executeCommand('mambo.hexMemory.focus')).catch(() => undefined);
+      } else if (!inDebug && !initial?.addressOrSymbol) {
+        if (typeof vscode.window?.showInformationMessage === 'function') {
+          void vscode.window.showInformationMessage(
+            'Hex Memory 为 Debug 专属下边栏视图：请按 F5 启动 Web GDB 调试后在下边栏「Hex Memory」标签页查看实时内存。'
+          );
+        }
+        return;
+      }
+
+      if (initial?.addressOrSymbol) {
+        await this.jumpAndRead(initial.addressOrSymbol, this.length);
+      } else {
+        if (this.bytes.byteLength === 0) {
+          this.notice = {
+            level: 'info',
+            text: '已复用当前 Web GDB 调试会话（不会额外打开 USB 句柄）。点击「读取」或下方芯片段即可查看实时内存。',
+          };
+        }
+        this.pushState();
+      }
+      return;
     }
 
     if (this.panel) {
@@ -307,9 +401,6 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       });
       this.disposables.push(msgDisp, dispDisp);
     }
-
-    const inDebug = this.deps.isDebugSessionActive ? this.deps.isDebugSessionActive() : true;
-    this.debugSessionActive = inDebug;
 
     if (initial?.addressOrSymbol) {
       await this.jumpAndRead(initial.addressOrSymbol, this.length);
@@ -490,7 +581,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
   }
 
   isOpen(): boolean {
-    return Boolean(this.panel);
+    return Boolean(this.panel || (this.view && this.view.visible !== false));
   }
 
   stopAutoTrack(): void {
@@ -603,11 +694,14 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
   }
 
   pushState(): void {
-    if (!this.panel) return;
+    const targets: vscode.Webview[] = [];
+    if (this.view) targets.push(this.view.webview);
+    if (this.panel) targets.push(this.panel.webview);
+    if (targets.length === 0) return;
     const board = this.deps.getBoard?.();
     const presets = this.deps.getPresets ? this.deps.getPresets(board) : getDefaultMemoryPresets(board);
     const decoded = decodeMemoryAtOffset(this.bytes, this.selectedOffset, this.address, this.littleEndian);
-    void this.panel.webview.postMessage({
+    const payload = {
       type: 'state',
       state: {
         board: board ?? 'robomaster_board_c',
@@ -627,7 +721,10 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
         decoded,
         notice: this.notice,
       },
-    });
+    };
+    for (const webview of targets) {
+      void webview.postMessage(payload);
+    }
   }
 
   dispose(): void {
@@ -673,8 +770,8 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
     .toolbar {
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      padding: 8px 12px;
+      gap: 4px;
+      padding: 6px 10px;
       border-bottom: 1px solid var(--vscode-panel-border);
       background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
       flex-shrink: 0;
@@ -781,11 +878,11 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       min-width: 0;
       min-height: 0;
       overflow: auto;
-      padding: 10px 14px;
+      padding: 6px 10px;
       border-right: 1px solid var(--vscode-panel-border);
       font-family: var(--mambo-mono-font);
-      font-size: 12.5px;
-      line-height: 1.65;
+      font-size: 12px;
+      line-height: 1.5;
       font-variant-numeric: tabular-nums;
       outline: none;
     }

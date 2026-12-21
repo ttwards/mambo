@@ -276,6 +276,14 @@ export interface ZephyrRtosThreadInfo {
   readonly stackStart: number;
   readonly stackSize: number;
   readonly stackUsed: number;
+  /** 历史最高栈占用（基于 0xAA 水印扫描；未开启 CONFIG_INIT_STACKS 时为 undefined） */
+  readonly stackPeakUsed?: number;
+  /** 当前栈指针 SP */
+  readonly sp?: number;
+  /** 当前程序计数器 PC */
+  readonly pc?: number;
+  /** 线程入口函数符号名 */
+  readonly entrySymbol?: string;
 }
 
 export interface CortexMRspServerOptions {
@@ -1052,6 +1060,10 @@ interface CachedZephyrThread {
   stackStart: number;
   stackSize: number;
   stackUsed: number;
+  stackPeakUsed?: number;
+  sp?: number;
+  pc?: number;
+  entrySymbol?: string;
   regs?: Uint32Array;
 }
 
@@ -1522,10 +1534,16 @@ export class CortexMRspServer {
         }
 
         let currentHardwareSp = 0;
+        let currentHardwarePc = 0;
         try {
           currentHardwareSp = await this.hw.readCoreRegister(13);
         } catch {
           currentHardwareSp = 0;
+        }
+        try {
+          currentHardwarePc = await this.hw.readCoreRegister(15);
+        } catch {
+          currentHardwarePc = 0;
         }
 
         const readSpan = Math.min(
@@ -1577,11 +1595,15 @@ export class CortexMRspServer {
           if (!name && addr === idleAddr) {
             name = 'idle';
           }
-          if (!name && layout.threadEntryOffset + 4 <= raw.byteLength) {
+          let entrySymbol: string | undefined;
+          if (layout.threadEntryOffset + 4 <= raw.byteLength) {
             const entryPtr = dv.getUint32(layout.threadEntryOffset, true);
             const symName = this.resolveSymbolName(entryPtr);
             if (symName) {
-              name = symName === 'bg_thread_main' ? 'main' : symName;
+              entrySymbol = symName;
+              if (!name) {
+                name = symName === 'bg_thread_main' ? 'main' : symName;
+              }
             }
           }
           if (!name) {
@@ -1591,20 +1613,28 @@ export class CortexMRspServer {
           let stackStart = 0;
           let stackSize = 0;
           let stackUsed = 0;
+          const threadSp = isCurrent
+            ? currentHardwareSp
+            : layout.threadCalleeSavedOffset + 0x24 <= raw.byteLength
+              ? dv.getUint32(layout.threadCalleeSavedOffset + 0x20, true)
+              : 0;
+          let threadPc = isCurrent ? currentHardwarePc : 0;
+          if (!isCurrent && this.isValidBoardSramAddr(threadSp, 32)) {
+            try {
+              threadPc = (await this.hw.transport.readU32((threadSp + 24) >>> 0)) >>> 0;
+            } catch {
+              threadPc = 0;
+            }
+          }
           if (layout.threadStackInfoOffset !== null && layout.threadStackInfoOffset + 8 <= raw.byteLength) {
             const stStart = dv.getUint32(layout.threadStackInfoOffset, true);
             const stSize = dv.getUint32(layout.threadStackInfoOffset + 4, true);
             if (this.isValidBoardSramAddr(stStart, 4) && stSize >= 64 && stSize <= 256 * 1024) {
               stackStart = stStart;
               stackSize = stSize;
-              const sp = isCurrent
-                ? currentHardwareSp
-                : layout.threadCalleeSavedOffset + 0x24 <= raw.byteLength
-                  ? dv.getUint32(layout.threadCalleeSavedOffset + 0x20, true)
-                  : 0;
               const stackTop = (stStart + stSize) >>> 0;
-              if (sp >= stStart && sp <= stackTop) {
-                stackUsed = (stackTop - sp) >>> 0;
+              if (threadSp >= stStart && threadSp <= stackTop) {
+                stackUsed = (stackTop - threadSp) >>> 0;
               }
             }
           }
@@ -1623,6 +1653,9 @@ export class CortexMRspServer {
             stackStart,
             stackSize,
             stackUsed,
+            ...(threadSp ? { sp: threadSp } : {}),
+            ...(threadPc ? { pc: threadPc } : {}),
+            ...(entrySymbol ? { entrySymbol } : {}),
           });
         }
 
@@ -1643,6 +1676,69 @@ export class CortexMRspServer {
     }
 
     return this.rtosThreads;
+  }
+
+  /**
+   * 扫描 Zephyr 全部线程并按需探测每个线程栈底的 `0xAA` 历史最高水位（CONFIG_INIT_STACKS），
+   * 供下边栏 RTOS Threads 视图展示完整栈占用与峰值告警。
+   */
+  public async listRtosThreadsWithWatermarks(
+    forceRefresh = false
+  ): Promise<readonly ZephyrRtosThreadInfo[]> {
+    if (forceRefresh) {
+      this.rtosThreadsValid = false;
+    }
+    await this.ensureRtosThreadsLoaded();
+    if (this.rtosThreads.length === 0) {
+      return [];
+    }
+
+    const MAX_WATERMARK_SCAN_BYTES = 16384;
+    await this.hw.withLock(async () => {
+      for (const th of this.rtosThreads) {
+        if (th.stackPeakUsed !== undefined && !forceRefresh) continue;
+        if (!th.stackStart || !th.stackSize || !this.isValidBoardSramAddr(th.stackStart, 4)) {
+          continue;
+        }
+        const scanLen = Math.min(th.stackSize, MAX_WATERMARK_SCAN_BYTES);
+        try {
+          const stackBuf = await this.hw.readMemory(th.stackStart, scanLen);
+          // 仅当栈底至少连续 4 字节为 0xAA（Zephyr CONFIG_INIT_STACKS 填充标志）时才计入水印峰值，
+          // 避免未开启 INIT_STACKS 的固件误报 100% 栈占用。
+          if (
+            stackBuf.byteLength >= 4 &&
+            stackBuf[0] === 0xaa &&
+            stackBuf[1] === 0xaa &&
+            stackBuf[2] === 0xaa &&
+            stackBuf[3] === 0xaa
+          ) {
+            let unused = 0;
+            while (unused < stackBuf.byteLength && stackBuf[unused] === 0xaa) {
+              unused++;
+            }
+            th.stackPeakUsed = Math.min(th.stackSize, Math.max(th.stackUsed, th.stackSize - unused));
+          }
+        } catch {
+          // 单线程栈读取失败不影响其余线程展示
+        }
+      }
+    });
+
+    return this.rtosThreads.map((th) => ({
+      tid: th.tid,
+      addr: th.addr,
+      name: th.name,
+      state: th.state,
+      priority: th.priority,
+      isCurrent: th.isCurrent,
+      stackStart: th.stackStart,
+      stackSize: th.stackSize,
+      stackUsed: th.stackUsed,
+      ...(th.stackPeakUsed !== undefined ? { stackPeakUsed: th.stackPeakUsed } : {}),
+      ...(th.sp !== undefined ? { sp: th.sp } : {}),
+      ...(th.pc !== undefined ? { pc: th.pc } : {}),
+      ...(th.entrySymbol !== undefined ? { entrySymbol: th.entrySymbol } : {}),
+    }));
   }
 
   /**
