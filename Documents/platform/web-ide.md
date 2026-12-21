@@ -1,5 +1,8 @@
 # Mambo Web IDE
 
+> **首次上手推荐**：沿着「开箱 → 新建 App / 导入兵种仓 → 读底层与写代码 → 编译烧录 → 全栈调试 → 提 PR」完整旅程手把手演练，请先阅读 [Mambo Web IDE 零基础实战教程](web-ide-tutorial.md)。
+> **给 AI Agent 直接读取的纯文本接入与排障指南**：[web-ide-ai-connect.txt](web-ide-ai-connect.txt)。
+
 Mambo Web IDE 是基于官方 `vscode-web` standalone、纯静态 Wasm 工具链（Clang + LLD Unified `llvm-driver`）与双独立 VS Code Web 扩展构建的零安装浏览器端机器人研发环境：
 
 - **`ttwards.mambo-vscode`**：`mambo-fs` 虚拟/本地混合文件系统、两级懒加载 Zephyr/HAL 只读树与 SDK Override 闭环、`web-tree-sitter` 7 大 C LSP 与 WASI `.clang-format`、三层透明 Board SDK 加载、Wasm 增量编译、WebUSB/WebHID 多探针原子烧录、浏览器原生 Web GDB 17.2 / CMSIS-SVD 调试、Google Perfetto / SEGGER SystemView 三模实时追踪、7 大原生嵌入式诊断工作台、无 COI 纯离线 PWA 壳、`Mambo West` 终端与 **35 工具** MCP 路由器。
