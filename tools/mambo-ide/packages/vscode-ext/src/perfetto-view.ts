@@ -1072,10 +1072,20 @@ export class PerfettoTraceViewProvider implements vscode.Disposable {
       return;
     }
     try {
-      const [status, channelStats] = await Promise.all([
-        plotter.getStatus?.().catch(() => undefined),
-        plotter.getChannelStats?.().catch(() => undefined),
-      ]);
+      const status = (await plotter.getStatus?.().catch(() => undefined)) as
+        | { connected?: boolean; hardwareConnected?: boolean; openedProbeCount?: number }
+        | undefined;
+      // 仅当 Plotter 已打开且确实存在活跃连接时才查询通道统计，
+      // 防止未打开 Plotter 时调用 getChannelStats() 触发跨扩展 ensureLeaderReady() 自动弹出 3 个 Plotter 页面。
+      const plotterActive = Boolean(
+        status &&
+          (status.hardwareConnected === true ||
+            (typeof status.openedProbeCount === 'number' && status.openedProbeCount > 0) ||
+            (status.hardwareConnected === undefined && status.connected === true))
+      );
+      const channelStats = plotterActive
+        ? await plotter.getChannelStats?.().catch(() => undefined)
+        : undefined;
       this.latestPlotterStats = {
         available: true,
         status,
