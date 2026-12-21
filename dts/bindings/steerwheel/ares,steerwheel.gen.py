@@ -18,6 +18,10 @@ class Wheel(NamedTuple):
 def generate(ctx, node):
     steer = ctx.resolve(node.props["steer-motor"].val)
     drive = ctx.resolve(node.props["wheel-motor"].val)
+    if steer is None and drive is None:
+        return None
+    if steer is None or drive is None:
+        raise ValueError("both steering and drive motors need urdf-joint")
     for joint in (steer, drive):
         if (
             joint.joint_type not in ("continuous", "revolute")
@@ -40,3 +44,7 @@ def generate(ctx, node):
     if dist(position, frames.position(drive)[:2]) > 1e-7:
         raise ValueError("drive center off steering axis needs a dynamic model")
     return Wheel(pair, position)
+
+
+def emit(ctx, node, wheel):
+    yield "position", wheel.position

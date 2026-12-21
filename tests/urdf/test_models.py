@@ -28,7 +28,7 @@ def node(path, binding, **props):
 
 class Resolution(unittest.TestCase):
     def setUp(self):
-        self.ctx = generate.GeneratorContext(None, None)
+        self.ctx = generate.GeneratorContext(SimpleNamespace(nodes=[]), None)
         self.a = node("a", "a.yaml")
         self.a.dep_ordinal = 3
         self.b = node("b", "b.yaml")
@@ -59,16 +59,41 @@ class Resolution(unittest.TestCase):
         ):
             self.assertEqual(self.ctx.resolve(self.a), 42)
 
-    def test_disabled_outputs_and_dependencies_fail(self):
+    def test_disabled_nodes_are_skipped_but_disabled_dependencies_fail(self):
         self.a.status = "disabled"
-        with self.assertRaisesRegex(ValueError, "/a: disabled"):
-            self.ctx.render(lambda ctx: [(self.a, "data", 1)])
+        self.ctx.edt.nodes = [self.a]
+        with patch.object(generate, "provider") as load:
+            self.assertNotIn("#define", self.ctx.render())
+            load.assert_not_called()
         with self.assertRaisesRegex(ValueError, "/a: disabled"):
             self.ctx.resolve(self.a)
 
+    def test_provider_without_emit_only_supplies_dependencies(self):
+        self.ctx.edt.nodes = [self.b, self.a]
+        rules = {
+            "/a": {
+                "generate": lambda ctx, node: ctx.resolve(self.b),
+                "emit": lambda ctx, node, model: [("value", model)],
+            },
+            "/b": {"generate": lambda ctx, node: 42},
+        }
+        with patch.object(
+            generate, "provider", side_effect=lambda node: rules[node.path]
+        ):
+            text = self.ctx.render()
+        self.assertEqual(text.count("#define"), 1)
+        self.assertIn("MAMBO_URDF_3_value 4.200000000e+01f", text)
+
     def test_field_validation(self):
+        self.ctx.edt.nodes = [self.a]
+
         def fields(*args):
-            return self.ctx.render(lambda ctx: [(self.a, k, v) for k, v in args])
+            rule = {
+                "generate": lambda ctx, node: 1,
+                "emit": lambda ctx, node, model: args,
+            }
+            with patch.object(generate, "provider", return_value=rule):
+                return self.ctx.render()
 
         self.assertIn(
             "#define MAMBO_URDF_3_scale 1.000000000e+00f", fields(("scale", 1))
@@ -109,7 +134,8 @@ class Chassis(unittest.TestCase):
         fl, fr = self.wheel("fl"), self.wheel("fr")
         a = self.chassis("a", 17, [fl, fr])
         b = self.chassis("b", 5, [fr, fl])
-        text = self.ctx.render(lambda ctx: ((n, "fk", ctx.resolve(n)) for n in (a, b)))
+        self.ctx.edt.nodes = [a, b]
+        text = self.ctx.render()
         self.assertEqual(text.count("#define MAMBO_URDF_"), 2)
         self.assertIn("MAMBO_URDF_17_fk ", text)
         self.assertIn("MAMBO_URDF_5_fk ", text)
@@ -117,19 +143,38 @@ class Chassis(unittest.TestCase):
         self.assertAlmostEqual(self.ctx.resolve(b)[2][0], 2.5)
         self.assertAlmostEqual(self.ctx.resolve(a)[1][0], 0.625)
 
-    def test_app_can_export_a_motor_without_resolving_an_unrelated_chassis(self):
-        other = self.chassis("not-selected", 8, [])
-        self.ctx.edt.compat2okay = {"ares,chassis": [other]}
-        motor = self.wheel("fl").props["wheel-motor"].val
+    def test_device_exports_are_independent_of_discovery_order(self):
+        fl, fr = self.wheel("fl"), self.wheel("fr")
+        motor = fl.props["wheel-motor"].val
         motor.dep_ordinal = 4
+        fl.dep_ordinal = 7
+        chassis = self.chassis("base", 8, [fl, fr])
+        self.ctx.edt.nodes = [chassis, fl, motor]
+        fields = self.ctx.render().splitlines()
+        self.assertTrue(
+            any("MAMBO_URDF_4_position {2.500000000e-01f" in f for f in fields)
+        )
+        self.assertTrue(any("MAMBO_URDF_4_axis " in f for f in fields))
+        self.assertTrue(any("MAMBO_URDF_7_position " in f for f in fields))
+        self.assertTrue(any("MAMBO_URDF_8_fk " in f for f in fields))
+        self.ctx.edt.nodes.reverse()
+        second = generate.GeneratorContext(self.ctx.edt, self.ctx.frames)
+        self.assertCountEqual(fields, second.render().splitlines())
 
-        def emit(ctx):
-            yield motor, "origin", ctx.frames.position(ctx.resolve(motor))
-
-        text = self.ctx.render(emit)
-        self.assertIn("MAMBO_URDF_4_origin {2.500000000e-01f", text)
-        self.assertNotIn(other.path, self.ctx.cache)
-        self.assertNotIn("fk", text)
+    def test_unbound_devices_are_skipped_and_partial_bindings_fail(self):
+        wheel = self.wheel("fl")
+        motors = [p.val for p in wheel.props.values()]
+        for motor in motors:
+            del motor.props["urdf-joint"]
+        chassis = self.chassis("unbound", 1, [wheel])
+        self.ctx.edt.nodes = [chassis, wheel, *motors]
+        self.assertNotIn("#define", self.ctx.render())
+        with self.assertRaisesRegex(ValueError, "missing URDF bindings"):
+            self.ctx.resolve(self.chassis("partial", 2, [wheel, self.wheel("fr")]))
+        partial = self.wheel("rr")
+        del partial.props["steer-motor"].val.props["urdf-joint"]
+        with self.assertRaisesRegex(ValueError, "both steering and drive"):
+            self.ctx.resolve(partial)
 
     def test_fixed_transform_and_unsupported_offset(self):
         frames = self.ctx.frames
@@ -146,7 +191,7 @@ class Chassis(unittest.TestCase):
     def test_missing_joint_and_degenerate_geometry(self):
         wheel = self.wheel("fl")
         wheel.props["wheel-motor"].val.props["urdf-joint"].val = "missing"
-        with self.assertRaisesRegex(ValueError, "/fl_drive: missing or unknown"):
+        with self.assertRaisesRegex(ValueError, "/fl_drive: unknown urdf-joint"):
             self.ctx.resolve(wheel)
         chassis = self.chassis("singular", 1, [self.wheel("rr")])
         with self.assertRaisesRegex(ValueError, "degenerate"):
