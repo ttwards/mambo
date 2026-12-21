@@ -217,6 +217,7 @@ jobs:
           path: |
             ~/.cache/ccache
             ~/.local/share/zephyr-sdk
+            ~/.cmake/packages/Zephyr-sdk
           key: ${{ runner.os }}-zephyr-sdk-${{ hashFiles('mambo/west.yml') }}
           restore-keys: |
             ${{ runner.os }}-zephyr-sdk-
@@ -225,13 +226,17 @@ jobs:
         run: |
           west init -l mambo
           west update
-          west zephyr-export
           pip install -r zephyr/scripts/requirements.txt
+          west zephyr-export
 
       - name: Install arm-zephyr-eabi SDK
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          sdk_dir="$HOME/.local/share/zephyr-sdk/zephyr-sdk-$(cat zephyr/SDK_VERSION)"
+          if [ -f "$sdk_dir/sdk_version" ]; then
+            export ZEPHYR_SDK_INSTALL_DIR="$sdk_dir"
+          fi
           west sdk install --install-base ~/.local/share/zephyr-sdk \
             -t arm-zephyr-eabi \
             --personal-access-token "$GITHUB_TOKEN"

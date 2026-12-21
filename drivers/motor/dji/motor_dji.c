@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "motor_dji.h"
-#include "syscalls/can.h"
+#include <zephyr/syscalls/can.h>
 #include "zephyr/device.h"
 #include "zephyr/devicetree.h"
 #include "zephyr/drivers/can.h"

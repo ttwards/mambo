@@ -66,8 +66,8 @@ jobs:
           cd motor
           west init -l .
           west update
-          west zephyr-export
           pip install -r ../zephyr/scripts/requirements.txt
+          west zephyr-export
 
       - name: 下载 Zephyr SDK（缓存）
         uses: actions/cache@v4

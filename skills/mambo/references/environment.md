@@ -27,8 +27,8 @@ First run `west topdir`. If it succeeds, preserve that workspace and inspect it 
 cd <workspace-parent>
 west init -l mambo
 west update
-west zephyr-export
 python3 -m pip install -r zephyr/scripts/requirements.txt
+west zephyr-export
 ```
 
 For a new remote checkout, follow the repository `README.md`. The current documented sequence is below; `west update` and SDK installation download substantial content, so explain that and obtain approval before running them:
@@ -37,8 +37,8 @@ For a new remote checkout, follow the repository `README.md`. The current docume
 west init -m https://github.com/ttwards/mambo --mr master my-workspace
 cd my-workspace
 west update
-west zephyr-export
 python3 -m pip install -r zephyr/scripts/requirements.txt
+west zephyr-export
 west sdk install -t arm-zephyr-eabi
 ```
 

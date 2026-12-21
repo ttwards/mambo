@@ -51,7 +51,6 @@ config AUTO_PROBE_GYRO_BIAS
 config EKF_LIB
 	bool "EKF_LIB"
 	select CMSIS_DSP
-	select CONFIG_CMSIS_DSP_MATRIX
 	help
 	  Enable EKF_LIB
 

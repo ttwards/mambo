@@ -55,6 +55,6 @@ static inline int z_impl_sbus_get_digit(const struct device *dev, uint8_t channe
 }
 #endif
 
-#include <syscalls/sbus.h>
+#include <zephyr/syscalls/sbus.h>
 
 #endif /* ZEPHYR_DRIVERS_SBUS_H_ */
