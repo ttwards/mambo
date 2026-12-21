@@ -232,6 +232,18 @@ const consoleMod = loadBundledModule<typeof import('../src/target-console-view.t
 const arbiterMod = loadBundledModule<typeof import('../src/hardware-arbiter.ts')>(
   'packages/vscode-ext/src/hardware-arbiter.ts'
 );
+const rtosThreadsMod = loadBundledModule<typeof import('../src/rtos-threads-view.ts')>(
+  'packages/vscode-ext/src/rtos-threads-view.ts'
+);
+const registersMod = loadBundledModule<typeof import('../src/registers-view.ts')>(
+  'packages/vscode-ext/src/registers-view.ts'
+);
+const gdbAdapterMod = loadBundledModule<typeof import('../src/gdb-debug-adapter.ts')>(
+  'packages/vscode-ext/src/gdb-debug-adapter.ts'
+);
+const gdbMiMod = loadBundledModule<typeof import('../src/gdb-mi-parser.ts')>(
+  'packages/vscode-ext/src/gdb-mi-parser.ts'
+);
 
 function assertStrictWebviewHtmlSecurity(html: string, panelName: string): void {
   const cspMatch = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html);
@@ -1098,4 +1110,142 @@ test('HardwareArbiter.flashAtomic 烧录期间必须实时触发探针占用/释
     { flashing: true, runner: 'cmsis-dap' },
     { flashing: false, runner: 'cmsis-dap' },
   ]);
+});
+
+test('9. 下边栏 Hex Memory / RTOS Threads、侧边栏 Registers 单步高亮与格式切换、DAP 反汇编源码同步', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const pkgPath = resolve(import.meta.dirname, '..', 'package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+
+  // 1) package.json 下边栏 panel 容器必须包含 Hex Memory 与 RTOS Threads 且仅在 Debug 显示
+  const panelContainers = pkg.contributes.viewsContainers.panel as Array<{ id: string }>;
+  assert.ok(panelContainers.some((c) => c.id === 'mambo-memory-panel'), '下边栏必须包含 Hex Memory 容器');
+  assert.ok(panelContainers.some((c) => c.id === 'mambo-rtos-panel'), '下边栏必须包含 RTOS Threads 容器');
+  assert.equal(pkg.contributes.views['mambo-memory-panel'][0].id, 'mambo.hexMemory');
+  assert.equal(pkg.contributes.views['mambo-memory-panel'][0].when, "debugType == 'mambo-gdb'");
+  assert.equal(pkg.contributes.views['mambo-rtos-panel'][0].id, 'mambo.rtosThreads');
+  assert.equal(pkg.contributes.views['mambo-rtos-panel'][0].when, "debugType == 'mambo-gdb'");
+  const regView = pkg.contributes.views.debug.find((v: { id: string }) => v.id === 'mambo.registers');
+  assert.ok(regView && regView.when === "debugType == 'mambo-gdb'", 'Registers 视图必须归属 Debug 侧边栏');
+  const toolBarCmds = (pkg.contributes.menus['debug/toolBar'] as Array<{ command: string }>).map((m) => m.command);
+  assert.ok(toolBarCmds.includes('mambo.openDisassemblyView'), 'Debug 工具栏必须提供一键同步反汇编入口');
+  assert.ok(toolBarCmds.includes('mambo.openRtosThreads'), 'Debug 工具栏必须提供一键打开 RTOS 线程入口');
+
+  // 2) 下边栏 RTOS Threads 视图：CSP/布局安全、0xAA 峰值水位告警与点击栈地址跳 Hex Memory
+  const inspected: Array<{ addr: string; len?: number }> = [];
+  const rtosProvider = new rtosThreadsMod.MamboRtosThreadsViewProvider({
+    isDebugSessionActive: () => true,
+    fetchThreads: async () => [
+      {
+        tid: 1,
+        addr: 0x20001000,
+        name: 'imu_task',
+        state: 'RUNNING',
+        priority: 2,
+        isCurrent: true,
+        stackStart: 0x20002000,
+        stackSize: 1024,
+        stackUsed: 420,
+        stackPeakUsed: 960,
+        sp: 0x2000225c,
+        pc: 0x08001234,
+      },
+      {
+        tid: 2,
+        addr: 0x20001100,
+        name: 'idle',
+        state: 'READY',
+        priority: 15,
+        isCurrent: false,
+        stackStart: 0x20002800,
+        stackSize: 512,
+        stackUsed: 128,
+      },
+    ],
+    inspectMemory: async (addr, len) => {
+      inspected.push({ addr, len });
+    },
+  });
+  const rtosView = createMockWebviewView();
+  rtosProvider.resolveWebviewView(rtosView as never);
+  assertStrictWebviewHtmlSecurity(rtosView.webview.html, 'rtos-threads-view');
+  await rtosProvider.refresh(true);
+  const rtosRows = rtosProvider.getThreads();
+  assert.equal(rtosRows.length, 2);
+  assert.equal(rtosRows[0].riskLevel, 'danger', '960/1024B (93.8%) 必须触发高危告警');
+  assert.equal(rtosRows[0].freeBytes, 64);
+  assert.equal(rtosRows[1].riskLevel, 'ok');
+  await rtosProvider.handleWebviewMessage({ type: 'inspectMemory', address: '0x20002000', length: 512 });
+  assert.deepEqual(inspected, [{ addr: '0x20002000', len: 512 }]);
+  rtosProvider.dispose();
+
+  // 3) 侧边栏 Registers 视图：单步变化高亮、HEX/DEC/UDEC/BIN 切换与 xPSR 标志位解码
+  let step = 0;
+  const regProvider = new registersMod.MamboRegistersViewProvider({
+    isDebugSessionActive: () => true,
+    readRegisters: async () => {
+      step++;
+      return [
+        { name: 'r0', rawHex: step === 1 ? '0x00000001' : '0xFFFFFFFF', numericValue: step === 1 ? 1 : 0xffffffff, group: 'core' },
+        { name: 'pc', rawHex: step === 1 ? '0x08001000' : '0x08001004', numericValue: step === 1 ? 0x08001000 : 0x08001004, group: 'core' },
+        { name: 'xpsr', rawHex: '0x61000000', numericValue: 0x61000000, group: 'special' },
+      ];
+    },
+  });
+  const regWebview = createMockWebviewView();
+  regProvider.resolveWebviewView(regWebview as never);
+  assertStrictWebviewHtmlSecurity(regWebview.webview.html, 'registers-view');
+  await regProvider.refresh();
+  assert.equal(regProvider.getRows().some((r) => r.changed), false, '首次快照不应误标为变化');
+  await regProvider.refresh();
+  const rows2 = regProvider.getRows();
+  assert.equal(rows2.find((r) => r.name === 'r0')?.changed, true, '单步后 r0 变化必须高亮');
+  assert.equal(rows2.find((r) => r.name === 'xpsr')?.changed, false);
+  assert.deepEqual(rows2.find((r) => r.name === 'xpsr')?.bitBadges, ['Z', 'C', 'T', 'Thread']);
+  regProvider.setFormat('dec');
+  assert.equal(regProvider.getRows().find((r) => r.name === 'r0')?.formatted, '-1');
+  regProvider.setFormat('udec');
+  assert.equal(regProvider.getRows().find((r) => r.name === 'r0')?.formatted, '4294967295');
+  regProvider.setFormat('bin');
+  assert.equal(regProvider.getRows().find((r) => r.name === 'r0')?.formatted, '11111111_11111111_11111111_11111111');
+  regProvider.dispose();
+
+  // 4) 下边栏 Hex Memory WebviewViewProvider 挂载与零自动抢占
+  let memReads = 0;
+  const bottomHex = new hexMemoryMod.MamboHexMemoryPanel({
+    getBoard: () => 'robomaster_board_c',
+    isDebugSessionActive: () => true,
+    readMemory: async (address, length) => {
+      memReads++;
+      return { address, bytes: new Uint8Array(length) };
+    },
+  });
+  const hexView = createMockWebviewView();
+  bottomHex.resolveWebviewView(hexView as never);
+  assertStrictWebviewHtmlSecurity(hexView.webview.html, 'hex-memory-bottom-view');
+  assert.equal(memReads, 0, '挂载下边栏 Hex Memory 时不主动拉取硬件内存');
+  bottomHex.dispose();
+
+  // 5) DAP -data-disassemble -- 5 源码+机器码+汇编混合同步解析（同 C 行仅首条带 location/line）
+  const miLine =
+    '1^done,asm_insns=[src_and_asm_line={line="42",file="apps/template/src/main.c",fullname="/workspace/apps/template/src/main.c",line_asm_insn=[{address="0x08001000",func-name="main",offset="0",opcodes="00 b5",inst="push {lr}"},{address="0x08001002",func-name="main",offset="2",opcodes="4f f0 01 00",inst="mov.w r0, #1"}]},src_and_asm_line={line="43",file="apps/template/src/main.c",fullname="/workspace/apps/template/src/main.c",line_asm_insn=[{address="0x08001006",func-name="main",offset="6",opcodes="00 bd",inst="pop {pc}"}]}]';
+  const parsedMi = gdbMiMod.parseMiLine(miLine);
+  assert.ok(parsedMi && parsedMi.kind === 'result');
+  const insns = gdbAdapterMod.parseMiDisassembleResult(
+    parsedMi.results.asm_insns,
+    (file) => (file ? { name: 'main.c', path: 'mambo-fs:/' + file } : undefined),
+    64,
+    true
+  );
+  assert.equal(insns.length, 3);
+  assert.equal(insns[0].line, 42);
+  assert.equal(insns[0].location?.path, 'mambo-fs:/apps/template/src/main.c');
+  assert.equal(insns[0].instructionBytes, '00 b5');
+  assert.equal(insns[0].symbol, 'main');
+  assert.equal(insns[1].line, undefined, '同一 C 源码行的后续指令不得重复附带 line，避免 VS Code 重复插行');
+  assert.equal(insns[1].instructionBytes, '4f f0 01 00');
+  assert.equal(insns[1].symbol, 'main+2');
+  assert.equal(insns[2].line, 43);
+  assert.equal(insns[2].location?.path, 'mambo-fs:/apps/template/src/main.c');
 });

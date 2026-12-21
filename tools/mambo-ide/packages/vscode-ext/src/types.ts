@@ -140,6 +140,22 @@ export interface SerialPlotterExtensionApi {
   }>;
 }
 
+export interface RtosThreadSnapshot {
+  readonly tid: number;
+  readonly addr: number;
+  readonly name: string;
+  readonly state: string;
+  readonly priority: number;
+  readonly isCurrent: boolean;
+  readonly stackStart: number;
+  readonly stackSize: number;
+  readonly stackUsed: number;
+  readonly stackPeakUsed?: number;
+  readonly sp?: number;
+  readonly pc?: number;
+  readonly entrySymbol?: string;
+}
+
 export interface MamboCoreAdapter {
   buildFirmware?(options: BuildOptions, fsFiles: Map<string, string>): Promise<BuildArtifactResult>;
   flashFirmware?(options: {
@@ -196,6 +212,7 @@ export interface MamboCoreAdapter {
     feedBytes(bytes: Uint8Array): void;
     readTargetMemory(addr: number, length: number): Promise<Uint8Array>;
     writeTargetU32(addr: number, value: number): Promise<void>;
+    listRtosThreads?(forceRefresh?: boolean): Promise<readonly RtosThreadSnapshot[]>;
     dispose(): Promise<void>;
   }>;
   startGdbSession?(opts: {

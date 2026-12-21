@@ -131,6 +131,10 @@ export class HardwareArbiter {
   private lastFlashResult: FlashResult | null = null;
   private lastLoadedElfName: string | null = null;
   private flashLifecycleListener?: (flashing: boolean, runner: FlashRunnerId) => void;
+  private flashCompletedListener?: (
+    res: FlashResult,
+    ctx: { board: SupportedBoardId; runner: FlashRunnerId; elfBytes?: Uint8Array }
+  ) => void;
 
   constructor(private readonly getCoreAdapter: () => MamboCoreAdapter | undefined) {}
 
@@ -141,6 +145,18 @@ export class HardwareArbiter {
     listener?: (flashing: boolean, runner: FlashRunnerId) => void
   ): void {
     this.flashLifecycleListener = listener;
+  }
+
+  /**
+   * 监听烧录完成事件，供上层同步记录板内当前运行的固件与 ELF 指纹
+   */
+  setFlashCompletedListener(
+    listener?: (
+      res: FlashResult,
+      ctx: { board: SupportedBoardId; runner: FlashRunnerId; elfBytes?: Uint8Array }
+    ) => void
+  ): void {
+    this.flashCompletedListener = listener;
   }
 
   /**
@@ -437,6 +453,15 @@ export class HardwareArbiter {
       }
 
       this.lastFlashResult = flashRes;
+      try {
+        this.flashCompletedListener?.(flashRes, {
+          board: params.board,
+          runner: params.runner,
+          elfBytes: params.elfBytes,
+        });
+      } catch {
+        // 完成通知异常不得掩盖烧录结果
+      }
       return flashRes;
     } catch (err) {
       const classified = classifyUsbError(err);

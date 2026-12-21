@@ -25,6 +25,9 @@
   "activationEvents": [
     "onView:mambo.sidebar",
     "onView:mambo.liveWatch",
+    "onView:mambo.registers",
+    "onView:mambo.hexMemory",
+    "onView:mambo.rtosThreads",
     "onFileSystem:mambo-fs",
     "onCommand:mambo.build",
     "onCommand:mambo.flash",
@@ -63,6 +66,18 @@
           "title": "Mambo IDE",
           "icon": "$(circuit-board)"
         }
+      ],
+      "panel": [
+        {
+          "id": "mambo-memory-panel",
+          "title": "Hex Memory",
+          "icon": "$(file-binary)"
+        },
+        {
+          "id": "mambo-rtos-panel",
+          "title": "RTOS Threads",
+          "icon": "$(list-tree)"
+        }
       ]
     },
     "views": {
@@ -75,6 +90,12 @@
       ],
       "debug": [
         {
+          "id": "mambo.registers",
+          "name": "Mambo: Registers",
+          "type": "webview",
+          "when": "debugType == 'mambo-gdb'"
+        },
+        {
           "id": "mambo.peripherals",
           "name": "Mambo: Peripherals (SVD)",
           "when": "debugType == 'mambo-gdb'"
@@ -82,6 +103,22 @@
         {
           "id": "mambo.liveWatch",
           "name": "Mambo: Live Watch",
+          "type": "webview",
+          "when": "debugType == 'mambo-gdb'"
+        }
+      ],
+      "mambo-memory-panel": [
+        {
+          "id": "mambo.hexMemory",
+          "name": "Hex Memory",
+          "type": "webview",
+          "when": "debugType == 'mambo-gdb'"
+        }
+      ],
+      "mambo-rtos-panel": [
+        {
+          "id": "mambo.rtosThreads",
+          "name": "RTOS Threads",
           "type": "webview",
           "when": "debugType == 'mambo-gdb'"
         }
@@ -346,8 +383,18 @@
       },
       {
         "command": "mambo.openHexMemory",
-        "title": "Mambo: 打开十六进制内存查看器 (Hex Memory)",
+        "title": "Mambo: 打开十六进制内存查看器 (下边栏 Hex Memory)",
         "icon": "$(file-binary)"
+      },
+      {
+        "command": "mambo.openRtosThreads",
+        "title": "Mambo: 打开 RTOS 线程与栈水位视图 (下边栏 RTOS Threads)",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "mambo.openDisassemblyView",
+        "title": "Mambo: 打开反汇编视图 (与代码视图并排同步)",
+        "icon": "$(debug-stackframe)"
       },
       {
         "command": "mambo.openBuildAnalyzer",
@@ -432,9 +479,19 @@
       ],
       "debug/toolBar": [
         {
+          "command": "mambo.openDisassemblyView",
+          "when": "debugType == 'mambo-gdb'",
+          "group": "navigation@9"
+        },
+        {
           "command": "mambo.openHexMemory",
           "when": "debugType == 'mambo-gdb'",
           "group": "navigation@10"
+        },
+        {
+          "command": "mambo.openRtosThreads",
+          "when": "debugType == 'mambo-gdb'",
+          "group": "navigation@11"
         }
       ],
       "view/title": [

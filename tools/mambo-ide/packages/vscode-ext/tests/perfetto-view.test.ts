@@ -1057,3 +1057,63 @@ test('8. Perfetto 二次注入重载机制与 SWD 频率透传 openSwdTraceTrans
 
   provider.dispose();
 });
+
+test('9. Perfetto 录制前固件/ELF 一致性检查：取消时阻断硬件打开，确认刷机后采用新 ELF 继续录制', async () => {
+  harness.reset();
+
+  const ringAddr = 0x20001000;
+  const regions = buildMamboRingMemory(ringAddr);
+  let openCount = 0;
+  const seenElfLengths: number[] = [];
+
+  const adapter = {
+    async openSwdTraceTransport() {
+      openCount++;
+      return createFakeSwdTransport(regions);
+    },
+    async getSdkTraceMetadata() {
+      return { cpuFreqHz: 168_000_000 };
+    },
+    async queryElfSymbols(elfBytes: Uint8Array) {
+      seenElfLengths.push(elfBytes.byteLength);
+      return [
+        { name: '__mambo_trace_ring', address: ringAddr, addressHex: '0x20001000', size: 1024, section: '.bss', type: 'object' as const },
+      ];
+    },
+  };
+
+  let allowProceed = false;
+  const syncedElf = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 1, 2, 3, 4]);
+  const arbiter = new HardwareArbiter(() => adapter as never);
+  const provider = new PerfettoTraceViewProvider({
+    context: createMockExtensionContext(),
+    arbiter,
+    getCoreAdapter: () => adapter as never,
+    getBuildState: createBaseBuildState,
+    getApps: () => ['samples/gimbal'],
+    ensureTargetFirmwareSynced: async () =>
+      allowProceed ? { proceed: true, elfBytes: syncedElf } : { proceed: false },
+  });
+
+  // 1) 用户取消刷机确认时，绝不打开 SWD 硬件探针
+  const cancelledRes = await provider.startCapture({
+    mode: 'mambo-ring',
+    app: 'samples/gimbal',
+    durationMs: 30,
+  });
+  assert.equal(cancelledRes, undefined);
+  assert.equal(openCount, 0, '取消固件一致性确认时绝不可触碰 SWD 硬件');
+
+  // 2) 用户选择编译并烧录后，直接采用刷新返回的最新 ELF 继续录制
+  allowProceed = true;
+  const okRes = await provider.startCapture({
+    mode: 'mambo-ring',
+    app: 'samples/gimbal',
+    durationMs: 30,
+  });
+  assert.ok(okRes);
+  assert.equal(openCount, 1);
+  assert.deepEqual(seenElfLengths, [syncedElf.byteLength]);
+
+  provider.dispose();
+});

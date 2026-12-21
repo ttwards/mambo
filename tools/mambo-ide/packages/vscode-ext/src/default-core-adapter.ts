@@ -53,6 +53,7 @@ import {
   type SwdTraceTransport,
   type ToolchainExecResult,
   type VirtualFileTree,
+  type ZephyrRtosThreadInfo,
 } from '../../core/src/index.ts';
 
 function formatBytesMb(bytes: number): string {
@@ -2634,6 +2635,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     feedBytes(bytes: Uint8Array): void;
     readTargetMemory(addr: number, length: number): Promise<Uint8Array>;
     writeTargetU32(addr: number, value: number): Promise<void>;
+    listRtosThreads?(forceRefresh?: boolean): Promise<readonly ZephyrRtosThreadInfo[]>;
     dispose(): Promise<void>;
   }> {
     const explicitSpeedKhz =
@@ -2725,6 +2727,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       feedBytes: (bytes) => server.feedBytes(bytes),
       readTargetMemory: (addr, len) => server.readTargetMemory(addr, len),
       writeTargetU32: (addr, val) => server.writeTargetU32(addr, val),
+      listRtosThreads: (forceRefresh) => server.listRtosThreadsWithWatermarks(forceRefresh),
       dispose: async () => {
         try {
           await server.dispose();

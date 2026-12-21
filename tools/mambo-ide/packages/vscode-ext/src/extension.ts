@@ -59,6 +59,8 @@ import {
   type LiveWatchValueType as UiLiveWatchValueType,
 } from './live-watch-view';
 import { MamboHexMemoryPanel } from './hex-memory-view';
+import { MamboRtosThreadsViewProvider } from './rtos-threads-view';
+import { MamboRegistersViewProvider } from './registers-view';
 import {
   MamboBuildAnalyzerPanel,
   type BuildAnalysisReport as UiBuildAnalysisReport,
@@ -359,8 +361,55 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   let westTerminalOptionsRef: MamboWestTerminalOptions = {};
   const lastBuiltElfByApp = new Map<
     string,
-    { elfBytes: Uint8Array; app: string; board: SupportedBoardId }
+    { elfBytes: Uint8Array; app: string; board: SupportedBoardId; tracing?: boolean }
   >();
+  let lastFlashedFirmware: {
+    app: string;
+    board: SupportedBoardId;
+    tracing: boolean;
+    elfFingerprint: string;
+    dirtySnapshot: string;
+    flashedAt: number;
+  } | null = null;
+  const computeElfFingerprint = (bytes?: Uint8Array): string => {
+    if (!bytes || bytes.byteLength === 0) return '';
+    // 快速轻量采样指纹（长度 + 首/中/尾字节混合 FNV-1a），微秒级判断 ELF 是否为同一构建产物
+    let h = 0x811c9dc5 ^ bytes.byteLength;
+    const step = Math.max(1, Math.floor(bytes.byteLength / 256));
+    for (let i = 0; i < bytes.byteLength; i += step) {
+      h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
+    }
+    return `${bytes.byteLength}:${h.toString(16)}`;
+  };
+  const getWorkspaceDirtySnapshot = (): string => {
+    const dirty = fs.getDirtyFiles();
+    if (!dirty.length) return '';
+    return dirty
+      .map((item) => {
+        try {
+          const text = item.status === 'deleted' ? '' : fs.readTextFile(item.path);
+          return `${item.path}:${item.status}:${text.length}:${text.slice(0, 24)}:${text.slice(-24)}`;
+        } catch {
+          return `${item.path}:${item.status}`;
+        }
+      })
+      .sort()
+      .join('|');
+  };
+  arbiter.setFlashCompletedListener((res, ctx) => {
+    if (!res.success) return;
+    const normApp = normalizeMamboPath(state.app);
+    const elfBytes = ctx.elfBytes ?? lastBuiltElfByApp.get(normApp)?.elfBytes;
+    const builtTracing = lastBuiltElfByApp.get(normApp)?.tracing ?? state.tracing;
+    lastFlashedFirmware = {
+      app: normApp,
+      board: ctx.board,
+      tracing: Boolean(builtTracing),
+      elfFingerprint: computeElfFingerprint(elfBytes),
+      dirtySnapshot: getWorkspaceDirtySnapshot(),
+      flashedAt: Date.now(),
+    };
+  });
   const syncWorkspaceState = () => {
     state.apps = fs.listApps();
     if (state.apps.length > 0 && !state.apps.includes(state.app)) {
@@ -928,6 +977,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   let releaseGeneration = 0;
   let releaseAuxSwdProbesRef: (() => Promise<string[]>) | undefined;
   let hexMemoryPanelRef: MamboHexMemoryPanel | undefined;
+  let rtosThreadsViewRef: MamboRtosThreadsViewProvider | undefined;
+  let registersViewRef: MamboRegistersViewProvider | undefined;
 
   const isPlotterHardwareConnected = async (): Promise<boolean> => {
     const plotter = arbiter.getPlotterApi();
@@ -1208,6 +1259,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     swdTempSessionActive = false;
     svdViewRef?.setDebugSessionActive(false);
     hexMemoryPanelRef?.setDebugSessionActive(false);
+    rtosThreadsViewRef?.setDebugSessionActive(false);
+    registersViewRef?.setDebugSessionActive(false);
     liveWatchViewRef?.pushState();
     const postReleaseProbe = await inspectOpenedWebProbes();
     const totalRemaining = postReleaseProbe.openedNames.length + hostRemainingOpened;
@@ -1307,6 +1360,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       getCoreAdapter()?.resolveExternalSource?.(board, rawPath) ?? null,
     onTargetStopped: () => {
       void svdViewRef?.refreshAllExpanded();
+      void registersViewRef?.refresh();
+      if (rtosThreadsViewRef?.isOpen()) {
+        void rtosThreadsViewRef.refresh(true);
+      }
       if (hexMemoryPanelRef?.isOpen()) {
         void hexMemoryPanelRef.refresh();
       }
@@ -1315,6 +1372,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       debugSessionActive = active;
       svdViewRef?.setDebugSessionActive(active);
       hexMemoryPanelRef?.setDebugSessionActive(active);
+      rtosThreadsViewRef?.setDebugSessionActive(active);
+      registersViewRef?.setDebugSessionActive(active);
       if (!active) {
         liveWatchViewRef?.stopPolling();
         hexMemoryPanelRef?.stopAutoTrack();
@@ -1470,6 +1529,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           liveWatchViewRef?.stopPolling();
           hexMemoryPanelRef?.stopAutoTrack();
           hexMemoryPanelRef?.setDebugSessionActive(false);
+          rtosThreadsViewRef?.setDebugSessionActive(false);
+          registersViewRef?.setDebugSessionActive(false);
           liveWatchViewRef?.pushState();
           if (!tracingSessionActive) {
             void Promise.all([isPlotterHardwareConnected(), inspectOpenedWebProbes()]).then(
@@ -1595,6 +1656,158 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     return undefined;
   };
 
+  const ensureTargetFirmwareSynced = async (opts: {
+    app: string;
+    board: SupportedBoardId;
+    toolLabel: string;
+    requireTracing?: boolean;
+    protectCrashContext?: boolean;
+  }): Promise<{ proceed: boolean; elfBytes?: Uint8Array }> => {
+    const normApp = normalizeMamboPath(opts.app);
+    const currentBuilt = getLastBuiltElf(normApp);
+    const matchingBuilt =
+      currentBuilt && currentBuilt.app === normApp && currentBuilt.board === opts.board
+        ? currentBuilt
+        : undefined;
+    const currentElfFp = computeElfFingerprint(matchingBuilt?.elfBytes);
+    const currentDirty = getWorkspaceDirtySnapshot();
+
+    const isSynced = Boolean(
+      lastFlashedFirmware &&
+        lastFlashedFirmware.app === normApp &&
+        lastFlashedFirmware.board === opts.board &&
+        (!opts.requireTracing || lastFlashedFirmware.tracing) &&
+        lastFlashedFirmware.dirtySnapshot === currentDirty &&
+        (!currentElfFp || !lastFlashedFirmware.elfFingerprint || lastFlashedFirmware.elfFingerprint === currentElfFp)
+    );
+
+    if (isSynced && matchingBuilt?.elfBytes) {
+      return { proceed: true, elfBytes: matchingBuilt.elfBytes };
+    }
+
+    if (typeof vscode.window?.showInformationMessage !== 'function') {
+      return { proceed: true, elfBytes: matchingBuilt?.elfBytes };
+    }
+
+    if (opts.protectCrashContext) {
+      // 崩溃现场抓取绝不默认刷机，防止复位清除故障寄存器与栈帧
+      if (matchingBuilt?.elfBytes && (!lastFlashedFirmware || lastFlashedFirmware.dirtySnapshot === currentDirty)) {
+        return { proceed: true, elfBytes: matchingBuilt.elfBytes };
+      }
+      const directBtn = '直接抓取当前现场（推荐，不刷机）';
+      const rebuildOnlyBtn = '仅重编本地 ELF 对齐符号（不刷机）';
+      const choice = await vscode.window.showWarningMessage(
+        `${opts.toolLabel}：检测到手头 zephyr.elf 缺失或源码已有改动，调用栈符号行号可能与板内运行固件不完全一致。注意：切勿在抓取前刷机（会复位清除崩溃现场寄存器）。`,
+        { modal: true },
+        directBtn,
+        rebuildOnlyBtn
+      );
+      if (choice === directBtn) {
+        return { proceed: true, elfBytes: matchingBuilt?.elfBytes };
+      }
+      if (choice === rebuildOnlyBtn) {
+        ensurePrimaryTerminal();
+        const parts = ['west', 'build', '-b', opts.board];
+        if (state.debug) parts.push('--debug');
+        if (state.tracing) parts.push('--tracing');
+        if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
+        if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
+        parts.push(normApp);
+        const buildRes = await terminal.runCommand(parts.join(' '), true);
+        if (buildRes.exitCode !== 0) {
+          void vscode.window.showErrorMessage(`重编本地 ELF 失败，请查看 Mambo West 终端输出。`);
+          return { proceed: false };
+        }
+        const refreshed = getLastBuiltElf(normApp);
+        return { proceed: true, elfBytes: refreshed?.elfBytes ?? getCurrentElfBytes() };
+      }
+      return { proceed: false };
+    }
+
+    const reasons: string[] = [];
+    if (!lastFlashedFirmware) {
+      reasons.push('本会话尚未通过 IDE 烧录过该板卡');
+    } else {
+      if (lastFlashedFirmware.app !== normApp || lastFlashedFirmware.board !== opts.board) {
+        reasons.push(`上次烧录为 ${lastFlashedFirmware.app} (${lastFlashedFirmware.board})，当前目标为 ${normApp} (${opts.board})`);
+      }
+      if (opts.requireTracing && !lastFlashedFirmware.tracing) {
+        reasons.push('当前模式需要带 --tracing (SystemView SDK) 编译并刷入的固件');
+      }
+      if (lastFlashedFirmware.dirtySnapshot !== currentDirty) {
+        reasons.push('烧录后工作区源码已有修改');
+      } else if (currentElfFp && lastFlashedFirmware.elfFingerprint && lastFlashedFirmware.elfFingerprint !== currentElfFp) {
+        reasons.push('本地已重新编译生成新 zephyr.elf，但尚未烧录到目标板');
+      }
+    }
+
+    const buildFlashBtn = opts.requireTracing
+      ? '编译(--tracing)并烧录后开始（推荐）'
+      : '编译并烧录当前固件后开始（推荐）';
+    const skipFlashBtn = '板内已是当前固件，直接开始';
+    const choice = await vscode.window.showWarningMessage(
+      `${opts.toolLabel} 依赖板内运行固件与手头 zephyr.elf 符号地址完全一致（${reasons.join('；') || '尚未确认固件同步'}）。是否先编译并烧录当前固件？`,
+      { modal: true },
+      buildFlashBtn,
+      skipFlashBtn
+    );
+
+    if (choice === skipFlashBtn) {
+      return { proceed: true, elfBytes: matchingBuilt?.elfBytes };
+    }
+    if (choice !== buildFlashBtn) {
+      return { proceed: false };
+    }
+
+    ensurePrimaryTerminal();
+    const buildParts = ['west', 'build', '-b', opts.board];
+    if (state.debug) buildParts.push('--debug');
+    if (state.optLevel && state.optLevel !== 'default') {
+      buildParts.push('--opt', state.optLevel);
+      if (state.optAll) buildParts.push('--opt-all');
+    }
+    if (opts.requireTracing || state.tracing) {
+      buildParts.push('--tracing');
+      if (opts.requireTracing && !state.tracing) {
+        state.tracing = true;
+        sidebarRef?.pushState();
+      }
+    }
+    if (state.extraOverlay.trim()) buildParts.push('--extra-dtc-overlay', state.extraOverlay.trim());
+    if (state.extraConf.trim()) buildParts.push('--extra-conf', state.extraConf.trim());
+    buildParts.push(normApp);
+
+    const buildRes = await terminal.runCommand(buildParts.join(' '), true);
+    if (buildRes.exitCode !== 0) {
+      void vscode.window.showErrorMessage(`应用 "${normApp}" 编译失败，请查看 Mambo West 终端输出。`);
+      return { proceed: false };
+    }
+
+    const builtElf =
+      terminal.getLastBuild()?.elfBytes ??
+      (fs.hasFile('build/zephyr/zephyr.elf') ? fs.readBinaryFile('build/zephyr/zephyr.elf') : undefined);
+    if (builtElf && builtElf.byteLength > 0) {
+      lastBuiltElfByApp.set(normApp, {
+        elfBytes: builtElf,
+        app: normApp,
+        board: opts.board,
+        tracing: Boolean(opts.requireTracing || state.tracing),
+      });
+    }
+
+    const flashParts = ['west', 'flash', '--board', opts.board, '-r', state.runner];
+    if (state.swdSpeedKhz > 0) flashParts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+    if (!state.flashVerify) flashParts.push('--no-verify');
+    if (!state.flashReset) flashParts.push('--no-reset');
+    const flashRes = await terminal.runCommand(flashParts.join(' '), true);
+    if (flashRes.exitCode !== 0) {
+      void vscode.window.showErrorMessage(`固件烧录未完成，已中止启动 ${opts.toolLabel}。`);
+      return { proceed: false };
+    }
+
+    return { proceed: true, elfBytes: builtElf ?? getLastBuiltElf(normApp)?.elfBytes };
+  };
+
   const perfettoView = new PerfettoTraceViewProvider({
     context,
     arbiter,
@@ -1608,6 +1821,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     getApps: () => fs.listApps(),
     getLastBuiltElf,
     buildAppIfNeeded,
+    ensureTargetFirmwareSynced: ({ app, board, mode }) =>
+      ensureTargetFirmwareSynced({
+        app,
+        board,
+        toolLabel:
+          mode === 'sysview-rtt'
+            ? 'Perfetto (Mode C: SystemView RTT)'
+            : mode === 'mambo-ring'
+              ? 'Perfetto (Mode B: 纳秒埋点)'
+              : 'Perfetto (Mode A: 零改动 SWD 追踪)',
+        requireTracing: mode === 'sysview-rtt',
+      }),
     onProbeStateChange: (probeState, detail) => {
       if (probeState === 'tracing') {
         tracingSessionActive = true;
@@ -2115,6 +2340,76 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     }
     return hexMemoryPanel;
   };
+  // 立刻注册 Hex Memory 为下边栏 Debug 专属 WebviewViewProvider（进入 mambo-gdb Debug 时自动在下边栏出现 Tab）
+  const hexMemoryBottomView = getHexMemoryPanel();
+  hexMemoryBottomView.markViewProviderRegistered();
+  if (typeof vscode.window.registerWebviewViewProvider === 'function') {
+    context.subscriptions.push(
+      vscode.window.registerWebviewViewProvider(MamboHexMemoryPanel.viewType, hexMemoryBottomView, {
+        webviewOptions: { retainContextWhenHidden: true },
+      })
+    );
+  }
+
+  // ---- 4.9.2b 下边栏 Debug 专属 RTOS Threads 视图 (`mambo.rtosThreads`) ----
+  const rtosThreadsView = new MamboRtosThreadsViewProvider({
+    isDebugSessionActive: () => Boolean(debugFactory.getActiveAdapter()?.isActive() || debugSessionActive),
+    fetchThreads: async (forceRefresh) => {
+      const adapter = debugFactory.getActiveAdapter();
+      if (!adapter?.isActive()) return [];
+      return adapter.getRtosThreads(forceRefresh);
+    },
+    inspectMemory: async (addressHex, length) => {
+      await getHexMemoryPanel().openPanel({ addressOrSymbol: addressHex, length });
+    },
+  });
+  rtosThreadsViewRef = rtosThreadsView;
+  context.subscriptions.push(rtosThreadsView);
+  if (typeof vscode.window.registerWebviewViewProvider === 'function') {
+    context.subscriptions.push(
+      vscode.window.registerWebviewViewProvider(MamboRtosThreadsViewProvider.viewType, rtosThreadsView, {
+        webviewOptions: { retainContextWhenHidden: true },
+      })
+    );
+  }
+
+  // ---- 4.9.2c Run & Debug 侧边栏 Cortex Core Registers 视图 (`mambo.registers`) ----
+  const registersView = new MamboRegistersViewProvider({
+    isDebugSessionActive: () => Boolean(debugFactory.getActiveAdapter()?.isActive() || debugSessionActive),
+    readRegisters: async () => {
+      const adapter = debugFactory.getActiveAdapter();
+      if (!adapter?.isActive()) return [];
+      return adapter.readCoreRegistersSnapshot();
+    },
+    writeRegister: async (name, expression) => {
+      const adapter = debugFactory.getActiveAdapter();
+      if (!adapter?.isActive() || !adapter.isTargetStopped()) {
+        return { ok: false, message: '仅在 Web GDB 停核暂停时允许修改核心寄存器。' };
+      }
+      const gate = await arbiter.enforceHardwareWriteGate(
+        `修改 Cortex-M 核心寄存器 ${name} = ${expression}`,
+        'user'
+      );
+      if (!gate.allowed) {
+        return { ok: false, message: gate.reason };
+      }
+      try {
+        await adapter.writeCoreRegister(name, expression);
+        return { ok: true, message: `已修改寄存器 ${name} = ${expression}` };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  });
+  registersViewRef = registersView;
+  context.subscriptions.push(registersView);
+  if (typeof vscode.window.registerWebviewViewProvider === 'function') {
+    context.subscriptions.push(
+      vscode.window.registerWebviewViewProvider(MamboRegistersViewProvider.viewType, registersView, {
+        webviewOptions: { retainContextWhenHidden: true },
+      })
+    );
+  }
 
   // ---- 4.9.3 Build Analyzer 面板（懒单例 + previousReport Δ 差值） ----
   let previousCoreBuildReport: CoreBuildAnalysisReport | undefined;
@@ -2666,6 +2961,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     if (!crashInspectorPanel) {
       crashInspectorPanel = new MamboCrashInspectorPanel({
         captureHardwareCrash: async () => {
+          const syncRes = await ensureTargetFirmwareSynced({
+            app: state.app,
+            board: state.board,
+            toolLabel: 'Crash Inspector 硬件故障抓取',
+            protectCrashContext: true,
+          });
+          if (!syncRes.proceed) {
+            throw new Error('已取消抓取硬件故障现场。');
+          }
           const core = getCoreAdapter();
           const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
           const gdbTransport = createActiveGdbMemoryTransport();
@@ -2770,6 +3074,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
               ok: false,
               message: '检测到 ARES Plotter 已占用 USB 探针，请使用「切换/聚焦 ARES Stream Terminal」。',
             };
+          }
+          const syncRes = await ensureTargetFirmwareSynced({
+            app: state.app,
+            board: state.board,
+            toolLabel: 'Target Console (SWD RTT)',
+          });
+          if (!syncRes.proceed) {
+            return { ok: false, message: '已取消连接 SWD RTT：未确认板内固件与当前 ELF 一致。' };
           }
           const core = getCoreAdapter();
           if (!core?.openSwdTraceTransport) {
@@ -3475,6 +3787,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     ],
     // PR #6: 6 大 Editor Tab 原生面板命令
     ['mambo.openHexMemory', async () => getHexMemoryPanel().openPanel()],
+    ['mambo.openRtosThreads', async () => rtosThreadsView.reveal()],
+    [
+      'mambo.openDisassemblyView',
+      async () => {
+        const prevEditor = vscode.window.activeTextEditor;
+        await vscode.commands.executeCommand('debug.action.openDisassemblyView');
+        // 若此前聚焦在 C 源码编辑器且当前只有单列，则把反汇编自动移到右侧分屏实现“左代码 + 右反汇编”同步对照
+        if (prevEditor && (prevEditor.viewColumn ?? vscode.ViewColumn.One) === vscode.ViewColumn.One) {
+          const visibleCount = Array.isArray(vscode.window.visibleTextEditors)
+            ? vscode.window.visibleTextEditors.length
+            : 1;
+          if (visibleCount <= 1) {
+            await Promise.resolve(
+              vscode.commands.executeCommand('workbench.action.moveEditorToNextGroup')
+            ).catch(() => undefined);
+          }
+        }
+      },
+    ],
     ['mambo.openBuildAnalyzer', async () => getBuildAnalyzerPanel().openPanel({ autoAnalyze: true })],
     ['mambo.openPinoutInspector', async () => getPinoutPanel().openPanel({ autoParse: true })],
     ['mambo.openMenuconfig', async () => getMenuconfigPanel().openPanel({ reload: true })],
