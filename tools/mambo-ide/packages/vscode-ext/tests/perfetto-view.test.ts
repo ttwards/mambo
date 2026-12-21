@@ -1117,3 +1117,48 @@ test('9. Perfetto 录制前固件/ELF 一致性检查：取消时阻断硬件打
 
   provider.dispose();
 });
+
+test('10. 打开 Perfetto 时若 Plotter 未连接，绝不可调用 getChannelStats() 以防唤醒弹出 Plotter 页面', async () => {
+  harness.reset();
+
+  let statusCalls = 0;
+  let channelStatsCalls = 0;
+  let hwConnected = false;
+
+  harness.plotterExtApi = {
+    async getStatus() {
+      statusCalls++;
+      return { connected: hwConnected, hardwareConnected: hwConnected, openedProbeCount: hwConnected ? 1 : 0 };
+    },
+    async getChannelStats() {
+      channelStatsCalls++;
+      return { channels: ['ch0'] };
+    },
+  };
+
+  const arbiter = new HardwareArbiter(() => undefined);
+  const provider = new PerfettoTraceViewProvider({
+    context: createMockExtensionContext(),
+    arbiter,
+    getCoreAdapter: () => undefined,
+    getBuildState: createBaseBuildState,
+    getApps: () => ['samples/gimbal'],
+  });
+
+  await provider.openPanel();
+  const panel = harness.panels[0];
+  panel.webview.emitMessage({ type: 'ready' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(statusCalls, 1, 'ready 时只应静默查询 Plotter getStatus()');
+  assert.equal(channelStatsCalls, 0, 'Plotter 未连接时绝不可调用 getChannelStats()');
+
+  // 确认连接后再手动刷新 Plotter 状态，此时才允许读取通道统计
+  hwConnected = true;
+  panel.webview.emitMessage({ type: 'refreshPlotterStats' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(statusCalls, 2);
+  assert.equal(channelStatsCalls, 1, 'Plotter 已连接后应正常查询通道统计');
+
+  provider.dispose();
+});
