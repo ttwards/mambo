@@ -16,6 +16,7 @@ properties:
     type: phandle
     required: true
   wheel-radius:
+    description: Rolling radius in metres (for example, "0.0555" for 5.55 cm).
     type: string
     required: true
   angle-offset:

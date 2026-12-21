@@ -14,25 +14,33 @@ It reads control signals from an SBUS receiver and maps them to chassis velocity
 *   **Channel 1 (Left Stick Horizontal):** Controls Y-axis speed (Left/Right strafing)
 *   **Channel 0 (Right Stick Horizontal):** Controls rotational speed (Yaw rate)
 
-The sample also initializes the IMU sensor to support chassis kinematics that may require orientation feedback.
+The chassis driver reads three M3508 drive motors and three GM6020 steering motors on CAN2.
+The application logs the measured body velocity from ``chassis_get_status()`` every 500 ms.
+The URDF model uses metres, with X forward, Y left and Z up.
 
 Requirements
 ************
 
 *   A board with support for the Chassis subsystem and SBUS (e.g., RoboMaster Board C).
-*   A chassis configuration (e.g., Mecanum, Omni, or Steering wheels) defined in the application's devicetree overlay.
+*   The three swerve modules defined in ``boards/robomaster_board_c.overlay`` and ``robot.urdf``.
 *   An SBUS receiver connected to the board's specified UART/SBUS pin.
 *   Motors and IMU sensors properly configured in the devicetree.
 
 Building and Running
 ********************
 
-Build and flash the sample for a supported board (e.g., ``robomaster_board_c``):
+Install the model generator dependencies from the Mambo root directory:
+
+.. code-block:: console
+
+   python -m pip install -r scripts/urdf/requirements.txt
+
+Build for ``robomaster_board_c``:
 
 .. zephyr-app-commands::
    :zephyr-app: samples/chassis
    :board: robomaster_board_c
-   :goals: build flash
+   :goals: build
    :compact:
 
 Usage
