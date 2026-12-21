@@ -34,3 +34,5 @@ zephyr_syscall_include_directories(include)
 add_subdirectory(drivers)
 add_subdirectory(lib)
 add_subdirectory(include)
+
+add_subdirectory_ifdef(CONFIG_MAMBO_URDF scripts/urdf)

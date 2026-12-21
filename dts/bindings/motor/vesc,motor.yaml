@@ -6,7 +6,7 @@ description: VESC Motor
 
 compatible: "vesc,motor"
 
-include: [base.yaml]
+include: [base.yaml, mambo-urdf-motor.yaml]
 
 properties:
   id:

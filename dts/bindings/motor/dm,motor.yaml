@@ -6,7 +6,7 @@ description: Da Miao Motor
 
 compatible: "dm,motor"
 
-include: [base.yaml]
+include: [base.yaml, mambo-urdf-motor.yaml]
 
 properties:
   id:

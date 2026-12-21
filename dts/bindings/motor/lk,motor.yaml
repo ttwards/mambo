@@ -2,7 +2,7 @@ description: Ling Kong Motor
 
 compatible: "lk,motor"
 
-include: [base.yaml]
+include: [base.yaml, mambo-urdf-motor.yaml]
 
 properties:
   id:

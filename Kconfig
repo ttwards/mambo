@@ -7,3 +7,10 @@
 
 rsource "drivers/Kconfig"
 rsource "lib/Kconfig"
+
+config MAMBO_URDF
+	bool "Generate robot models from devicetree and URDF"
+	help
+	  Resolve enabled model providers at build time and expose their C
+	  initializers in <mambo/urdf.h>. Set MAMBO_URDF_FILE in CMake to
+	  override the application's robot.urdf.

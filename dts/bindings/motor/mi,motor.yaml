@@ -2,7 +2,7 @@ description: Xiao Mi Motor
 
 compatible: "mi,motor"
 
-include: [base.yaml]
+include: [base.yaml, mambo-urdf-motor.yaml]
 
 properties:
   id:
