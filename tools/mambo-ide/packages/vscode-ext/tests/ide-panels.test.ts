@@ -1128,9 +1128,14 @@ test('9. 下边栏 Hex Memory / RTOS Threads、侧边栏 Registers 单步高亮�
   assert.equal(pkg.contributes.views['mambo-rtos-panel'][0].when, "debugType == 'mambo-gdb'");
   const regView = pkg.contributes.views.debug.find((v: { id: string }) => v.id === 'mambo.registers');
   assert.ok(regView && regView.when === "debugType == 'mambo-gdb'", 'Registers 视图必须归属 Debug 侧边栏');
-  const toolBarCmds = (pkg.contributes.menus['debug/toolBar'] as Array<{ command: string }>).map((m) => m.command);
+  const toolBarEntries = pkg.contributes.menus['debug/toolBar'] as Array<{ command: string; group?: string }>;
+  const toolBarCmds = toolBarEntries.map((m) => m.command);
   assert.ok(toolBarCmds.includes('mambo.openDisassemblyView'), 'Debug 工具栏必须提供一键同步反汇编入口');
   assert.ok(toolBarCmds.includes('mambo.openRtosThreads'), 'Debug 工具栏必须提供一键打开 RTOS 线程入口');
+  for (const item of toolBarEntries) {
+    const m = /^navigation@(\d+)$/.exec(item.group ?? '');
+    assert.ok(m && Number(m[1]) >= 100, `debug/toolBar 自定义按钮 ${item.command} 必须排在原生 Stop(60) 之后 (>=100)，避免挤动 Continue/Pause`);
+  }
 
   // 2) 下边栏 RTOS Threads 视图：CSP/布局安全、0xAA 峰值水位告警与点击栈地址跳 Hex Memory
   const inspected: Array<{ addr: string; len?: number }> = [];

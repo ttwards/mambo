@@ -481,17 +481,17 @@
         {
           "command": "mambo.openDisassemblyView",
           "when": "debugType == 'mambo-gdb'",
-          "group": "navigation@9"
+          "group": "navigation@100"
         },
         {
           "command": "mambo.openHexMemory",
           "when": "debugType == 'mambo-gdb'",
-          "group": "navigation@10"
+          "group": "navigation@101"
         },
         {
           "command": "mambo.openRtosThreads",
           "when": "debugType == 'mambo-gdb'",
-          "group": "navigation@11"
+          "group": "navigation@102"
         }
       ],
       "view/title": [
