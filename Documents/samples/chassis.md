@@ -29,8 +29,9 @@ Twister 的 `sample.drivers.chassis` 只编译目标板固件。运行需要实�
 | `steerwheel1` 右后 | (−0.1487, −0.2575) | `motor_wheel0` ID 1 | `motor_steer0` ID 5 | 100.31° |
 | `steerwheel2` 左后 | (−0.1487, 0.2575) | `motor_wheel1` ID 2 | `motor_steer1` ID 6 | 259.69° |
 
-[正解](../urdf.md)按 `wheels` 顺序生成 3×6 矩阵。逆解沿用 DTS 的右向、前向偏移量，
-换算到 URDF 为 `(offset_y, -offset_x) / 10000` 米。改动机械尺寸时需同步两处。
+`wheels` 用 `URDF_WHEEL(label)` 指定轮序。只需在 `robot.urdf` 修改舵轴位置，
+构建时会同步生成逆解偏移和 3×6 正解矩阵。
+若关闭 URDF，需将宏替换为[带实际偏移的 DTS 引用](../urdf.md)，如前轮 `<&steerwheel3 0 2973>`。
 
 ## 单位与控制
 

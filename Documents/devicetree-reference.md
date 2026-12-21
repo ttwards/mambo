@@ -189,7 +189,7 @@ MIT controller 参数节点。
 
 | 属性 | 类型 | 必需 | 说明 |
 | --- | --- | --- | --- |
-| `wheels` | phandle-array | 是 | 轮组（wheel）节点列表，`specifier` 为 `offset_x`、`offset_y`。 |
+| `wheels` | phandle-array | 是 | 轮组列表。填写向右、向前的偏移量（0.1 mm），或用 [`URDF_WHEEL(label)`](urdf.md) 从 URDF 取得轮位。 |
 | `angle-pid` | phandle | 是 | 底盘角度 PID。 |
 | `speed-limit` | string | 否 | 速度限制。 |
 | `track_angle` | boolean | 否 | 启用角度跟踪。 |

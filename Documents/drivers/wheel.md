@@ -145,19 +145,18 @@ Kconfig：
 
 - 当前状态
 - 当前目标
-- 计算出的轮子 RPM
 
 ### 运行时行为
 
 `steerwheel_set_speed()`：
 
-- 从电机驱动读取当前转向角
 - 当请求速度低于内部 epsilon 时立即停止驱动电机
 - 计算目标角以最小化转向行程
 - 当翻转 180 度可缩短转向路径时，可选地反向驱动轮子
 - 按角度向转向电机下发命令，并向轮电机下发速度命令
 
-启用 `multi_turn` 后，目标角演化以历史目标为基准，而非仅相对当前角度做闭合处理，从而允许转向轴跨圈连续运动。
+行驶和静止对齐共用 `steerwheel_select_target()`。单圈模式以实测舵角为基准，绝对角差在 [90°, 270°) 时翻转。
+`multi_turn` 模式以历史目标为基准，角差归一到 ±180° 后，绝对值超过 90° 才翻转。
 
 `steerwheel_set_static()`：
 
@@ -256,6 +255,6 @@ Kconfig：
 
 - `samples/chassis/boards/robomaster_board_c.overlay`
 
-该覆盖文件实例化三个 `ares,steerwheel` 设备，并通过 `wheels = <...>` phandle 连接到底盘节点。
+该覆盖文件实例化三个 `ares,steerwheel` 设备，并通过 `wheels` 中的 `URDF_WHEEL(label)` 连接到底盘节点。
 
 `tests/native_sim/wheel_chassis` 覆盖舵轮零偏、正反转、停车、离线和麦轮投影。
