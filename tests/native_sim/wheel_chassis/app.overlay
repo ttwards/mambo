@@ -2,6 +2,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/* R1 front module, with each combination of motor directions. */
+#define FRONT_MODULE \
+	compatible = "ares,steerwheel"; \
+	steer-motor = <&steer_motor>; \
+	wheel-motor = <&steer_drive_motor>; \
+	wheel-radius = "0.0555"; \
+	angle-offset = "185";
+
 / {
 	test_pid: test_pid {
 		compatible = "pid,single";
@@ -61,6 +69,33 @@
 		angle-offset = "15";
 		inverse-steer;
 		inverse-wheel;
+	};
+
+	front_normal: front_normal {
+		FRONT_MODULE
+	};
+
+	front_drive: front_drive {
+		FRONT_MODULE
+		inverse-wheel;
+	};
+
+	front_steer: front_steer {
+		FRONT_MODULE
+		inverse-steer;
+	};
+
+	front_both: front_both {
+		FRONT_MODULE
+		inverse-steer;
+		inverse-wheel;
+	};
+
+	front_continuous: front_continuous {
+		FRONT_MODULE
+		inverse-steer;
+		inverse-wheel;
+		multi_turn;
 	};
 
 	chassis_wheel0: chassis_wheel0 {
