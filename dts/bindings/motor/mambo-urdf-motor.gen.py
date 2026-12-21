@@ -3,7 +3,7 @@
 
 def generate(ctx, node):
     prop = node.props.get("urdf-joint")
-    if prop is None:
+    if ctx.frames is None or prop is None:
         return None
     joints = ctx.frames.joints
     if prop.val not in joints:

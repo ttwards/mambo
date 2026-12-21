@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <mambo/dt-bindings/chassis.h>
+
 / {
 	chassis: chassis {
 		compatible = "ares,chassis";
 		status = "okay";
-		wheels = <&steerwheel3  0 2973>,
-				<&steerwheel1 2575 (-1487)>,
-				<&steerwheel2 (-2575) (-1487)>;
+		wheels = URDF_WHEEL(steerwheel3), URDF_WHEEL(steerwheel1),
+			 URDF_WHEEL(steerwheel2);
 		angle-pid = <&chassis_roll_angle_pid>;
 		max_linear_accel = "6";
 		max_gyro = "20";

@@ -2,15 +2,14 @@
 """Evaluate binding-local model providers using Zephyr's merged devicetree."""
 
 import argparse
+import math
 import pickle
 import re
 import runpy
+import struct
 import sys
 from functools import lru_cache
 from pathlib import Path
-
-import numpy as np
-from frames import Frames
 
 BINDINGS = Path(__file__).resolve().parents[2] / "dts" / "bindings"
 
@@ -93,30 +92,44 @@ class GeneratorContext:
             if name in seen:
                 raise ValueError(f"{node.path}: duplicate output {field}")
             seen.add(name)
-            data = np.asarray(value, dtype=np.float32)
-            if not data.size or not np.isfinite(data).all():
-                raise ValueError(f"{node.path}: invalid data for {field}")
+            try:
+                data = initializer(value)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError(f"{node.path}: invalid data for {field}") from exc
             lines.append(f"#define MAMBO_HAS_URDF_{node.dep_ordinal}_{field} 1")
-            lines.append(f"#define {name} {initializer(data)}")
+            lines.append(f"#define {name} {data}")
         return "\n".join(lines) + "\n"
 
 
 def initializer(value):
-    if value.ndim == 0:
-        return f"{value.item():.9e}f"
-    return "{" + ", ".join(initializer(item) for item in value) + "}"
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if isinstance(value, (tuple, list)):
+        if not value:
+            raise ValueError("empty initializer")
+        return "{" + ", ".join(initializer(item) for item in value) + "}"
+    scalar = struct.unpack("f", struct.pack("f", float(value)))[0]
+    if not math.isfinite(scalar):
+        raise ValueError("non-finite float")
+    return f"{scalar:.9e}f"
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for arg in ("zephyr-base", "edt", "urdf", "out"):
+    for arg in ("zephyr-base", "edt", "out"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--urdf", type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.zephyr_base / "scripts/dts/python-devicetree/src"))
     # Only load trusted build artifacts and binding providers.
     with args.edt.open("rb") as stream:
         edt = pickle.load(stream)
-    ctx = GeneratorContext(edt, Frames(args.urdf))
+    frames = None
+    if args.urdf:
+        from frames import Frames
+
+        frames = Frames(args.urdf)
+    ctx = GeneratorContext(edt, frames)
     output = ctx.render()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_suffix(".tmp")
@@ -128,4 +141,4 @@ if __name__ == "__main__":
     try:
         main()
     except ValueError as error:
-        sys.exit(f"Mambo URDF: {error}")
+        sys.exit(f"Mambo model: {error}")

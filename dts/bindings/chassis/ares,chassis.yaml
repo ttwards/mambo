@@ -13,6 +13,10 @@ properties:
     type: phandle-array
     required: true
     specifier-space: wheel
+    description: |
+      Signed right and forward offsets in 0.1 mm units, in wheel order.
+      A complete URDF binding overrides the offsets for both solvers.
+      Use URDF_WHEEL(label) from <mambo/dt-bindings/chassis.h> to require it.
   speed-limit:
     type: string
   angle-pid:

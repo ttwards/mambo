@@ -2,25 +2,26 @@
 """A centered wheel measures the planar velocity at its steering pivot."""
 
 from math import dist, hypot
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 
 class Wheel(NamedTuple):
     joints: tuple
-    position: tuple
+    position: Optional[tuple]
     rolling_basis: tuple
 
-    @property
-    def jacobian(self):
-        x, y = self.position
-        return ((1, 0, -y), (0, 1, x))
+
+# The legacy wheel API measures a clockwise steering angle from forward.
+DTS_WHEEL = Wheel((), None, ((1, 0), (0, -1)))
 
 
 def generate(ctx, node):
+    if ctx.frames is None:
+        return DTS_WHEEL
     steer = ctx.resolve(node.props["steer-motor"].val, optional=True)
     drive = ctx.resolve(node.props["wheel-motor"].val, optional=True)
     if steer is None and drive is None:
-        return None
+        return DTS_WHEEL
     if steer is None or drive is None:
         raise ValueError("both steering and drive motors need urdf-joint")
     for joint in (steer, drive):
@@ -52,4 +53,5 @@ def generate(ctx, node):
 
 
 def emit(ctx, node, wheel):
-    yield "position", wheel.position
+    if wheel.position is not None:
+        yield "position", wheel.position

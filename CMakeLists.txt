@@ -35,4 +35,6 @@ add_subdirectory(drivers)
 add_subdirectory(lib)
 add_subdirectory(include)
 
-add_subdirectory_ifdef(CONFIG_MAMBO_URDF scripts/urdf)
+if(CONFIG_MAMBO_URDF OR CONFIG_CHASSIS)
+  add_subdirectory(scripts/urdf)
+endif()

@@ -94,7 +94,6 @@ static void chassis_note_target_update(chassis_data_t *data)
 
 K_TIMER_DEFINE(chassis_timer, chassis_timer_cb, NULL);
 
-#ifdef CONFIG_MAMBO_URDF
 static void chassis_update_feedback(chassis_data_t *data, const chassis_cfg_t *cfg)
 {
 	float twist[3] = {0};
@@ -121,14 +120,13 @@ static void chassis_update_feedback(chassis_data_t *data, const chassis_cfg_t *c
 	data->chassis_status.speedY = twist[1];
 	data->chassis_status.gyro = twist[2];
 }
-#endif
 
 int cchassis_init(const struct device *dev)
 {
 	chassis_data_t *data = dev->data;
 	const chassis_cfg_t *cfg = dev->config;
 	for (int idx = 0; idx < CHASSIS_WHEEL_COUNT; idx++) {
-		float arc;
+		float arc = 0.0f;
 		arm_atan2_f32(cfg->pos_Y_offset[idx], cfg->pos_X_offset[idx], &arc);
 
 		data->angle_to_center[idx] = -RAD2DEG(arc) + 90.0f;
@@ -136,13 +134,11 @@ int cchassis_init(const struct device *dev)
 				     cfg->pos_Y_offset[idx] * cfg->pos_Y_offset[idx],
 			     &data->distance_to_center[idx]);
 	}
-#ifdef CONFIG_MAMBO_URDF
 	if (cfg->rolling_fk) {
 		data->chassis_status.speedX = NAN;
 		data->chassis_status.speedY = NAN;
 		data->chassis_status.gyro = NAN;
 	}
-#endif
 	data->currTime = k_cycle_get_32();
 	data->prevTime = data->currTime - 100;
 
@@ -401,11 +397,9 @@ void chassis_thread_entry(void *arg1, void *arg2, void *arg3)
 #else
 		cchassis_resolve(data, cfg);
 #endif
-#ifdef CONFIG_MAMBO_URDF
 		if (cfg->rolling_fk) {
 			chassis_update_feedback(data, cfg);
 		}
-#endif
 	}
 }
 
