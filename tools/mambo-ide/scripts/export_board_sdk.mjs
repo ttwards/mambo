@@ -660,6 +660,43 @@ function detectWestPythonDir() {
   return null;
 }
 
+function detectKconfiglibPythonDir() {
+  for (const py of ['python3', 'python']) {
+    try {
+      const out = execFileSync(
+        py,
+        ['-c', 'import os, kconfiglib; print(os.path.abspath(kconfiglib.__file__))'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim();
+      if (out && fs.existsSync(out)) {
+        if (path.basename(out) === '__init__.py') {
+          return { kind: 'dir', path: path.dirname(out) };
+        }
+        return { kind: 'file', path: out };
+      }
+    } catch {
+      // try next interpreter
+    }
+  }
+  return null;
+}
+
+const CORE_DTS_BINDING_SUBDIRS = [
+  'base',
+  'gpio',
+  'spi',
+  'i2c',
+  'can',
+  'serial',
+  'pwm',
+  'adc',
+  'clock',
+  'pinctrl',
+  'dma',
+  'arm',
+  'st',
+];
+
 function collectPythonInternals(workspace) {
   const pyFiles = {};
   const MAX_PY_FILE_BYTES = 512 * 1024;
@@ -711,6 +748,16 @@ function collectPythonInternals(workspace) {
     scanTree(westDir, '/sdk/python/west', new Set(['.py']));
   }
 
+  const kconfiglibLoc = detectKconfiglibPythonDir();
+  if (kconfiglibLoc) {
+    if (kconfiglibLoc.kind === 'dir') {
+      scanTree(kconfiglibLoc.path, '/sdk/python/kconfiglib', new Set(['.py']));
+    } else {
+      addPyFile(kconfiglibLoc.path, '/sdk/python/kconfiglib/kconfiglib.py');
+      addPyFile(kconfiglibLoc.path, '/sdk/python/kconfiglib.py');
+    }
+  }
+
   const zephyrScripts = path.join(workspace, 'zephyr', 'scripts');
   if (fs.existsSync(zephyrScripts)) {
     scanTree(path.join(zephyrScripts, 'west_commands'), '/sdk/python/zephyr/scripts/west_commands', pyExts);
@@ -731,6 +778,40 @@ function collectPythonInternals(workspace) {
   const mamboDir = fs.existsSync(path.join(workspace, 'mambo')) ? path.join(workspace, 'mambo') : workspace;
   scanTree(path.join(mamboDir, 'scripts'), '/sdk/python/mambo/scripts', pyExts);
   addPyFile(path.join(mamboDir, 'west.yml'), '/sdk/python/mambo/west.yml');
+
+  // Within remaining budget (< MAX_TOTAL_BYTES, strictly under 25 MB compressed SDK limit),
+  // export core Zephyr & Mambo Devicetree YAML bindings so browser Pyodide edtlib can regenerate headers.
+  const yamlExts = new Set(['.yaml', '.yml']);
+  const zephyrBindingsDir = path.join(workspace, 'zephyr', 'dts', 'bindings');
+  if (fs.existsSync(zephyrBindingsDir) && totalBytes < MAX_TOTAL_BYTES) {
+    let rootEntries = [];
+    try {
+      rootEntries = fs.readdirSync(zephyrBindingsDir, { withFileTypes: true });
+    } catch {
+      rootEntries = [];
+    }
+    for (const ent of rootEntries) {
+      if (totalBytes >= MAX_TOTAL_BYTES) break;
+      if (ent.isFile() && yamlExts.has(path.extname(ent.name))) {
+        addPyFile(
+          path.join(zephyrBindingsDir, ent.name),
+          `/sdk/python/zephyr/dts/bindings/${ent.name}`,
+        );
+      }
+    }
+    for (const sub of CORE_DTS_BINDING_SUBDIRS) {
+      if (totalBytes >= MAX_TOTAL_BYTES) break;
+      const subDir = path.join(zephyrBindingsDir, sub);
+      if (fs.existsSync(subDir)) {
+        scanTree(subDir, `/sdk/python/zephyr/dts/bindings/${sub}`, yamlExts);
+      }
+    }
+  }
+
+  const mamboBindingsDir = path.join(mamboDir, 'dts', 'bindings');
+  if (fs.existsSync(mamboBindingsDir) && totalBytes < MAX_TOTAL_BYTES) {
+    scanTree(mamboBindingsDir, '/sdk/python/mambo/dts/bindings', yamlExts);
+  }
 
   return pyFiles;
 }

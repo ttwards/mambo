@@ -1,0 +1,929 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import esbuild from 'esbuild';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ideRoot = path.resolve(__dirname, '../../..');
+
+// ==================== 轻量可控 vscode Mock ====================
+
+interface MockUri {
+  scheme: string;
+  path: string;
+  toString(): string;
+}
+
+interface MockWebview {
+  cspSource: string;
+  html: string;
+  options?: Record<string, unknown>;
+  postedMessages: Array<Record<string, unknown>>;
+  postMessage(msg: Record<string, unknown>): Promise<boolean>;
+  onDidReceiveMessage(cb: (msg: Record<string, unknown>) => void): { dispose(): void };
+  emitMessage(msg: Record<string, unknown>): void;
+}
+
+interface MockWebviewPanel {
+  viewType: string;
+  title: string;
+  viewColumn: number;
+  revealed: number;
+  disposed: boolean;
+  webview: MockWebview;
+  reveal(column?: number): void;
+  onDidDispose(cb: () => void): { dispose(): void };
+  dispose(): void;
+}
+
+interface MockWebviewView {
+  webview: MockWebview;
+  disposed: boolean;
+  onDidDispose(cb: () => void): { dispose(): void };
+  dispose(): void;
+}
+
+function makeUri(raw: string): MockUri {
+  const m = /^([^:]+):(.*)$/.exec(raw);
+  const scheme = m ? m[1] : 'file';
+  const p = m ? m[2] : raw;
+  return {
+    scheme,
+    path: p,
+    toString: () => `${scheme}:${p}`,
+  };
+}
+
+function createMockWebview(): MockWebview {
+  const msgListeners: Array<(msg: Record<string, unknown>) => void> = [];
+  const postedMessages: Array<Record<string, unknown>> = [];
+  return {
+    cspSource: 'https://vscode-webview.local',
+    html: '',
+    postedMessages,
+    async postMessage(msg: Record<string, unknown>) {
+      postedMessages.push(msg);
+      return true;
+    },
+    onDidReceiveMessage(cb: (msg: Record<string, unknown>) => void) {
+      msgListeners.push(cb);
+      return {
+        dispose() {
+          const idx = msgListeners.indexOf(cb);
+          if (idx >= 0) msgListeners.splice(idx, 1);
+        },
+      };
+    },
+    emitMessage(msg: Record<string, unknown>) {
+      for (const listener of [...msgListeners]) {
+        listener(msg);
+      }
+    },
+  };
+}
+
+function createMockWebviewView(): MockWebviewView {
+  const disposeListeners: Array<() => void> = [];
+  return {
+    webview: createMockWebview(),
+    disposed: false,
+    onDidDispose(cb: () => void) {
+      disposeListeners.push(cb);
+      return {
+        dispose() {
+          const idx = disposeListeners.indexOf(cb);
+          if (idx >= 0) disposeListeners.splice(idx, 1);
+        },
+      };
+    },
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      for (const listener of [...disposeListeners]) {
+        listener();
+      }
+    },
+  };
+}
+
+const harness = {
+  panels: [] as MockWebviewPanel[],
+  quickPickCalls: [] as Array<{ items: unknown[]; options: unknown }>,
+  nextQuickPickResult: undefined as unknown,
+  nextSaveDialogResult: undefined as MockUri | undefined,
+  savedFiles: new Map<string, Uint8Array>(),
+  reset() {
+    this.panels = [];
+    this.quickPickCalls = [];
+    this.nextQuickPickResult = undefined;
+    this.nextSaveDialogResult = undefined;
+    this.savedFiles.clear();
+  },
+};
+
+const mockVscode = {
+  ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2 },
+  Uri: {
+    file: (fsPath: string) => makeUri(`file://${fsPath.startsWith('/') ? '' : '/'}${fsPath}`),
+    parse: (raw: string) => makeUri(raw),
+  },
+  workspace: {
+    fs: {
+      async writeFile(uri: MockUri, content: Uint8Array): Promise<void> {
+        harness.savedFiles.set(uri.toString(), new Uint8Array(content));
+      },
+    },
+  },
+  window: {
+    createWebviewPanel(viewType: string, title: string, viewColumn: number): MockWebviewPanel {
+      const disposeListeners: Array<() => void> = [];
+      const panel: MockWebviewPanel = {
+        viewType,
+        title,
+        viewColumn,
+        revealed: 0,
+        disposed: false,
+        webview: createMockWebview(),
+        reveal() {
+          this.revealed += 1;
+        },
+        onDidDispose(cb: () => void) {
+          disposeListeners.push(cb);
+          return {
+            dispose() {
+              const idx = disposeListeners.indexOf(cb);
+              if (idx >= 0) disposeListeners.splice(idx, 1);
+            },
+          };
+        },
+        dispose() {
+          if (this.disposed) return;
+          this.disposed = true;
+          for (const listener of [...disposeListeners]) {
+            listener();
+          }
+        },
+      };
+      harness.panels.push(panel);
+      return panel;
+    },
+    async showQuickPick(items: unknown[], options?: unknown) {
+      harness.quickPickCalls.push({ items, options });
+      return harness.nextQuickPickResult;
+    },
+    async showSaveDialog() {
+      return harness.nextSaveDialogResult;
+    },
+  },
+};
+
+function loadBundledModule<T>(entryRelPath: string): T {
+  const entryAbs = path.resolve(ideRoot, entryRelPath);
+  const result = esbuild.buildSync({
+    entryPoints: [entryAbs],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    target: 'node22',
+    write: false,
+    external: ['vscode'],
+  });
+  const code = result.outputFiles[0].text;
+  const nodeRequire = createRequire(import.meta.url);
+  const customRequire = (id: string) => {
+    if (id === 'vscode') return mockVscode;
+    return nodeRequire(id);
+  };
+  const mod = { exports: {} as T };
+  const fn = new Function('require', 'module', 'exports', '__filename', '__dirname', code);
+  fn(customRequire, mod, mod.exports, entryAbs, path.dirname(entryAbs));
+  return mod.exports;
+}
+
+const liveWatchMod = loadBundledModule<typeof import('../src/live-watch-view.ts')>(
+  'packages/vscode-ext/src/live-watch-view.ts'
+);
+const hexMemoryMod = loadBundledModule<typeof import('../src/hex-memory-view.ts')>(
+  'packages/vscode-ext/src/hex-memory-view.ts'
+);
+const buildAnalyzerMod = loadBundledModule<typeof import('../src/build-analyzer-view.ts')>(
+  'packages/vscode-ext/src/build-analyzer-view.ts'
+);
+const pinoutMod = loadBundledModule<typeof import('../src/pinout-dts-view.ts')>(
+  'packages/vscode-ext/src/pinout-dts-view.ts'
+);
+const menuconfigMod = loadBundledModule<typeof import('../src/kconfig-menuconfig-view.ts')>(
+  'packages/vscode-ext/src/kconfig-menuconfig-view.ts'
+);
+const crashMod = loadBundledModule<typeof import('../src/crash-inspector-view.ts')>(
+  'packages/vscode-ext/src/crash-inspector-view.ts'
+);
+const consoleMod = loadBundledModule<typeof import('../src/target-console-view.ts')>(
+  'packages/vscode-ext/src/target-console-view.ts'
+);
+
+function assertStrictWebviewHtmlSecurity(html: string, panelName: string): void {
+  const cspMatch = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html);
+  assert.ok(cspMatch, `${panelName}: 必须包含 CSP meta 标签`);
+  const csp = cspMatch[1];
+  assert.ok(csp.includes("default-src 'none'"), `${panelName}: CSP 必须限制 default-src 'none'`);
+  assert.ok(!csp.includes('unsafe-eval'), `${panelName}: CSP 绝不允许 unsafe-eval`);
+
+  const nonceCspMatch = /script-src 'nonce-([A-Za-z0-9]+)'/.exec(csp);
+  assert.ok(nonceCspMatch, `${panelName}: CSP 必须声明 script-src nonce`);
+  const nonce = nonceCspMatch[1];
+  assert.ok(
+    html.includes(`<script nonce="${nonce}">`),
+    `${panelName}: <script> 标签 nonce 必须与 CSP 一致`
+  );
+
+  // 解析 Webview 内联脚本并校验 JavaScript 语法 100% 合法
+  const scriptMatch = new RegExp(`<script nonce="${nonce}">([\\s\\S]*?)</script>`).exec(html);
+  assert.ok(scriptMatch && scriptMatch[1].trim().length > 0, `${panelName}: 应包含非空脚本块`);
+  assert.doesNotThrow(
+    () => new vm.Script(scriptMatch[1], { filename: `${panelName}-webview.js` }),
+    `${panelName}: Webview 内联脚本必须通过 JS 语法校验`
+  );
+
+  assert.ok(!/\beval\s*\(/.test(html), `${panelName}: 禁止使用 eval()`);
+  assert.ok(!/\bnew\s+Function\s*\(/.test(html), `${panelName}: 禁止使用 new Function()`);
+  assert.ok(!html.includes('innerHTML'), `${panelName}: 禁止使用 innerHTML 防止 XSS 注入`);
+  assert.ok(
+    html.includes('var(--vscode-'),
+    `${panelName}: 必须使用 VS Code 原生主题 CSS 变量`
+  );
+}
+
+function latestState(webview: MockWebview): Record<string, unknown> {
+  const found = [...webview.postedMessages].reverse().find((m) => m.type === 'state');
+  assert.ok(found && found.state && typeof found.state === 'object', '应推送 state 消息');
+  return found.state as Record<string, unknown>;
+}
+
+// ==================== 1. Live Watch 视图测试 ====================
+
+test('1. Live Watch: CSP/XSS 安全、轮询频率、ELF 选符号、Sparkline 与 Level 2 安全写入', async () => {
+  harness.reset();
+
+  const writeCalls: Array<Record<string, unknown>> = [];
+  const pollStates: Array<{ running: boolean; rateHz: number }> = [];
+
+  const provider = new liveWatchMod.MamboLiveWatchViewProvider({
+    getProbeName: () => 'ST-Link V3 (SWD)',
+    resolveExpression: async (expr) => {
+      if (expr === 'g_imu_hz') return { address: 0x20001000, size: 4, suggestedType: 'f32' };
+      return undefined;
+    },
+    listElfSymbols: async () => [
+      { name: 'motors[0].rpm', address: 0x20001020, size: 4, section: '.bss', type: 'object' },
+    ],
+    pollValues: async (entries) => ({
+      probeName: 'ST-Link V3 (SWD)',
+      values: entries.map((e, idx) => ({
+        id: e.id,
+        value: idx === 0 ? 1000.25 : 4200,
+      })),
+    }),
+    writeValue: async (req) => {
+      writeCalls.push({ ...req });
+      if (req.value === 'CANCEL') {
+        return { ok: false, cancelled: true };
+      }
+      return { ok: true, newValue: Number(req.value), message: 'Level 2 确认写入成功' };
+    },
+    onPollingStateChange: (running, rateHz) => pollStates.push({ running, rateHz }),
+  });
+
+  assert.equal(liveWatchMod.MamboLiveWatchViewProvider.viewType, 'mambo.liveWatch');
+
+  const view = createMockWebviewView();
+  provider.resolveWebviewView(view as unknown as import('vscode').WebviewView);
+
+  assertStrictWebviewHtmlSecurity(view.webview.html, 'live-watch-view');
+  assert.ok(view.webview.html.includes('1 Hz'));
+  assert.ok(view.webview.html.includes('20 Hz'));
+  assert.ok(view.webview.html.includes('从 ELF 选择符号'));
+  assert.ok(view.webview.html.includes('Level 2 安全写入'));
+
+  // 添加普通符号与含恶意 HTML 的表达式，确保安全存储
+  view.webview.emitMessage({ type: 'addExpression', expression: 'g_imu_hz' });
+  view.webview.emitMessage({ type: 'addExpression', expression: '<img src=x onerror=alert(1)>' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(provider.getEntries().length, 2);
+  const imuEntry = provider.getEntries()[0];
+  assert.equal(imuEntry.address, 0x20001000);
+  assert.equal(imuEntry.type, 'f32');
+
+  // 切换采样率并轮询一次
+  view.webview.emitMessage({ type: 'setRate', rateHz: 20 });
+  assert.equal(provider.getSampleRateHz(), 20);
+  await provider.pollOnce();
+  assert.equal(provider.getEntries()[0].formattedValue, '1000.25');
+  assert.deepEqual(provider.getEntries()[0].history, [1000.25]);
+
+  // 通过 QuickPick 从 ELF 选择符号
+  harness.nextQuickPickResult = {
+    label: 'motors[0].rpm',
+    symbol: { name: 'motors[0].rpm', address: 0x20001020, size: 4, section: '.bss' },
+  };
+  await provider.pickElfSymbol();
+  assert.equal(harness.quickPickCalls.length, 1);
+  assert.equal(provider.getEntries().length, 3);
+
+  // Level 2 写入回调测试（确认成功 & 取消）
+  const writeOk = await provider.requestWriteValue(imuEntry.id, '500.5');
+  assert.equal(writeOk.ok, true);
+  assert.equal(writeCalls.length, 1);
+  assert.equal(writeCalls[0].expression, 'g_imu_hz');
+  assert.equal(provider.getEntries()[0].formattedValue, '500.5');
+
+  const writeCancel = await provider.requestWriteValue(imuEntry.id, 'CANCEL');
+  assert.equal(writeCancel.cancelled, true);
+
+  // 启动与停止轮询并清理
+  view.webview.emitMessage({ type: 'togglePolling' });
+  assert.equal(provider.isPolling(), true);
+  view.webview.emitMessage({ type: 'togglePolling' });
+  assert.equal(provider.isPolling(), false);
+  assert.equal(pollStates.length, 2);
+
+  provider.dispose();
+});
+
+// ==================== 2. Hex Memory 视图测试 ====================
+
+test('2. Hex Memory: 预设段、多类型解码、变化字节高亮与安全门禁写入', async () => {
+  harness.reset();
+
+  const mem = new Uint8Array(256);
+  const dv = new DataView(mem.buffer);
+  dv.setFloat32(0, 3.5, true); // 0x40600000 -> 00 00 60 40
+  mem[4] = 0x41; // 'A'
+
+  const writeReqs: Array<{ address: number; valueType: string; bytes: Uint8Array }> = [];
+
+  const panelCtrl = new hexMemoryMod.MamboHexMemoryPanel({
+    getBoard: () => 'robomaster_board_c',
+    readMemory: async (address, length) => ({
+      address,
+      bytes: mem.slice(0, length),
+      probeName: 'Mock-STLink',
+    }),
+    resolveSymbol: async (q) => (q === 'g_pid' ? { name: 'g_pid', address: 0x20000100, size: 16 } : undefined),
+    writeMemory: async (req) => {
+      writeReqs.push({ address: req.address, valueType: req.valueType, bytes: req.rawBytes });
+      mem.set(req.rawBytes, req.address - 0x20000000);
+      return { ok: true, message: 'Level 2 内存写入完成' };
+    },
+  });
+
+  assert.equal(hexMemoryMod.MamboHexMemoryPanel.viewType, 'mambo.hexMemory');
+
+  await panelCtrl.openPanel({ addressOrSymbol: '0x20000000', length: 256 });
+  assert.equal(harness.panels.length, 1);
+  const panel = harness.panels[0];
+  assertStrictWebviewHtmlSecurity(panel.webview.html, 'hex-memory-view');
+  assert.ok(panel.webview.html.includes('写入目标内存 (Level 2)'));
+
+  // 复用面板校验
+  await panelCtrl.openPanel();
+  assert.equal(harness.panels.length, 1);
+  assert.equal(panel.revealed, 1);
+
+  // 验证预设列表含 SRAM / CCM/DTCM / FLASH / RCC / CAN1 / TIM1 / SPI1
+  const presets = hexMemoryMod.getDefaultMemoryPresets('robomaster_board_c').map((p) => p.label);
+  for (const expected of ['SRAM', 'CCM/DTCM', 'FLASH', 'RCC', 'CAN1', 'TIM1', 'SPI1']) {
+    assert.ok(presets.includes(expected), `应包含芯片段预设 ${expected}`);
+  }
+
+  // 解码检视验证
+  const decoded0 = hexMemoryMod.decodeMemoryAtOffset(mem, 0, 0x20000000, true);
+  assert.ok(decoded0);
+  assert.equal(decoded0.f32, '3.5');
+  assert.equal(decoded0.u32, String(0x40600000));
+  const decoded4 = hexMemoryMod.decodeMemoryAtOffset(mem, 4, 0x20000000, true);
+  assert.equal(decoded4?.ascii, "'A'");
+  assert.equal(decoded4?.hex, '0x41');
+
+  // 模拟单步写入并验证 changedOffsets 高亮
+  const writeRes = await panelCtrl.writeAtOffset(4, 'u8', '66'); // 'B' = 0x42
+  assert.equal(writeRes.ok, true);
+  assert.equal(writeReqs.length, 1);
+  assert.equal(writeReqs[0].address, 0x20000004);
+  assert.deepEqual(Array.from(writeReqs[0].bytes), [0x42]);
+
+  const st = latestState(panel.webview);
+  assert.deepEqual(st.changedOffsets, [4]);
+
+  // 符号跳转测试
+  panel.webview.emitMessage({ type: 'readAddress', query: 'g_pid', length: 128 });
+  await new Promise((r) => setTimeout(r, 15));
+  const stSym = latestState(panel.webview);
+  assert.equal(stSym.address, 0x20000100);
+  assert.equal(stSym.activeSymbol, 'g_pid');
+
+  panelCtrl.dispose();
+});
+
+// ==================== 3. Build Analyzer 视图测试 ====================
+
+test('3. Build Analyzer: Squarified Treemap 算法、内存 Δ 胶囊、栈风险≥80% 与源码跳转', async () => {
+  harness.reset();
+
+  const openedLocations: Array<{ file: string; line?: number }> = [];
+  const sampleReport = {
+    app: 'samples/gimbal',
+    board: 'robomaster_board_c' as const,
+    boardDisplayName: 'DJI Board C (STM32F407IG)',
+    regions: [
+      { name: 'FLASH', kind: 'flash' as const, usedBytes: 184320, totalBytes: 1048576, deltaBytes: 1024 },
+      { name: 'SRAM', kind: 'ram' as const, usedBytes: 65536, totalBytes: 131072, deltaBytes: -512 },
+      { name: 'CCM', kind: 'ram' as const, usedBytes: 16384, totalBytes: 65536, deltaBytes: 0 },
+    ],
+    modules: [
+      { path: 'samples/gimbal', flashBytes: 42000, ramBytes: 18000, flashDeltaBytes: 512 },
+      { path: 'zephyr/kernel', flashBytes: 68000, ramBytes: 24000, flashDeltaBytes: 0 },
+      { path: 'drivers/ares/motor', flashBytes: 34000, ramBytes: 12000, flashDeltaBytes: -128 },
+    ],
+    symbols: [
+      {
+        name: 'imu_eskf_update',
+        section: '.text',
+        region: 'flash' as const,
+        modulePath: 'samples/gimbal',
+        sizeBytes: 4860,
+        deltaBytes: 256,
+        file: 'samples/gimbal/src/imu.c',
+        line: 88,
+      },
+    ],
+    stacks: [
+      {
+        name: 'imu_thread',
+        source: 'combined' as const,
+        staticBytes: 1520,
+        runtimeHighWaterBytes: 1720,
+        stackSizeBytes: 2048,
+      },
+      {
+        name: 'idle',
+        source: 'runtime' as const,
+        runtimeHighWaterBytes: 128,
+        stackSizeBytes: 512,
+      },
+    ],
+  };
+
+  // 验证 Squarified Treemap 面积总和守恒且所有矩形在画布内
+  const rects = buildAnalyzerMod.computeSquarifiedTreemap(
+    [
+      { id: '1', label: 'kernel', path: 'zephyr/kernel', value: 68000 },
+      { id: '2', label: 'gimbal', path: 'samples/gimbal', value: 42000 },
+      { id: '3', label: 'motor', path: 'drivers/motor', value: 34000 },
+    ],
+    1000,
+    260
+  );
+  assert.equal(rects.length, 3);
+  const sumArea = rects.reduce((acc, r) => acc + r.width * r.height, 0);
+  assert.ok(Math.abs(sumArea - 260_000) < 1e-3, 'Treemap 总面积应等于画布面积');
+  for (const r of rects) {
+    assert.ok(r.x >= -1e-6 && r.y >= -1e-6 && r.x + r.width <= 1000.01 && r.y + r.height <= 260.01);
+  }
+
+  const panelCtrl = new buildAnalyzerMod.MamboBuildAnalyzerPanel({
+    analyzeBuild: async () => sampleReport,
+    openLocation: async (file, line) => {
+      openedLocations.push({ file, line });
+    },
+  });
+
+  assert.equal(buildAnalyzerMod.MamboBuildAnalyzerPanel.viewType, 'mambo.buildAnalyzer');
+  await panelCtrl.openPanel();
+  const panel = harness.panels[0];
+  assertStrictWebviewHtmlSecurity(panel.webview.html, 'build-analyzer-view');
+  assert.ok(panel.webview.html.includes('Squarified Treemap'));
+  assert.ok(panel.webview.html.includes('栈水位与静态栈风险'));
+
+  const st = latestState(panel.webview);
+  const stacks = st.stacks as Array<{ name: string; highRisk: boolean; percent: number }>;
+  assert.equal(stacks[0].name, 'imu_thread');
+  assert.equal(stacks[0].highRisk, true);
+  assert.ok(stacks[0].percent >= 80);
+  assert.equal(stacks[1].highRisk, false);
+
+  panel.webview.emitMessage({
+    type: 'openLocation',
+    file: 'samples/gimbal/src/imu.c',
+    line: 88,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(openedLocations, [{ file: 'samples/gimbal/src/imu.c', line: 88 }]);
+
+  panelCtrl.dispose();
+});
+
+// ==================== 4. Pinout & DTS 视图测试 ====================
+
+test('4. Pinout & DTS: 引脚冲突检测、外设卡片、DMA 矩阵与 zephyr.dts 直跳', async () => {
+  harness.reset();
+
+  const dtsJumps: Array<{ file: string; line: number }> = [];
+  const report = {
+    board: 'robomaster_board_c' as const,
+    boardDisplayName: 'DJI RoboMaster Board C',
+    mcu: 'STM32F407IGH6',
+    packageType: 'LQFP176',
+    dtsPath: 'build/zephyr/zephyr.dts',
+    pins: [
+      {
+        pin: 'PA5',
+        port: 'PA',
+        pinNumber: 5,
+        peripheral: 'SPI1',
+        signal: 'SCK',
+        category: 'SPI' as const,
+        deviceLabel: 'BMI088',
+        dtsLine: 214,
+      },
+      {
+        pin: 'PA5',
+        port: 'PA',
+        pinNumber: 5,
+        peripheral: 'TIM2',
+        signal: 'CH1',
+        category: 'TIM' as const,
+        dtsLine: 310,
+      },
+      {
+        pin: 'PD0',
+        port: 'PD',
+        pinNumber: 0,
+        peripheral: 'CAN1',
+        signal: 'RX',
+        category: 'CAN' as const,
+        dtsLine: 182,
+      },
+    ],
+    peripherals: [
+      {
+        id: 'spi1',
+        name: 'SPI1',
+        category: 'SPI' as const,
+        targetDevice: 'BMI088',
+        summary: '8 MHz, No DMA, PC4 EXTI4',
+        params: [
+          { key: 'Clock', value: '8 MHz' },
+          { key: 'INT', value: 'PC4 EXTI4' },
+        ],
+        pins: ['PA5', 'PA6', 'PA7', 'PC4'],
+        dmaSummary: 'No DMA',
+        status: 'conflict' as const,
+        dtsLine: 214,
+      },
+      {
+        id: 'can1',
+        name: 'CAN1',
+        category: 'CAN' as const,
+        summary: '1 Mbps Classic CAN',
+        params: [{ key: 'Bitrate', value: '1 Mbps' }],
+        pins: ['PD0', 'PD1'],
+        status: 'okay' as const,
+        dtsLine: 182,
+      },
+    ],
+    dmaAllocations: [
+      { controller: 'DMA2', stream: 'Stream 7', channel: 'Ch 4', peripheral: 'USART1_TX', direction: 'M2P' },
+    ],
+  };
+
+  const conflicts = pinoutMod.detectPinConflicts(report);
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].pin, 'PA5');
+  assert.deepEqual(conflicts[0].peripherals, ['SPI1', 'TIM2']);
+
+  const panelCtrl = new pinoutMod.MamboPinoutInspectorPanel({
+    parsePinout: async () => report,
+    openDtsLocation: async (file, line) => {
+      dtsJumps.push({ file, line });
+    },
+  });
+
+  assert.equal(pinoutMod.MamboPinoutInspectorPanel.viewType, 'mambo.pinoutInspector');
+  await panelCtrl.openPanel();
+  const panel = harness.panels[0];
+  assertStrictWebviewHtmlSecurity(panel.webview.html, 'pinout-dts-view');
+  for (const cat of ['SPI', 'CAN', 'UART', 'I2C', 'TIM', 'ADC', 'GPIO']) {
+    assert.ok(panel.webview.html.includes(`data-cat="${cat}"`), `应含分类筛选按钮 ${cat}`);
+  }
+  assert.ok(panel.webview.html.includes('DMA Stream / Channel'));
+
+  panel.webview.emitMessage({ type: 'openDtsLocation', file: 'build/zephyr/zephyr.dts', line: 214 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(dtsJumps, [{ file: 'build/zephyr/zephyr.dts', line: 214 }]);
+
+  panelCtrl.dispose();
+});
+
+// ==================== 5. Kconfig Menuconfig 视图测试 ====================
+
+test('5. Kconfig Menuconfig: 分类树、编辑 diff、恢复默认与双引擎热重生成状态', async () => {
+  harness.reset();
+
+  const applyPayloads: Array<{ changes: Record<string, unknown>; appPath: string }> = [];
+  let nextEngine: 'pyodide' | 'deterministic-merge' = 'pyodide';
+
+  const panelCtrl = new menuconfigMod.MamboMenuconfigPanel({
+    loadConfig: async () => ({
+      appPath: 'samples/gimbal',
+      prjConfPath: 'samples/gimbal/prj.conf',
+      board: 'robomaster_board_c',
+      symbols: [
+        {
+          name: 'CONFIG_MAIN_STACK_SIZE',
+          prompt: '主线程栈大小',
+          type: 'int',
+          category: 'Zephyr Kernel',
+          value: 2048,
+          defaultValue: 1024,
+          help: '设置 Zephyr main 线程栈字节数',
+        },
+        {
+          name: 'CONFIG_SEGGER_SYSTEMVIEW',
+          prompt: '启用 SEGGER SystemView 追踪',
+          type: 'bool',
+          category: 'Tracing & Logging',
+          value: false,
+          defaultValue: false,
+          dependsOn: ['CONFIG_TRACING'],
+          dependencyMet: true,
+        },
+      ],
+    }),
+    applyAndRegenerate: async (changes, appPath) => {
+      applyPayloads.push({ changes, appPath });
+      return {
+        ok: true,
+        engine: nextEngine,
+        durationMs: nextEngine === 'pyodide' ? 318 : 14,
+      };
+    },
+  });
+
+  assert.equal(menuconfigMod.MamboMenuconfigPanel.viewType, 'mambo.menuconfig');
+  await panelCtrl.openPanel();
+  const panel = harness.panels[0];
+  assertStrictWebviewHtmlSecurity(panel.webview.html, 'kconfig-menuconfig-view');
+  assert.ok(panel.webview.html.includes('应用到 prj.conf 并热重生成'));
+
+  // 修改两项配置
+  panel.webview.emitMessage({ type: 'setValue', name: 'CONFIG_MAIN_STACK_SIZE', value: '4096' });
+  panel.webview.emitMessage({ type: 'setValue', name: 'CONFIG_SEGGER_SYSTEMVIEW', value: true });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(panelCtrl.getPendingChanges(), {
+    CONFIG_MAIN_STACK_SIZE: 4096,
+    CONFIG_SEGGER_SYSTEMVIEW: true,
+  });
+
+  // 应用并验证 Pyodide 真实重生成回显
+  await panelCtrl.applyChanges();
+  assert.equal(applyPayloads.length, 1);
+  assert.equal(applyPayloads[0].appPath, 'samples/gimbal');
+  const st1 = latestState(panel.webview);
+  const lastRes1 = st1.lastApplyResult as { engineLabel: string; durationMs: number };
+  assert.equal(lastRes1.engineLabel, 'Pyodide 真实重生成');
+  assert.equal(lastRes1.durationMs, 318);
+  assert.deepEqual(panelCtrl.getPendingChanges(), {});
+
+  // 恢复默认并验证确定性增量合并回显
+  nextEngine = 'deterministic-merge';
+  panel.webview.emitMessage({ type: 'resetDefault', name: 'CONFIG_MAIN_STACK_SIZE' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(panelCtrl.getPendingChanges(), { CONFIG_MAIN_STACK_SIZE: 1024 });
+
+  await panelCtrl.applyChanges();
+  const st2 = latestState(panel.webview);
+  const lastRes2 = st2.lastApplyResult as { engineLabel: string };
+  assert.equal(lastRes2.engineLabel, '确定性增量合并');
+
+  panelCtrl.dispose();
+});
+
+// ==================== 6. Crash Inspector 视图测试 ====================
+
+test('6. Crash Inspector: Fault 位域自动解码、SWD 采集、JSON 导入、MD 导出与调用栈跳转', async () => {
+  harness.reset();
+
+  // 测试标准 Cortex-M CFSR / HFSR / DFSR / SHCSR 位域解码
+  const bits = crashMod.decodeFaultRegisterBits({
+    cfsr: (1 << 9) | (1 << 15) | (1 << 25), // PRECISERR | BFARVALID | DIVBYZERO
+    hfsr: 1 << 30, // FORCED
+    dfsr: 1 << 1, // BKPT
+    shcsr: 1 << 1, // BUSFAULTACT
+  });
+  const bitNames = bits.map((b) => `${b.register}.${b.bitName}`);
+  assert.ok(bitNames.includes('CFSR.PRECISERR'));
+  assert.ok(bitNames.includes('CFSR.BFARVALID'));
+  assert.ok(bitNames.includes('CFSR.DIVBYZERO'));
+  assert.ok(bitNames.includes('HFSR.FORCED'));
+  assert.ok(bitNames.includes('DFSR.BKPT'));
+  assert.ok(bitNames.includes('SHCSR.BUSFAULTACT'));
+
+  const openedFrames: Array<{ file: string; line: number }> = [];
+  let exportedMd = '';
+
+  const sampleCrash = {
+    board: 'robomaster_board_c' as const,
+    app: 'samples/gimbal',
+    source: 'swd' as const,
+    faultType: 'BusFault (PRECISERR) 升级 HardFault',
+    severity: 'critical' as const,
+    rootCauseZh: '空指针解引用导致精确数据总线错误（BFAR = 0x00000014）。',
+    suggestions: ['检查 motor_dev 指针是否初始化前即被访问', '核对 CAN RX 回调空指针保护'],
+    faultRegisters: {
+      cfsr: (1 << 9) | (1 << 15),
+      hfsr: 1 << 30,
+      dfsr: 0,
+      mmfar: 0,
+      bfar: 0x00000014,
+      shcsr: 0x00070002,
+    },
+    coreRegisters: {
+      pc: 0x08004a2c,
+      lr: 0x08004911,
+      sp: 0x20003f40,
+      xpsr: 0x61000000,
+      r0: 0,
+      r1: 0x14,
+    },
+    backtrace: [
+      {
+        index: 0,
+        address: 0x08004a2c,
+        symbol: 'dji_motor_set_torque',
+        file: 'drivers/motor/dji/motor_dji.c',
+        line: 162,
+      },
+    ],
+  };
+
+  const panelCtrl = new crashMod.MamboCrashInspectorPanel({
+    captureHardwareCrash: async () => sampleCrash,
+    exportMarkdownReport: async (md) => {
+      exportedMd = md;
+      return 'mambo-crash.md';
+    },
+    openSourceLocation: async (file, line) => {
+      openedFrames.push({ file, line });
+    },
+  });
+
+  assert.equal(crashMod.MamboCrashInspectorPanel.viewType, 'mambo.crashInspector');
+  await panelCtrl.openPanel();
+  const panel = harness.panels[0];
+  assertStrictWebviewHtmlSecurity(panel.webview.html, 'crash-inspector-view');
+  assert.ok(panel.webview.html.includes('采集硬件崩溃现场（SWD）'));
+  assert.ok(panel.webview.html.includes('导出诊断报告 Markdown'));
+
+  // 一键 SWD 采集
+  await panelCtrl.captureFromSwd();
+  const st = latestState(panel.webview);
+  assert.equal((st.report as { faultType: string }).faultType, sampleCrash.faultType);
+
+  // 导出 Markdown 报告验证
+  await panelCtrl.exportMarkdown();
+  assert.ok(exportedMd.includes('# Mambo Cortex-M 硬件崩溃诊断报告'));
+  assert.ok(exportedMd.includes('CFSR.PRECISERR'));
+  assert.ok(exportedMd.includes('dji_motor_set_torque'));
+
+  // 点击 Backtrace 跳转源码
+  panel.webview.emitMessage({
+    type: 'openSource',
+    file: 'drivers/motor/dji/motor_dji.c',
+    line: 162,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(openedFrames, [{ file: 'drivers/motor/dji/motor_dji.c', line: 162 }]);
+
+  // 导入离线 JSON 快照
+  const imported = await panelCtrl.importJsonSnapshot(
+    JSON.stringify({
+      faultType: 'UsageFault (DIVBYZERO)',
+      faultRegisters: { cfsr: 1 << 25 },
+      coreRegisters: { pc: 0x08001234 },
+      backtrace: [],
+    })
+  );
+  assert.ok(imported);
+  assert.equal(imported.source, 'json-import');
+  assert.equal(imported.activeBits?.[0]?.bitName, 'DIVBYZERO');
+
+  panelCtrl.dispose();
+});
+
+// ==================== 7. Target Console 视图测试 ====================
+
+test('7. Target Console: Plotter USB 零抢占协同、安全 AnsiSpan 渲染与 Zephyr Shell 命令', async () => {
+  harness.reset();
+
+  let plotterConnected = true;
+  let focusPlotterCalls = 0;
+  let connectRttCalls = 0;
+  let disconnectRttCalls = 0;
+  const sentCmds: string[] = [];
+  let exportedLog = '';
+
+  const panelCtrl = new consoleMod.MamboTargetConsolePanel({
+    getPlotterStatus: async () => ({ connected: plotterConnected, mode: 'rtt' }),
+    focusPlotterTerminal: async () => {
+      focusPlotterCalls += 1;
+    },
+    connectRtt: async () => {
+      connectRttCalls += 1;
+      return { ok: true, probeName: 'CMSIS-DAP' };
+    },
+    disconnectRtt: async () => {
+      disconnectRttCalls += 1;
+    },
+    sendCommand: async (cmd) => {
+      sentCmds.push(cmd);
+      return { ok: true };
+    },
+    exportLog: async (content) => {
+      exportedLog = content;
+      return 'mambo.log';
+    },
+  });
+
+  assert.equal(consoleMod.MamboTargetConsolePanel.viewType, 'mambo.targetConsole');
+  await panelCtrl.openPanel();
+  const panel = harness.panels[0];
+  assertStrictWebviewHtmlSecurity(panel.webview.html, 'target-console-view');
+  assert.ok(panel.webview.html.includes('切换/聚焦 ARES Stream Terminal'));
+
+  // Plotter 正在占用 USB 时，connectRtt 绝不抢占探针
+  const blocked = await panelCtrl.connectRtt();
+  assert.equal(blocked, false);
+  assert.equal(connectRttCalls, 0);
+
+  // 点击聚焦 Plotter Stream Terminal
+  panel.webview.emitMessage({ type: 'focusPlotterTerminal' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(focusPlotterCalls, 1);
+
+  // Plotter 释放后，连接非停核 SWD RTT
+  plotterConnected = false;
+  const connected = await panelCtrl.connectRtt();
+  assert.equal(connected, true);
+  assert.equal(connectRttCalls, 1);
+
+  // XSS 与 CSS 注入防御测试
+  assert.equal(consoleMod.sanitizeAnsiColor('#4ec9b0'), '#4ec9b0');
+  assert.equal(consoleMod.sanitizeAnsiColor('red; background:url(javascript:alert(1))'), undefined);
+
+  panelCtrl.appendLine({
+    timestampMs: 1700000000000,
+    level: 'ERR',
+    module: 'imu',
+    spans: [
+      {
+        text: '<script>alert("xss")</script> gyro timeout',
+        fg: 'red; expression(alert(1))',
+        bold: true,
+      },
+    ],
+  });
+
+  const stored = panelCtrl.getLines()[0];
+  assert.equal(stored.spans[0].fg, undefined, '恶意 CSS 颜色字段必须被过滤');
+  assert.equal(stored.spans[0].text, '<script>alert("xss")</script> gyro timeout');
+
+  // ANSI SGR 转义码解析测试
+  const parsed = consoleMod.parseAnsiTextToSpans('\x1b[1;31mERR\x1b[0m normal');
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].text, 'ERR');
+  assert.equal(parsed[0].bold, true);
+  assert.equal(parsed[0].fg, '#f14c4c');
+  assert.equal(parsed[1].text, ' normal');
+
+  // 发送 Zephyr Shell 命令并导出 .log
+  panel.webview.emitMessage({ type: 'sendCommand', command: 'kernel stacks' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(sentCmds, ['kernel stacks']);
+
+  await panelCtrl.exportLogFile();
+  assert.ok(exportedLog.includes('[ERR] [imu] <script>alert("xss")</script> gyro timeout'));
+  assert.ok(exportedLog.includes('uart:~$ kernel stacks'));
+
+  // 断开与清理
+  await panelCtrl.disconnectRtt();
+  assert.equal(disconnectRttCalls, 1);
+  panelCtrl.dispose();
+});

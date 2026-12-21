@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const MAX_STATIC_FILE_BYTES = 25 * 1024 * 1024;
@@ -74,6 +75,21 @@ const BOARD_SVD_SOURCES = [
   },
 ];
 
+const DEFAULT_PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect width="128" height="128" rx="24" fill="#1e1e1e"/>
+  <rect x="8" y="8" width="112" height="112" rx="18" fill="none" stroke="#38bdf8" stroke-width="4" stroke-opacity="0.45"/>
+  <path d="M28 94V34h14l22 33 22-33h14v60H86V57L64 89 42 57v37H28z" fill="#38bdf8"/>
+  <circle cx="64" cy="24" r="5" fill="#22c55e"/>
+</svg>
+`;
+
+const AUXILIARY_TOOLCHAIN_FILES = [
+  'web-tree-sitter.js',
+  'tree-sitter.wasm.gz',
+  'tree-sitter-c.wasm.gz',
+  'clang-format-cli.wasm.gz',
+];
+
 const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
 (function () {
   "use strict";
@@ -81,6 +97,33 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
   if (typeof BroadcastChannel !== "function") return;
   const ch = new BroadcastChannel(CHANNEL_NAME);
   const hidSessions = new Map();
+  const pendingPrecache = new Map();
+
+  if ("serviceWorker" in navigator && typeof navigator.serviceWorker.addEventListener === "function") {
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      const data = ev && ev.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "mambo.pwa.precacheProgress") {
+        const reqId = data.requestId || "";
+        ch.postMessage({
+          type: "host.pwaPrecacheProgress",
+          id: reqId,
+          done: Number(data.done || 0),
+          total: Number(data.total || 0),
+          cached: Number(data.cached || 0),
+          failed: Number(data.failed || 0),
+          currentUrl: data.currentUrl ? String(data.currentUrl) : "",
+          finished: Boolean(data.finished),
+        });
+        if (data.finished && reqId && pendingPrecache.has(reqId)) {
+          const entry = pendingPrecache.get(reqId);
+          clearTimeout(entry.timer);
+          pendingPrecache.delete(reqId);
+          entry.resolve(data);
+        }
+      }
+    });
+  }
 
   let activeBanner = null;
   function clearBanner() {
@@ -160,9 +203,87 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
     }
   }
 
+  async function collectPwaStatus() {
+    const supported = "serviceWorker" in navigator;
+    let registered = false;
+    let offlineReady = false;
+    const cacheNames = [];
+    let cachedEntries = 0;
+
+    if (supported) {
+      offlineReady = Boolean(navigator.serviceWorker.controller);
+      try {
+        const reg =
+          typeof navigator.serviceWorker.getRegistration === "function"
+            ? await navigator.serviceWorker.getRegistration("./")
+            : null;
+        registered = Boolean(reg);
+      } catch (_) {
+        registered = false;
+      }
+    }
+
+    if (typeof caches !== "undefined" && typeof caches.keys === "function") {
+      try {
+        const keys = await caches.keys();
+        for (const key of keys) {
+          if (!String(key).startsWith("mambo-ide-offline-")) continue;
+          cacheNames.push(key);
+          try {
+            const cache = await caches.open(key);
+            const entries = await cache.keys();
+            cachedEntries += entries.length;
+          } catch (_) {
+            // ignore cache read error
+          }
+        }
+      } catch (_) {
+        // ignore cache storage restrictions
+      }
+    }
+
+    return { supported, registered, offlineReady, cacheNames, cachedEntries };
+  }
+
   ch.addEventListener("message", async (ev) => {
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "usb.list") {
+      try {
+        if (!navigator.usb || typeof navigator.usb.getDevices !== "function") {
+          throw new Error("当前浏览器不支持 WebUSB，请使用 Chrome 或 Edge。");
+        }
+        const rawDevices = await navigator.usb.getDevices();
+        const filters = Array.isArray(msg.filters) && msg.filters.length > 0 ? msg.filters : null;
+        const matched = filters
+          ? rawDevices.filter((d) =>
+              filters.some(
+                (f) =>
+                  (f.vendorId === undefined || d.vendorId === f.vendorId) &&
+                  (f.productId === undefined || d.productId === f.productId)
+              )
+            )
+          : rawDevices;
+        const devices = matched.map((d) => ({
+          vendorId: typeof d.vendorId === "number" ? d.vendorId : 0,
+          productId: typeof d.productId === "number" ? d.productId : 0,
+          serialNumber: d.serialNumber ? String(d.serialNumber) : "",
+          productName: d.productName ? String(d.productName) : "",
+          manufacturerName: d.manufacturerName ? String(d.manufacturerName) : "",
+        }));
+        ch.postMessage({ type: "usb.listed", id: msg.id, ok: true, devices });
+      } catch (err) {
+        ch.postMessage({
+          type: "usb.listed",
+          id: msg.id,
+          ok: false,
+          devices: [],
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+      return;
+    }
 
     if (msg.type === "usb.authorize") {
       try {
@@ -193,15 +314,70 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
       return;
     }
 
+    if (msg.type === "hid.list") {
+      try {
+        if (!navigator.hid || typeof navigator.hid.getDevices !== "function") {
+          throw new Error("当前浏览器不支持 WebHID，请使用 Chrome 或 Edge。");
+        }
+        const rawDevices = await navigator.hid.getDevices();
+        const devices = rawDevices.map((d, index) => ({
+          index,
+          vendorId: typeof d.vendorId === "number" ? d.vendorId : 0,
+          productId: typeof d.productId === "number" ? d.productId : 0,
+          productName: d.productName ? String(d.productName) : "",
+          opened: Boolean(d.opened),
+        }));
+        ch.postMessage({ type: "hid.listed", id: msg.id, ok: true, devices });
+      } catch (err) {
+        ch.postMessage({
+          type: "hid.listed",
+          id: msg.id,
+          ok: false,
+          devices: [],
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
     if (msg.type === "hid.open") {
       try {
         if (!navigator.hid || typeof navigator.hid.requestDevice !== "function") {
           throw new Error("当前浏览器不支持 WebHID，请使用 Chrome 或 Edge。");
         }
         let dev = null;
-        if (typeof navigator.hid.getDevices === "function") {
+        const forceChooser = Boolean(msg.forceChooser);
+        const preferredIndex =
+          typeof msg.preferredIndex === "number" && Number.isInteger(msg.preferredIndex) && msg.preferredIndex >= 0
+            ? msg.preferredIndex
+            : null;
+        const preferredProductName =
+          typeof msg.preferredProductName === "string" && msg.preferredProductName.trim().length > 0
+            ? msg.preferredProductName.trim()
+            : "";
+
+        if (!forceChooser && typeof navigator.hid.getDevices === "function") {
           const existing = await navigator.hid.getDevices();
-          dev = existing.find((d) => (d.productName || "").toUpperCase().includes("CMSIS-DAP")) || existing[0] || null;
+          if (preferredIndex !== null && preferredIndex < existing.length) {
+            dev = existing[preferredIndex];
+          } else if (preferredProductName) {
+            const upper = preferredProductName.toUpperCase();
+            dev =
+              existing.find((d) => String(d.productName || "") === preferredProductName) ||
+              existing.find((d) => String(d.productName || "").toUpperCase().includes(upper)) ||
+              null;
+          } else {
+            const dapCandidates = existing.filter((d) =>
+              String(d.productName || "").toUpperCase().includes("CMSIS-DAP")
+            );
+            if (dapCandidates.length === 1) {
+              dev = dapCandidates[0];
+            } else if (dapCandidates.length === 0 && existing.length === 1) {
+              dev = existing[0];
+            }
+            // When 2+ probes are authorized without explicit preference, fall through to chooser
+            // to avoid blindly connecting to the wrong board.
+          }
         }
         if (!dev) {
           const list = await runWithUserGesture(
@@ -260,6 +436,95 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
       return;
     }
 
+    if (msg.type === "host.getUrlSearch") {
+      ch.postMessage({
+        type: "host.urlSearch",
+        id: msg.id,
+        ok: true,
+        search: window.location.search || "",
+        href: window.location.href || "",
+        offlineReady: Boolean("serviceWorker" in navigator && navigator.serviceWorker.controller),
+      });
+      return;
+    }
+
+    if (msg.type === "host.pwaStatus") {
+      try {
+        const status = await collectPwaStatus();
+        ch.postMessage({
+          type: "host.pwaStatusResult",
+          id: msg.id,
+          ok: true,
+          ...status,
+        });
+      } catch (err) {
+        ch.postMessage({
+          type: "host.pwaStatusResult",
+          id: msg.id,
+          ok: false,
+          supported: "serviceWorker" in navigator,
+          registered: false,
+          offlineReady: false,
+          cacheNames: [],
+          cachedEntries: 0,
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "host.pwaPrecache") {
+      try {
+        if (!("serviceWorker" in navigator) || typeof navigator.serviceWorker.register !== "function") {
+          throw new Error("当前浏览器不支持 Service Worker 离线缓存。");
+        }
+        let reg = await navigator.serviceWorker.getRegistration("./");
+        if (!reg) {
+          reg = await navigator.serviceWorker.register("./sw-offline.js", { scope: "./" });
+        }
+        try {
+          await navigator.serviceWorker.ready;
+        } catch (_) {
+          // fall back to active/installing worker if ready rejects
+        }
+        const worker = navigator.serviceWorker.controller || (reg && (reg.active || reg.waiting || reg.installing));
+        if (!worker) {
+          throw new Error("离线 Service Worker 尚未就绪，请稍后重试。");
+        }
+        const reqId = msg.id || ("pwa-" + Date.now());
+        const timeoutMs = typeof msg.timeoutMs === "number" && msg.timeoutMs > 0 ? msg.timeoutMs : 180000;
+        const finalProgress = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingPrecache.delete(reqId);
+            reject(new Error("PWA 离线预缓存超时"));
+          }, timeoutMs);
+          pendingPrecache.set(reqId, { resolve, reject, timer });
+          worker.postMessage({
+            type: "mambo.pwa.precacheAll",
+            requestId: reqId,
+            urls: Array.isArray(msg.urls) ? msg.urls : undefined,
+          });
+        });
+        ch.postMessage({
+          type: "host.pwaPrecacheResult",
+          id: msg.id,
+          ok: true,
+          done: Number(finalProgress.done || 0),
+          total: Number(finalProgress.total || 0),
+          cached: Number(finalProgress.cached || 0),
+          failed: Number(finalProgress.failed || 0),
+        });
+      } catch (err) {
+        ch.postMessage({
+          type: "host.pwaPrecacheResult",
+          id: msg.id,
+          ok: false,
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
     if (msg.type === "fs.pickDirectory") {
       try {
         if (typeof window.showDirectoryPicker !== "function") {
@@ -284,6 +549,364 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
   });
 })();
 `;
+
+function buildPwaManifest(outDir) {
+  const icons = [
+    {
+      src: './assets/icon.svg',
+      sizes: 'any',
+      type: 'image/svg+xml',
+      purpose: 'any maskable',
+    },
+  ];
+  if (outDir) {
+    if (fs.existsSync(path.join(outDir, 'code-192.png'))) {
+      icons.push({
+        src: './code-192.png',
+        sizes: '192x192',
+        type: 'image/png',
+        purpose: 'any',
+      });
+    }
+    if (fs.existsSync(path.join(outDir, 'code-512.png'))) {
+      icons.push({
+        src: './code-512.png',
+        sizes: '512x512',
+        type: 'image/png',
+        purpose: 'any',
+      });
+    }
+  }
+  return {
+    name: 'Mambo Web IDE',
+    short_name: 'Mambo IDE',
+    description: 'Offline-capable Mambo Zephyr & RoboMaster Web IDE',
+    start_url: './',
+    scope: './',
+    display: 'standalone',
+    theme_color: '#1e1e1e',
+    background_color: '#1e1e1e',
+    icons,
+  };
+}
+
+function renderOfflineServiceWorkerJs(buildVersion) {
+  const safeVersion = String(buildVersion || 'dev').replace(/[^a-zA-Z0-9._-]/g, '-');
+  return `// SPDX-License-Identifier: Apache-2.0
+// Minimal same-origin offline shell service worker for Mambo Web IDE.
+// Strictly preserves original HTTP responses without altering security headers.
+(function () {
+  "use strict";
+  const BUILD_VERSION = ${JSON.stringify(safeVersion)};
+  const CACHE_PREFIX = "mambo-ide-offline-";
+  const CACHE_NAME = CACHE_PREFIX + BUILD_VERSION;
+  const CORE_SHELL_URLS = [
+    "./",
+    "./index.html",
+    "./manifest.webmanifest",
+    "./assets/icon.svg",
+    "./mambo-hw-bridge.js",
+    "./webmcp-host-shim.js",
+    "./assets-manifest.json",
+    "./assets/assets-manifest.json",
+    "./assets/sdk/index.json"
+  ];
+
+  function toSameOriginUrl(rawPath) {
+    try {
+      const resolved = new URL(rawPath, self.registration.scope);
+      return resolved.origin === self.location.origin ? resolved.href : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isCacheFirstPath(pathname) {
+    return (
+      pathname.includes("/assets/") ||
+      pathname.includes("/toolchain/") ||
+      pathname.includes("/svd/") ||
+      pathname.includes("/perfetto/") ||
+      pathname.includes("/extensions/") ||
+      pathname.includes("/out/") ||
+      /\\.(?:wasm|gz|js|css|svg|png|ico|woff2?)$/i.test(pathname)
+    );
+  }
+
+  function isManifestOrHtmlPath(pathname) {
+    return (
+      pathname.endsWith("/") ||
+      pathname.endsWith("/index.html") ||
+      pathname.endsWith("/manifest.webmanifest") ||
+      pathname.endsWith("/assets-manifest.json") ||
+      pathname.endsWith("/sdk/index.json")
+    );
+  }
+
+  async function cacheBestEffort(cache, url) {
+    try {
+      const resp = await fetch(url, { cache: "no-cache" });
+      if (resp && resp.ok && resp.type === "basic") {
+        await cache.put(url, resp.clone());
+        return true;
+      }
+    } catch (_) {
+      // Ignore individual misses during install/precache
+    }
+    return false;
+  }
+
+  self.addEventListener("install", (event) => {
+    event.waitUntil(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        await Promise.all(
+          CORE_SHELL_URLS.map((rel) => {
+            const url = toSameOriginUrl(rel);
+            return url ? cacheBestEffort(cache, url) : Promise.resolve(false);
+          })
+        );
+        await self.skipWaiting();
+      })()
+    );
+  });
+
+  self.addEventListener("activate", (event) => {
+    event.waitUntil(
+      (async () => {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
+            .map((k) => caches.delete(k))
+        );
+        await self.clients.claim();
+      })()
+    );
+  });
+
+  self.addEventListener("fetch", (event) => {
+    const req = event.request;
+    if (!req || req.method !== "GET") return;
+    if (req.headers && req.headers.has("range")) return;
+    const url = new URL(req.url);
+    if (url.origin !== self.location.origin) return;
+    if (url.pathname.endsWith("/sw-offline.js")) return;
+
+    if (req.mode === "navigate" || isManifestOrHtmlPath(url.pathname)) {
+      // Stale-While-Revalidate for shell HTML and manifests
+      event.respondWith(
+        (async () => {
+          const cache = await caches.open(CACHE_NAME);
+          const cached = await cache.match(req, { ignoreSearch: req.mode === "navigate" });
+          const networkPromise = fetch(req)
+            .then((resp) => {
+              if (resp && resp.ok && resp.type === "basic") {
+                cache.put(req, resp.clone()).catch(() => {});
+              }
+              return resp;
+            })
+            .catch(() => null);
+
+          if (cached) {
+            event.waitUntil(networkPromise);
+            return cached;
+          }
+          const live = await networkPromise;
+          if (live) return live;
+          if (req.mode === "navigate") {
+            const fallback = await cache.match(toSameOriginUrl("./index.html"));
+            if (fallback) return fallback;
+          }
+          return new Response("Offline", { status: 503, statusText: "Service Unavailable" });
+        })()
+      );
+      return;
+    }
+
+    if (isCacheFirstPath(url.pathname)) {
+      // Cache-First for immutable/versioned static assets
+      event.respondWith(
+        (async () => {
+          const cache = await caches.open(CACHE_NAME);
+          const cached = await cache.match(req);
+          if (cached) return cached;
+          const resp = await fetch(req);
+          if (resp && resp.ok && resp.type === "basic") {
+            cache.put(req, resp.clone()).catch(() => {});
+          }
+          return resp;
+        })()
+      );
+    }
+  });
+
+  async function broadcastProgress(source, payload) {
+    if (source && typeof source.postMessage === "function") {
+      try {
+        source.postMessage(payload);
+        return;
+      } catch (_) {
+        // fallback to all window clients
+      }
+    }
+    const clients = await self.clients.matchAll({ includeUncontrolled: true, type: "window" });
+    for (const client of clients) {
+      client.postMessage(payload);
+    }
+  }
+
+  async function collectPrecacheUrls(extraUrls) {
+    const urls = new Set();
+    const add = (rel) => {
+      if (!rel || typeof rel !== "string") return;
+      const full = toSameOriginUrl(rel);
+      if (full) urls.add(full);
+    };
+
+    for (const rel of CORE_SHELL_URLS) add(rel);
+    if (Array.isArray(extraUrls)) {
+      for (const rel of extraUrls) add(rel);
+    }
+
+    try {
+      const manifestUrl = toSameOriginUrl("./assets/assets-manifest.json");
+      if (manifestUrl) {
+        const resp = await fetch(manifestUrl, { cache: "no-cache" });
+        if (resp && resp.ok) {
+          const manifest = await resp.json();
+          if (manifest && typeof manifest === "object") {
+            if (manifest.fileHashes && typeof manifest.fileHashes === "object") {
+              for (const rel of Object.keys(manifest.fileHashes)) {
+                add("./assets/" + rel.replace(/^\\/+/, ""));
+              }
+            }
+            if (manifest.workspaceSeed) add("./assets/" + String(manifest.workspaceSeed).replace(/^\\/+/, ""));
+            if (manifest.sdkIndex) add("./assets/" + String(manifest.sdkIndex).replace(/^\\/+/, ""));
+            if (manifest.gdbWasm) add("./" + String(manifest.gdbWasm).replace(/^\\/+/, ""));
+            if (manifest.gdbJs) add("./" + String(manifest.gdbJs).replace(/^\\/+/, ""));
+            if (manifest.gdbManifest) add("./" + String(manifest.gdbManifest).replace(/^\\/+/, ""));
+            if (manifest.svd && typeof manifest.svd === "object") {
+              for (const svdRel of Object.values(manifest.svd)) {
+                if (typeof svdRel === "string") add("./" + svdRel.replace(/^\\/+/, ""));
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // Keep core shell URLs if manifest fetch fails offline
+    }
+
+    return Array.from(urls);
+  }
+
+  self.addEventListener("message", (event) => {
+    const msg = event && event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "mambo.pwa.precacheAll") {
+      const requestId = msg.requestId || "";
+      event.waitUntil(
+        (async () => {
+          const cache = await caches.open(CACHE_NAME);
+          const targets = await collectPrecacheUrls(msg.urls);
+          const total = targets.length;
+          let done = 0;
+          let cached = 0;
+          let failed = 0;
+
+          const BATCH_SIZE = 4;
+          for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+            const batch = targets.slice(i, i + BATCH_SIZE);
+            await Promise.all(
+              batch.map(async (url) => {
+                let ok = false;
+                try {
+                  const hit = await cache.match(url);
+                  if (hit) {
+                    ok = true;
+                  } else {
+                    ok = await cacheBestEffort(cache, url);
+                  }
+                } catch (_) {
+                  ok = false;
+                }
+                done++;
+                if (ok) cached++;
+                else failed++;
+                await broadcastProgress(event.source, {
+                  type: "mambo.pwa.precacheProgress",
+                  requestId,
+                  done,
+                  total,
+                  cached,
+                  failed,
+                  currentUrl: url,
+                  finished: false,
+                });
+              })
+            );
+          }
+
+          await broadcastProgress(event.source, {
+            type: "mambo.pwa.precacheProgress",
+            requestId,
+            done,
+            total,
+            cached,
+            failed,
+            currentUrl: "",
+            finished: true,
+          });
+        })()
+      );
+      return;
+    }
+
+    if (msg.type === "mambo.pwa.status") {
+      const requestId = msg.requestId || "";
+      event.waitUntil(
+        (async () => {
+          const cache = await caches.open(CACHE_NAME);
+          const entries = await cache.keys();
+          await broadcastProgress(event.source, {
+            type: "mambo.pwa.statusResult",
+            requestId,
+            cacheVersion: BUILD_VERSION,
+            cacheName: CACHE_NAME,
+            cachedEntries: entries.length,
+          });
+        })()
+      );
+    }
+  });
+})();
+`;
+}
+
+function buildServiceWorkerRegistrationCode() {
+  return `    // Clean up any legacy root COI service worker registered by older sessions,
+    // then register the offline-only PWA service worker without forcing any reload.
+    if ('serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistrations === 'function') {
+      navigator.serviceWorker.getRegistrations().then(async (regs) => {
+        const legacy = regs.filter((reg) => {
+          const url = (reg.active && reg.active.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || (reg.installing && reg.installing.scriptURL) || '';
+          return url.endsWith('/coi-serviceworker.js');
+        });
+        if (legacy.length > 0) {
+          await Promise.all(legacy.map((reg) => reg.unregister().catch(() => false)));
+          if (window.crossOriginIsolated === true) {
+            window.location.reload();
+            return;
+          }
+        }
+        if (typeof navigator.serviceWorker.register === 'function') {
+          navigator.serviceWorker.register('./sw-offline.js', { scope: './' }).catch(() => {});
+        }
+      }).catch(() => {});
+    }`;
+}
 
 const WEBMCP_HOST_SHIM_JS = `// SPDX-License-Identifier: Apache-2.0
 (function () {
@@ -547,10 +1170,12 @@ function renderStandaloneIndexHtml(extMeta) {
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Mambo Web IDE" />
+  <meta name="theme-color" content="#1e1e1e" />
   <title>Mambo Web IDE</title>
-  <link rel="icon" href="./favicon.ico" type="image/x-icon" />
+  <link rel="icon" href="./assets/icon.svg" type="image/svg+xml" />
+  <link rel="alternate icon" href="./favicon.ico" type="image/x-icon" />
   <link rel="apple-touch-icon" href="./code-192.png" />
-  <link rel="manifest" href="./manifest.json" crossorigin="use-credentials" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./out/vs/workbench/workbench.web.main.internal.css" />
   <style>
     html, body {
@@ -595,21 +1220,7 @@ ${bootstrap}
     const statusEl = document.getElementById('mambo-boot-status');
     const setStatus = (msg) => { if (statusEl) statusEl.textContent = msg; };
 
-    // Clean up any legacy root COI service worker registered by older sessions.
-    if ('serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistrations === 'function') {
-      navigator.serviceWorker.getRegistrations().then(async (regs) => {
-        const legacy = regs.filter((reg) => {
-          const url = (reg.active && reg.active.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || (reg.installing && reg.installing.scriptURL) || '';
-          return url.endsWith('/coi-serviceworker.js');
-        });
-        if (legacy.length > 0) {
-          await Promise.all(legacy.map((reg) => reg.unregister().catch(() => false)));
-          if (window.crossOriginIsolated === true) {
-            window.location.reload();
-          }
-        }
-      }).catch(() => {});
-    }
+${buildServiceWorkerRegistrationCode()}
 
     function bootWorkbench() {
       const base = new URL('.', window.location.href);
@@ -757,11 +1368,25 @@ function renderIndexHtml(html, extMeta) {
   }
 
   const bootstrap = buildRuntimeBootstrapScript(extMeta);
+  const swBootstrap = `<script>\n(function () {\n${buildServiceWorkerRegistrationCode()}\n})();\n</script>`;
+  const pwaHeadTags = [
+    '<meta name="theme-color" content="#1e1e1e" />',
+    '<link rel="manifest" href="./manifest.webmanifest" />',
+  ].join('\n');
+
+  // Replace any legacy manifest.json link so the PWA shell always points to ./manifest.webmanifest
+  if (/<link\b[^>]*rel\s*=\s*["']manifest["'][^>]*>/i.test(rendered)) {
+    rendered = rendered.replace(
+      /<link\b[^>]*rel\s*=\s*["']manifest["'][^>]*>/i,
+      '<link rel="manifest" href="./manifest.webmanifest" />',
+    );
+  }
+  const headInjection = `${rendered.includes('./manifest.webmanifest') ? '<meta name="theme-color" content="#1e1e1e" />' : pwaHeadTags}\n${bootstrap}\n${swBootstrap}`;
 
   if (rendered.includes('</head>')) {
-    rendered = rendered.replace('</head>', `${bootstrap}\n</head>`);
+    rendered = rendered.replace('</head>', `${headInjection}\n</head>`);
   } else {
-    rendered = `${bootstrap}\n${rendered}`;
+    rendered = `${headInjection}\n${rendered}`;
   }
 
   return ensureCspAllowsLocalGdbAndSvd(rendered);
@@ -1053,9 +1678,46 @@ function packageCompressedSvds(repoRoot, outDir, outAssetsDir) {
   return { svdPaths, svdMeta };
 }
 
+function copyAuxiliaryToolchainAssets(toolchainDir, outAssetsDir) {
+  if (!toolchainDir || !fs.existsSync(toolchainDir)) return;
+  const assetsToolchainDir = path.join(outAssetsDir, 'toolchain');
+  for (const name of AUXILIARY_TOOLCHAIN_FILES) {
+    const src = path.join(toolchainDir, name);
+    const dst = path.join(assetsToolchainDir, name);
+    if (fs.existsSync(src) && path.resolve(src) !== path.resolve(dst)) {
+      fs.mkdirSync(assetsToolchainDir, { recursive: true });
+      fs.copyFileSync(src, dst);
+    }
+  }
+}
+
 function writeAssetsManifest(outDir, outAssetsDir, meta) {
-  const hasLlvmWasm = fs.existsSync(path.join(outAssetsDir, 'toolchain', 'llvm-arm.wasm.gz'));
-  const hasClangRes = fs.existsSync(path.join(outAssetsDir, 'toolchain', 'clang-res-bundle.json.gz'));
+  const toolchainDir = path.join(outAssetsDir, 'toolchain');
+  const hasLlvmWasm = fs.existsSync(path.join(toolchainDir, 'llvm-arm.wasm.gz'));
+  const hasClangRes = fs.existsSync(path.join(toolchainDir, 'clang-res-bundle.json.gz'));
+  const hasWebTreeSitterJs = fs.existsSync(path.join(toolchainDir, 'web-tree-sitter.js'));
+  const hasTreeSitterWasmGz = fs.existsSync(path.join(toolchainDir, 'tree-sitter.wasm.gz'));
+  const hasTreeSitterCWasmGz = fs.existsSync(path.join(toolchainDir, 'tree-sitter-c.wasm.gz'));
+  const hasClangFormatWasmGz = fs.existsSync(path.join(toolchainDir, 'clang-format-cli.wasm.gz'));
+
+  const buildLspSection = (prefix) => {
+    const lsp = {};
+    if (hasWebTreeSitterJs) lsp.webTreeSitterJs = `${prefix}toolchain/web-tree-sitter.js`;
+    if (hasTreeSitterWasmGz) lsp.treeSitterWasmGz = `${prefix}toolchain/tree-sitter.wasm.gz`;
+    if (hasTreeSitterCWasmGz) lsp.treeSitterCWasmGz = `${prefix}toolchain/tree-sitter-c.wasm.gz`;
+    return Object.keys(lsp).length > 0 ? lsp : null;
+  };
+  const buildFormatterSection = (prefix) => {
+    if (!hasClangFormatWasmGz) return null;
+    return {
+      clangFormatWasmGz: `${prefix}toolchain/clang-format-cli.wasm.gz`,
+    };
+  };
+
+  const rootLsp = buildLspSection('assets/');
+  const rootFormatter = buildFormatterSection('assets/');
+  const assetsLsp = buildLspSection('');
+  const assetsFormatter = buildFormatterSection('');
 
   const rootManifest = {
     schemaVersion: 1,
@@ -1073,6 +1735,8 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
       gdbLicenses: meta.gdbMeta.gdbLicenses,
       gdbManifest: meta.gdbMeta.gdbManifest,
     },
+    ...(rootLsp ? { lsp: rootLsp } : {}),
+    ...(rootFormatter ? { formatter: rootFormatter } : {}),
     svd: meta.svdResult.svdPaths,
     svdMeta: meta.svdResult.svdMeta,
     sdkIndex: 'assets/sdk/index.json',
@@ -1090,6 +1754,7 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
         if (
           ent.name.endsWith('.gz') ||
           ent.name === 'gdb.js' ||
+          ent.name === 'web-tree-sitter.js' ||
           ent.name.endsWith('.svd') ||
           ent.name === 'manifest.json'
         ) {
@@ -1120,6 +1785,8 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
       gdbLicenses: meta.gdbMeta.gdbLicenses,
       gdbManifest: meta.gdbMeta.gdbManifest,
     },
+    ...(assetsLsp ? { lsp: assetsLsp } : {}),
+    ...(assetsFormatter ? { formatter: assetsFormatter } : {}),
     svd: meta.svdResult.svdPaths,
     svdMeta: meta.svdResult.svdMeta,
     sdkIndex: 'sdk/index.json',
@@ -1307,17 +1974,33 @@ function main() {
   }
 
   // 6. Generate workspace seed archive, copy toolchain/sdk/pyodide assets,
-  //    write assets/sdk/index.json, mirror optional GDB Wasm & Perfetto UI assets,
-  //    package per-board gzipped SVDs, and emit assets-manifest.json
+  //    write assets/sdk/index.json, mirror optional GDB & LSP/formatter Wasm & Perfetto UI assets,
+  //    package per-board gzipped SVDs, emit PWA offline shell & assets-manifest.json
   const outAssetsDir = path.join(outDir, 'assets');
   fs.mkdirSync(outAssetsDir, { recursive: true });
   const seedMeta = buildWorkspaceSeed(repoRoot, path.join(outAssetsDir, 'workspace-seed.json.gz'));
   copyAssetsTree(assetsDir, outAssetsDir);
+  copyAuxiliaryToolchainAssets(toolchainDir, outAssetsDir);
   const sdkIndex = writeSdkIndex(outAssetsDir);
   const gdbMeta = copyGdbToolchainAssets(toolchainDir, outDir, outAssetsDir);
   const perfettoMeta = copyPerfettoUiBundle(perfettoDir, outDir);
   const svdResult = packageCompressedSvds(repoRoot, outDir, outAssetsDir);
   writeAssetsManifest(outDir, outAssetsDir, { seedMeta, gdbMeta, svdResult, perfettoMeta });
+
+  // 6b. Emit offline-capable PWA shell (manifest.webmanifest + assets/icon.svg + sw-offline.js)
+  const iconOutPath = path.join(outAssetsDir, 'icon.svg');
+  const srcIconPath = path.join(assetsDir, 'icon.svg');
+  if (!fs.existsSync(iconOutPath)) {
+    if (fs.existsSync(srcIconPath)) {
+      fs.copyFileSync(srcIconPath, iconOutPath);
+    } else {
+      fs.writeFileSync(iconOutPath, DEFAULT_PWA_ICON_SVG, 'utf8');
+    }
+  }
+  const pwaManifest = buildPwaManifest(outDir);
+  fs.writeFileSync(path.join(outDir, 'manifest.webmanifest'), JSON.stringify(pwaManifest, null, 2) + '\n', 'utf8');
+  const pwaBuildVersion = `${seedMeta.commit.slice(0, 12)}-${Date.now().toString(36)}`;
+  fs.writeFileSync(path.join(outDir, 'sw-offline.js'), renderOfflineServiceWorkerJs(pwaBuildVersion), 'utf8');
 
   // 7. Enforce <25 MB single-file limit across static assets and <100 MB across entire bundle
   verifyStaticLimits(outDir);
@@ -1331,8 +2014,23 @@ function main() {
   const sdkSummary =
     sdkIndex.directories.length > 0 ? sdkIndex.directories.join(', ') : 'none';
   console.log(
-    `[build_gh_pages] Assembled ${outDir}: extensions=[${plotterId}, ${mamboId}], seed=${seedMeta.fileCount} files (${(seedMeta.size / 1024).toFixed(1)} KB, commit=${seedMeta.commit.slice(0, 12)}), gdb=${gdbMeta.available ? 'bundled' : 'skipped'}, perfetto=${perfettoSummary}, sdk=[${sdkSummary}], svd=[${svdSummary}]`,
+    `[build_gh_pages] Assembled ${outDir}: extensions=[${plotterId}, ${mamboId}], seed=${seedMeta.fileCount} files (${(seedMeta.size / 1024).toFixed(1)} KB, commit=${seedMeta.commit.slice(0, 12)}), gdb=${gdbMeta.available ? 'bundled' : 'skipped'}, perfetto=${perfettoSummary}, sdk=[${sdkSummary}], svd=[${svdSummary}], pwa=${pwaBuildVersion}`,
   );
 }
 
-main();
+export {
+  DEFAULT_PWA_ICON_SVG,
+  MAMBO_HW_BRIDGE_JS,
+  buildPwaManifest,
+  buildServiceWorkerRegistrationCode,
+  renderIndexHtml,
+  renderOfflineServiceWorkerJs,
+  renderStandaloneIndexHtml,
+  writeAssetsManifest,
+};
+
+const isDirectExecution =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectExecution) {
+  main();
+}

@@ -2,15 +2,51 @@
 
 import * as vscode from 'vscode';
 import {
+  LiveWatchEngine,
+  ProbeRegistry,
+  TargetConsoleBuffer,
+  ZephyrTreeOverlay,
+  analyzeDeviceTreePinout,
+  analyzeFirmwareBuild,
+  applyKconfigEditsToPrjConf,
+  createReproBundle,
+  decodeReproFromUrlParam,
+  encodeReproToUrlParam,
+  formatProbeLabel,
+  getBoardMemoryPresets,
+  inspectCortexMCrash,
+  inspectCortexMCrashOffline,
+  parseAndVerifyReproBundle,
+  parseElf32,
+  parseKconfigCatalog,
+  readMemoryPage,
+  resolveWatchExpression,
+  summarizeReproBundle,
+  writeMemoryBytes,
+  type BuildAnalysisReport as CoreBuildAnalysisReport,
+  type CrashInspectionReport,
+  type CrashRegisterSnapshot,
+  type KconfigEditValue,
+  type LiveWatchValueType as CoreLiveWatchValueType,
+  type PinoutAnalysisReport as CorePinoutAnalysisReport,
+  type ProbeKind,
+  type ReproCrashSnapshot,
+  type SwdTraceTransport,
+  type TreemapNode,
+} from '../../core/src/index.ts';
+import {
   MAMBO_FS_SCHEME,
   MamboFsProvider,
+  isSdkOverlayPath,
   normalizeMamboPath,
   parseDeepLinkParams,
+  requestHostBridgeState,
+  type ExtendedDeepLinkParams,
 } from './mambo-fs-provider';
 import { HardwareArbiter } from './hardware-arbiter';
-import { MamboWestTerminal } from './west-terminal';
-import { MamboSidebarViewProvider } from './sidebar-view';
-import { CSymbolIndexer } from './c-symbol-indexer';
+import { MamboWestTerminal, type MamboWestTerminalOptions } from './west-terminal';
+import { MamboSidebarViewProvider, type SidebarAction } from './sidebar-view';
+import { CSymbolIndexer, type MamboLspQueryRequest } from './c-symbol-indexer';
 import { MAMBO_MCP_TOOLS, MamboMcpRouter } from './agent-bridge';
 import { DefaultMamboCoreAdapter } from './default-core-adapter';
 import { MamboDebugAdapterFactory } from './gdb-debug-adapter';
@@ -18,18 +54,46 @@ import { extractCEvaluatableExpression } from './gdb-mi-parser';
 import { SvdPeripheralViewProvider, type SvdTreeNode } from './svd-peripheral-view';
 import { PerfettoTraceViewProvider } from './perfetto-view';
 import {
+  MamboLiveWatchViewProvider,
+  type LiveWatchValueType as UiLiveWatchValueType,
+} from './live-watch-view';
+import { MamboHexMemoryPanel } from './hex-memory-view';
+import {
+  MamboBuildAnalyzerPanel,
+  type BuildAnalysisReport as UiBuildAnalysisReport,
+  type BuildModuleUsage,
+} from './build-analyzer-view';
+import {
+  MamboPinoutInspectorPanel,
+  type PinPeripheralCategory,
+  type PinoutDtsReport,
+} from './pinout-dts-view';
+import {
+  MamboMenuconfigPanel,
+  type KconfigSymbolItem,
+  type KconfigValueType as UiKconfigValueType,
+} from './kconfig-menuconfig-view';
+import { MamboCrashInspectorPanel, type CrashReportData } from './crash-inspector-view';
+import {
+  MamboTargetConsolePanel,
+  type TargetLogLevel as UiTargetLogLevel,
+} from './target-console-view';
+import {
   RepoWorkspaceManager,
   compareWestManifestWithSdk,
   importGitHubRepo,
   parseRepoSpec,
 } from './repo-workspace-manager';
-import type {
-  FlashRunnerId,
-  HardwareAuthMode,
-  MamboCoreAdapter,
-  SidebarBuildState,
-  SupportedBoardId,
+import {
+  SUPPORTED_BOARDS,
+  type FlashRunnerId,
+  type HardwareAuthMode,
+  type MamboCoreAdapter,
+  type SidebarBuildState,
+  type SupportedBoardId,
 } from './types';
+
+const PROBE_REGISTRY_STORAGE_KEY = 'mambo.probeRegistry.v1';
 
 export interface MamboExtensionExports {
   fs: MamboFsProvider;
@@ -38,11 +102,152 @@ export interface MamboExtensionExports {
   indexer: CSymbolIndexer;
   mcpRouter: MamboMcpRouter;
   perfettoView: PerfettoTraceViewProvider;
+  zephyrOverlay: ZephyrTreeOverlay;
+  liveWatchView: MamboLiveWatchViewProvider;
+  probeRegistry: ProbeRegistry;
   toolCount: number;
   setCoreAdapter(adapter: MamboCoreAdapter): void;
 }
 
 let activeRouter: MamboMcpRouter | undefined;
+let activeCleanup: (() => Promise<void> | void) | undefined;
+
+function isSupportedBoard(value: unknown): value is SupportedBoardId {
+  return value === 'robomaster_board_c' || value === 'dm_mc02' || value === 'robomaster_board_a';
+}
+
+function toUiWatchType(type: CoreLiveWatchValueType): UiLiveWatchValueType {
+  if (type === 'i8') return 'u8';
+  if (type === 'f64') return 'f32';
+  return type;
+}
+
+function parseWatchScalarValue(
+  raw: string | number | boolean,
+  type: CoreLiveWatchValueType
+): number | boolean {
+  if (type === 'bool') {
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw === 'number') return raw !== 0;
+    const s = String(raw).trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'on' || s === 'yes') return true;
+    if (s === 'false' || s === '0' || s === 'off' || s === 'no') return false;
+    throw new Error(`无效布尔值: "${raw}"`);
+  }
+  if (typeof raw === 'boolean') return raw ? 1 : 0;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) throw new Error(`无效数值: ${raw}`);
+    return raw;
+  }
+  const s = String(raw).trim();
+  if (!s) throw new Error('写入值不能为空');
+  const num = /^0x[0-9a-f]+$/i.test(s) ? Number.parseInt(s.slice(2), 16) : Number(s);
+  if (!Number.isFinite(num)) throw new Error(`无效数值: "${raw}"`);
+  return num;
+}
+
+function mapCorePinCategory(category: string): PinPeripheralCategory {
+  switch (category) {
+    case 'SPI':
+      return 'SPI';
+    case 'CAN':
+      return 'CAN';
+    case 'UART':
+      return 'UART';
+    case 'I2C':
+      return 'I2C';
+    case 'TIM/PWM':
+    case 'TIM':
+      return 'TIM';
+    case 'ADC':
+      return 'ADC';
+    case 'GPIO/Sensor':
+    case 'GPIO':
+      return 'GPIO';
+    default:
+      return 'OTHER';
+  }
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const clean = b64.trim();
+  if (typeof globalThis.atob === 'function') {
+    const bin = globalThis.atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(clean, 'base64'));
+}
+
+function flattenTreemapModules(
+  flashTree: TreemapNode,
+  ramTree: TreemapNode
+): BuildModuleUsage[] {
+  const byPath = new Map<string, BuildModuleUsage>();
+  const ensure = (path: string, name: string): BuildModuleUsage => {
+    let rec = byPath.get(path);
+    if (!rec) {
+      rec = {
+        id: path,
+        path,
+        label: name,
+        flashBytes: 0,
+        ramBytes: 0,
+        category: path.split('/')[0] || 'other',
+      };
+      byPath.set(path, rec);
+    }
+    return rec;
+  };
+  const collectLeaves = (node: TreemapNode, kind: 'flash' | 'ram'): void => {
+    const children = node.children ?? [];
+    if (children.length === 0) {
+      if (node.bytes > 0) {
+        const rec = ensure(node.path, node.name);
+        if (kind === 'flash') {
+          rec.flashBytes += node.bytes;
+          if (node.deltaBytes !== undefined) {
+            rec.flashDeltaBytes = (rec.flashDeltaBytes ?? 0) + node.deltaBytes;
+          }
+        } else {
+          rec.ramBytes += node.bytes;
+          if (node.deltaBytes !== undefined) {
+            rec.ramDeltaBytes = (rec.ramDeltaBytes ?? 0) + node.deltaBytes;
+          }
+        }
+      }
+      return;
+    }
+    for (const child of children) {
+      // 取模块第一级/第二级分组聚合，保持 Treemap 层次清晰
+      const grandChildren = child.children ?? [];
+      if (grandChildren.length === 0 || child.path.split('/').length >= 3) {
+        if (child.bytes > 0) {
+          const rec = ensure(child.path, child.name);
+          if (kind === 'flash') {
+            rec.flashBytes += child.bytes;
+            if (child.deltaBytes !== undefined) {
+              rec.flashDeltaBytes = (rec.flashDeltaBytes ?? 0) + child.deltaBytes;
+            }
+          } else {
+            rec.ramBytes += child.bytes;
+            if (child.deltaBytes !== undefined) {
+              rec.ramDeltaBytes = (rec.ramDeltaBytes ?? 0) + child.deltaBytes;
+            }
+          }
+        }
+      } else {
+        collectLeaves(child, kind);
+      }
+    }
+  };
+  collectLeaves(flashTree, 'flash');
+  collectLeaves(ramTree, 'ram');
+  return Array.from(byPath.values()).sort(
+    (a, b) => b.flashBytes + b.ramBytes - (a.flashBytes + a.ramBytes)
+  );
+}
 
 export async function activate(context: vscode.ExtensionContext): Promise<MamboExtensionExports> {
   const cfg = vscode.workspace.getConfiguration('mambo');
@@ -71,6 +276,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     workspaceMode: 'memory',
     dirtyCount: 0,
     mountedRepos: [],
+    activeProbeId: undefined,
+    activeProbeLabel: undefined,
+    offlineReady: false,
+    sdkOverrideCount: 0,
   };
 
   const formatSwdSpeedArg = (khz: number): string =>
@@ -87,8 +296,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
 
   const fs = new MamboFsProvider();
   await fs.initialize(resolvedSeedUrl);
+
+  // 1.2 PR #5：挂载 Zephyr / HAL / sdk/generated 两级只读懒加载树与 SDK Override 管理器
+  const zephyrOverlay = new ZephyrTreeOverlay();
+  fs.attachZephyrOverlay(zephyrOverlay);
+
   // Default real @mambo/core adapter (can still be overridden by tests via setCoreAdapter)
   coreAdapter = new DefaultMamboCoreAdapter({ assetsBaseUrl, fs });
+
+  // 1.3 PR #7：多探针序列号记忆与快速切换注册表（与 context.globalState 双向持久化）
+  const probeRegistry = ProbeRegistry.fromJSON(
+    context.globalState?.get(PROBE_REGISTRY_STORAGE_KEY)
+  );
+  let liveWatchViewRef: MamboLiveWatchViewProvider | undefined;
+
+  const syncProbeSelectionToAdapterAndState = (): void => {
+    const core = getCoreAdapter();
+    core?.setPreferredProbeSerial?.('stlink', probeRegistry.getPreferredSerial('stlink'));
+    core?.setPreferredProbeSerial?.('cmsis-dap', probeRegistry.getPreferredSerial('cmsis-dap'));
+    const activeKind: ProbeKind | undefined =
+      state.runner === 'stlink' || state.runner === 'cmsis-dap' ? state.runner : undefined;
+    const active = activeKind ? probeRegistry.getActiveProbe(activeKind) : undefined;
+    state.activeProbeId = active?.id;
+    state.activeProbeLabel = active ? formatProbeLabel(active) : undefined;
+  };
+  const persistAndSyncProbes = async (): Promise<void> => {
+    syncProbeSelectionToAdapterAndState();
+    try {
+      await Promise.resolve(
+        context.globalState?.update(PROBE_REGISTRY_STORAGE_KEY, probeRegistry.toJSON())
+      );
+    } catch {
+      // 忽略只读或精简 Mock 宿主持久化异常
+    }
+    sidebarRef?.pushState();
+    liveWatchViewRef?.pushState();
+  };
+  syncProbeSelectionToAdapterAndState();
+
   state.apps = fs.listApps();
   if (!deepLink.app && state.apps.length > 0 && !state.apps.includes(state.app)) {
     state.app = state.apps[0];
@@ -110,6 +355,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const repoManager = new RepoWorkspaceManager();
   let sidebarRef: MamboSidebarViewProvider | undefined;
   let perfettoViewRef: PerfettoTraceViewProvider | undefined;
+  let westTerminalOptionsRef: MamboWestTerminalOptions = {};
   const lastBuiltElfByApp = new Map<
     string,
     { elfBytes: Uint8Array; app: string; board: SupportedBoardId }
@@ -121,6 +367,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     }
     state.workspaceMode = fs.getWorkspaceMode();
     state.dirtyCount = fs.getDirtyFiles().length;
+    state.sdkOverrideCount = fs.listSdkOverrides().length;
     state.mountedRepos = repoManager.getMountedRepos().map((r) => ({
       repo: r.repo,
       ref: r.ref,
@@ -226,6 +473,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       () => syncWorkspaceState()
     );
     pty.setPerfettoTraceHost(perfettoViewRef);
+    pty.setTerminalOptions(westTerminalOptionsRef);
     pty.setStateHooks({
       onTracingFlagChange: (tracing) => {
         if (state.tracing !== tracing) {
@@ -238,6 +486,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       },
       onBuildDiagnostics: (res) => {
         publishBuildDiagnostics(res);
+        void indexer.refreshFromBuildOutputs().catch(() => undefined);
       },
       onCleanArtifacts: () => {
         lastBuiltElfByApp.clear();
@@ -298,43 +547,162 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     );
   }
 
-  // 4. 轻量 C/DT 符号索引器 + 保存时 Wasm 诊断
+  // 4. 轻量 C/DT 符号索引器 + AST/LSP + .clang-format + 保存时 Wasm 诊断
   const indexer = new CSymbolIndexer(fs, getCoreAdapter, () => state.board);
   indexer.rebuildIndex();
   context.subscriptions.push(indexer);
 
-  // 若 URL 深链接包含 ?repo=owner/name 且非默认底层仓，自动从 GitHub 拉取并挂载独立兵种仓
-  if (deepLink.repo && deepLink.repo.toLowerCase() !== 'ttwards/mambo') {
-    void (async () => {
-      const token = await context.secrets.get('mambo.github.fineGrainedPat');
-      const res = await importGitHubRepo({
-        repoSpec: deepLink.repo!,
-        ref: deepLink.ref,
-        token,
-        fs,
-      });
-      if (res.ok && res.info) {
-        repoManager.registerRepo(res.info);
-        if (deepLink.app) {
-          state.app = res.info.mountPrefix ? `${res.info.mountPrefix}/${deepLink.app}` : deepLink.app;
-        } else if (res.detectedApps.length > 0) {
-          state.app = res.detectedApps[0];
+  // PR #5: SDK Overlay 编辑器上下文键刷新（驱动 editor/title 与 explorer/context 菜单显示）
+  const setContextSafe = (key: string, value: boolean): void => {
+    if (typeof vscode.commands?.executeCommand !== 'function') return;
+    void Promise.resolve(vscode.commands.executeCommand('setContext', key, value)).catch(() => undefined);
+  };
+
+  const refreshSdkOverlayContextKeys = (): void => {
+    const activeUri = vscode.window.activeTextEditor?.document?.uri;
+    const activePath =
+      activeUri && activeUri.scheme === MAMBO_FS_SCHEME ? normalizeMamboPath(activeUri.path) : '';
+    const isSdkFile = Boolean(activePath) && isSdkOverlayPath(activePath);
+    const isUnlocked = isSdkFile && zephyrOverlay.isOverrideUnlocked(activePath);
+    const overrides = fs.listSdkOverrides();
+    const hasOverrides = overrides.length > 0;
+
+    setContextSafe('mambo.isSdkOverlayFile', isSdkFile);
+    setContextSafe('mambo.isSdkOverrideUnlocked', isUnlocked);
+    setContextSafe('mambo.hasSdkOverrides', hasOverrides);
+
+    state.sdkOverrideCount = overrides.length;
+    sidebarRef?.pushState();
+  };
+
+  if (typeof vscode.window?.onDidChangeActiveTextEditor === 'function') {
+    context.subscriptions.push(
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        refreshSdkOverlayContextKeys();
+      })
+    );
+  }
+  context.subscriptions.push(
+    fs.onDidChangeOverlayDecorations(() => {
+      refreshSdkOverlayContextKeys();
+    })
+  );
+  refreshSdkOverlayContextKeys();
+
+  // PR #5: 幂等防并发按板卡挂载 Zephyr/HAL/sdk/generated 一级离线覆盖树
+  let overlayMountGen = 0;
+  let overlayMountedBoard: SupportedBoardId | undefined;
+  let overlayMountInFlight: { board: SupportedBoardId; promise: Promise<void> } | null = null;
+
+  const mountOverlayForBoard = async (board: SupportedBoardId, force = false): Promise<void> => {
+    if (!force && overlayMountedBoard === board && zephyrOverlay.getBoard() === board) {
+      return;
+    }
+    if (!force && overlayMountInFlight && overlayMountInFlight.board === board) {
+      return overlayMountInFlight.promise;
+    }
+    const gen = ++overlayMountGen;
+    const task = (async () => {
+      try {
+        const core = getCoreAdapter();
+        if (!core?.getSdkOverlayBundle) return;
+        const bundle = await core.getSdkOverlayBundle(board);
+        if (gen !== overlayMountGen) return;
+        zephyrOverlay.mountSdkSources(board, bundle.sdkFiles, bundle.zephyrCommit);
+        overlayMountedBoard = board;
+        fs.fireOverlayChanged(['zephyr', 'modules', 'sdk/generated']);
+        indexer.rebuildIndex();
+        refreshSdkOverlayContextKeys();
+      } catch {
+        // 离线或无预打包 SDK 时静默降级，不阻塞 IDE 启动
+      } finally {
+        if (overlayMountInFlight?.board === board && gen === overlayMountGen) {
+          overlayMountInFlight = null;
         }
-        syncWorkspaceState();
-        if (res.info.westManifest) {
-          const sdkMeta = coreAdapter?.getSdkMetadata
-            ? await coreAdapter.getSdkMetadata(state.board).catch(() => undefined)
-            : undefined;
-          const cmp = compareWestManifestWithSdk(res.info.westManifest, sdkMeta);
-          for (const n of cmp.notes) {
-            void vscode.window.showInformationMessage(n);
-          }
-        }
-        void vscode.window.showInformationMessage(res.message);
-      } else {
-        void vscode.window.showWarningMessage(res.message);
       }
     })();
+    overlayMountInFlight = { board, promise: task };
+    return task;
+  };
+
+  // 启动非阻塞挂载当前板卡 SDK Overlay 与后台加载 clang-format.wasm
+  void mountOverlayForBoard(state.board);
+  void (async () => {
+    try {
+      const bytes = await getCoreAdapter()?.loadClangFormatWasmBytes?.();
+      if (bytes && bytes.byteLength > 0) {
+        await indexer.setClangFormatWasmBytes(bytes);
+      }
+    } catch {
+      // Wasm 格式化器加载失败时静默降级至内置确定性格式化器
+    }
+  })();
+
+  // 顶层宿主 URL 与深度链接（?repo= / ?board= / ?app= / ?repro=）统一处理
+  let hostOriginHref = '';
+  const handledDeepLinkRepos = new Set<string>();
+  const handledDeepLinkRepros = new Set<string>();
+  let previewAndApplyReproRef: ((rawInput: string) => Promise<boolean>) | undefined;
+  let svdViewRefForDeepLink: SvdPeripheralViewProvider | undefined;
+
+  const applyDeepLinkIfNeeded = async (params: ExtendedDeepLinkParams): Promise<void> => {
+    if (params.board && isSupportedBoard(params.board) && params.board !== state.board) {
+      state.board = params.board;
+      void svdViewRefForDeepLink?.loadForBoard(params.board);
+      void mountOverlayForBoard(params.board);
+      sidebarRef?.pushState();
+    }
+    if (params.app && (!params.repo || params.repo.toLowerCase() === 'ttwards/mambo')) {
+      const normApp = normalizeMamboPath(params.app);
+      if (normApp && state.app !== normApp) {
+        state.app = normApp;
+        sidebarRef?.pushState();
+      }
+    }
+    if (params.repo && params.repo.toLowerCase() !== 'ttwards/mambo') {
+      const repoKey = `${params.repo.toLowerCase()}@${params.ref ?? ''}`;
+      if (!handledDeepLinkRepos.has(repoKey)) {
+        handledDeepLinkRepos.add(repoKey);
+        const token = await context.secrets.get('mambo.github.fineGrainedPat');
+        const res = await importGitHubRepo({
+          repoSpec: params.repo,
+          ref: params.ref,
+          token,
+          fs,
+        });
+        if (res.ok && res.info) {
+          repoManager.registerRepo(res.info);
+          if (params.app) {
+            state.app = res.info.mountPrefix ? `${res.info.mountPrefix}/${params.app}` : params.app;
+          } else if (res.detectedApps.length > 0) {
+            state.app = res.detectedApps[0];
+          }
+          syncWorkspaceState();
+          if (res.info.westManifest) {
+            const sdkMeta = getCoreAdapter()?.getSdkMetadata
+              ? await getCoreAdapter()!.getSdkMetadata!(state.board).catch(() => undefined)
+              : undefined;
+            const cmp = compareWestManifestWithSdk(res.info.westManifest, sdkMeta);
+            for (const n of cmp.notes) {
+              void vscode.window.showInformationMessage(n);
+            }
+          }
+          void vscode.window.showInformationMessage(res.message);
+        } else {
+          void vscode.window.showWarningMessage(res.message);
+        }
+      }
+    }
+    if (params.repro && !handledDeepLinkRepros.has(params.repro)) {
+      handledDeepLinkRepros.add(params.repro);
+      if (previewAndApplyReproRef) {
+        await previewAndApplyReproRef(params.repro);
+      }
+    }
+  };
+
+  if (deepLink.repo && deepLink.repo.toLowerCase() !== 'ttwards/mambo') {
+    void applyDeepLinkIfNeeded(deepLink);
   }
 
   const buildWestCommand = (): string => {
@@ -361,24 +729,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     return parts.join(' ');
   };
 
-  const runAction = async (
-    action:
-      | 'build'
-      | 'dryRunBuild'
-      | 'flash'
-      | 'buildAndFlash'
-      | 'debug'
-      | 'openPlotter'
-      | 'openPerfettoTrace'
-      | 'faultDump'
-      | 'precommit'
-      | 'createPr'
-      | 'importRepo'
-      | 'openLocalFolder'
-      | 'exportPatch'
-      | 'releaseUsb'
-      | 'clearAssetCache'
-  ): Promise<void> => {
+  const runAction = async (action: SidebarAction | 'exportPatch' | (string & {})): Promise<void> => {
     ensurePrimaryTerminal();
     switch (action) {
       case 'build':
@@ -480,8 +831,42 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         await vscode.window.showTextDocument(doc);
         break;
       }
+      case 'openBuildAnalyzer':
+        await vscode.commands.executeCommand('mambo.openBuildAnalyzer');
+        break;
+      case 'openPinoutInspector':
+        await vscode.commands.executeCommand('mambo.openPinoutInspector');
+        break;
+      case 'openMenuconfig':
+        await vscode.commands.executeCommand('mambo.openMenuconfig');
+        break;
+      case 'openHexMemory':
+        await vscode.commands.executeCommand('mambo.openHexMemory');
+        break;
+      case 'openCrashInspector':
+        await vscode.commands.executeCommand('mambo.openCrashInspector');
+        break;
+      case 'openTargetConsole':
+        await vscode.commands.executeCommand('mambo.openTargetConsole');
+        break;
+      case 'selectProbe':
+        await vscode.commands.executeCommand('mambo.selectProbe');
+        break;
+      case 'exportReproBundle':
+        await vscode.commands.executeCommand('mambo.exportReproBundle');
+        break;
+      case 'importReproBundle':
+        await vscode.commands.executeCommand('mambo.importReproBundle');
+        break;
+      case 'precacheOfflinePwa':
+        await vscode.commands.executeCommand('mambo.precacheOfflinePwa');
+        break;
+      case 'exportSdkOverridePatch':
+        await vscode.commands.executeCommand('mambo.exportSdkOverridePatch');
+        break;
     }
     state.dirtyCount = fs.getDirtyFiles().length;
+    state.sdkOverrideCount = fs.listSdkOverrides().length;
     sidebar.pushState();
   };
 
@@ -491,6 +876,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   let probeStatusItem: vscode.StatusBarItem | undefined;
   let debugSessionActive = false;
   let tracingSessionActive = false;
+  let releaseAuxSwdProbesRef: (() => Promise<string[]>) | undefined;
 
   const isPlotterHardwareConnected = async (): Promise<boolean> => {
     const plotter = arbiter.getPlotterApi();
@@ -608,6 +994,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       perfettoViewRef?.stopCapture();
       tracingSessionActive = false;
       actions.push('已停止 Perfetto 采集');
+    }
+    // 1.6 若 Live Watch 或 Target Console RTT 持有探针，立即释放
+    if (releaseAuxSwdProbesRef) {
+      const releasedAux = await releaseAuxSwdProbesRef().catch(() => []);
+      if (releasedAux.length > 0) {
+        actions.push(...releasedAux);
+      }
     }
     // 2. 若 ARES Plotter 真实处于硬件连接活跃态，通知其暂停释放
     const plotter = arbiter.getPlotterApi();
@@ -937,11 +1330,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     writeMemoryU32: async (address, value, label) => {
       const active = debugFactory.getActiveAdapter();
       if (!active?.isActive()) return false;
-      const gate = await arbiter.enforceSafetyGate(
-        2,
+      const gate = await arbiter.enforceHardwareWriteGate(
         `SVD 写入外设寄存器 ${label} (0x${(address >>> 0).toString(16)}) = 0x${(value >>> 0).toString(16)}`,
-        'user',
-        false
+        'user'
       );
       if (!gate.allowed) return false;
       await active.writeMemoryU32(address, value);
@@ -949,6 +1340,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     },
   });
   svdViewRef = svdView;
+  svdViewRefForDeepLink = svdView;
   context.subscriptions.push(svdView);
   if (typeof vscode.window.createTreeView === 'function') {
     const svdTreeView = vscode.window.createTreeView(SvdPeripheralViewProvider.viewType, {
@@ -1105,21 +1497,1492 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     });
   };
 
+  // ==================== 4.8 公共工作区定位 / ELF 符号 / 短生命周期 SWD 传输辅助 ====================
+  const openWorkspaceLocation = async (rawFile: string, line?: number, col?: number): Promise<void> => {
+    const cleaned = rawFile.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+    if (!cleaned) return;
+    const candidates = [
+      cleaned.startsWith('workspace/mambo/') ? cleaned.slice('workspace/mambo/'.length) : cleaned,
+      cleaned.startsWith('workspace/') ? cleaned.slice('workspace/'.length) : cleaned,
+      cleaned,
+    ];
+    let targetPath = normalizeMamboPath(candidates[0]);
+    for (const c of candidates) {
+      const norm = normalizeMamboPath(c);
+      if (norm && (fs.hasFile(norm) || zephyrOverlay.stat(norm)?.type === 'file')) {
+        targetPath = norm;
+        break;
+      }
+    }
+    if (!targetPath) return;
+    const uri = fs.toUri(targetPath);
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const zeroLine = Math.max(0, Math.floor((line ?? 1) - 1));
+    const zeroCol = Math.max(0, Math.floor((col ?? 1) - 1));
+    const pos = new vscode.Position(zeroLine, zeroCol);
+    await vscode.window.showTextDocument(doc, { selection: new vscode.Range(pos, pos) });
+  };
+
+  const getCurrentElfBytes = (explicitApp?: string): Uint8Array | undefined => {
+    const built = getLastBuiltElf(explicitApp);
+    if (built?.elfBytes && built.elfBytes.byteLength > 0) return built.elfBytes;
+    const last = terminal.getLastBuild();
+    if (last?.elfBytes && last.elfBytes.byteLength > 0) return last.elfBytes;
+    if (fs.hasFile('build/zephyr/zephyr.elf')) {
+      const diskElf = fs.readBinaryFile('build/zephyr/zephyr.elf');
+      if (diskElf.byteLength > 0) return diskElf;
+    }
+    return undefined;
+  };
+
+  const queryCurrentElfSymbols = async (
+    filter?: string
+  ): Promise<import('./types').ElfSymbolEntry[]> => {
+    const elfBytes = getCurrentElfBytes();
+    if (!elfBytes || elfBytes.byteLength === 0) return [];
+    const core = getCoreAdapter();
+    if (core?.queryElfSymbols) {
+      try {
+        const res = await core.queryElfSymbols(elfBytes, filter);
+        if (Array.isArray(res) && res.length > 0) return res;
+      } catch {
+        // 回退至内置纯 TS ELF32 符号表解析
+      }
+    }
+    try {
+      const parsed = parseElf32(elfBytes);
+      const q = filter?.trim().toLowerCase() ?? '';
+      return parsed.symbols
+        .filter((s) => s.address > 0 && s.name && !s.name.startsWith('$') && (!q || s.name.toLowerCase().includes(q)))
+        .map((s) => ({
+          name: s.name,
+          address: s.address >>> 0,
+          addressHex: `0x${(s.address >>> 0).toString(16).toUpperCase().padStart(8, '0')}`,
+          size: s.size,
+          section: s.sectionName || '.other',
+          type: s.type,
+        }));
+    } catch {
+      return [];
+    }
+  };
+
+  const findSymbolSourceLocation = (
+    symbolName?: string
+  ): { file: string; line: number } | undefined => {
+    if (!symbolName || symbolName.startsWith('<')) return undefined;
+    const quick = indexer.lookup(symbolName);
+    if (quick.length > 0) {
+      return { file: quick[0].file, line: quick[0].line + 1 };
+    }
+    const wsHits = indexer.getLspEngine().searchWorkspaceSymbols(symbolName, 12);
+    const exact = wsHits.find((h) => h.name === symbolName) ?? wsHits[0];
+    if (exact) {
+      return { file: exact.path, line: exact.line + 1 };
+    }
+    return undefined;
+  };
+
+  const withTemporarySwdTransport = async <T>(
+    runner: FlashRunnerId,
+    board: SupportedBoardId,
+    fn: (transport: SwdTraceTransport) => Promise<T>
+  ): Promise<T> => {
+    const core = getCoreAdapter();
+    if (!core?.openSwdTraceTransport) {
+      throw new Error('当前运行时未启用 @mambo/core 非停核 SWD 传输驱动。');
+    }
+    const plotter = arbiter.getPlotterApi();
+    let suspendedPlotter = false;
+    if (plotter?.suspendHardwareProbe && (await isPlotterHardwareConnected())) {
+      await plotter.suspendHardwareProbe().catch(() => undefined);
+      suspendedPlotter = true;
+    }
+    const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
+    const transport = await core.openSwdTraceTransport(runner, board, swdSpeedKhz);
+    try {
+      return await fn(transport);
+    } finally {
+      await transport.close().catch(() => undefined);
+      if (suspendedPlotter && plotter?.resumeHardwareProbe) {
+        await plotter.resumeHardwareProbe().catch(() => undefined);
+      }
+    }
+  };
+
+  // ==================== 4.9 PR #6：7 大原生视图面板总装接入 ====================
+
+  // ---- 4.9.1 Live Watch 侧边栏视图 (`mambo.liveWatch`) + LiveWatchEngine ----
+  const liveWatchEngine = new LiveWatchEngine();
+  let liveWatchTransport: SwdTraceTransport | null = null;
+  let liveWatchSuspendedPlotter = false;
+
+  const releaseLiveWatchTransport = async (): Promise<boolean> => {
+    const hadTransport = Boolean(liveWatchTransport);
+    liveWatchEngine.stopPolling();
+    if (liveWatchTransport) {
+      const t = liveWatchTransport;
+      liveWatchTransport = null;
+      await t.close().catch(() => undefined);
+    }
+    if (liveWatchSuspendedPlotter) {
+      liveWatchSuspendedPlotter = false;
+      const plotter = arbiter.getPlotterApi();
+      if (plotter?.resumeHardwareProbe) {
+        await plotter.resumeHardwareProbe().catch(() => undefined);
+      }
+    }
+    return hadTransport;
+  };
+
+  const acquireLiveWatchTransport = async (
+    runner: FlashRunnerId = state.runner,
+    board: SupportedBoardId = state.board
+  ): Promise<SwdTraceTransport> => {
+    if (liveWatchTransport) return liveWatchTransport;
+    const core = getCoreAdapter();
+    if (!core?.openSwdTraceTransport) {
+      throw new Error('当前运行时未启用 @mambo/core 非停核 SWD 传输驱动。');
+    }
+    const plotter = arbiter.getPlotterApi();
+    if (plotter?.suspendHardwareProbe && (await isPlotterHardwareConnected())) {
+      await plotter.suspendHardwareProbe().catch(() => undefined);
+      liveWatchSuspendedPlotter = true;
+    }
+    try {
+      const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
+      liveWatchTransport = await core.openSwdTraceTransport(runner, board, swdSpeedKhz);
+      return liveWatchTransport;
+    } catch (err) {
+      await releaseLiveWatchTransport();
+      throw err;
+    }
+  };
+
+  const syncUiEntriesToLiveWatchEngine = (
+    entries: ReadonlyArray<{
+      id: string;
+      expression: string;
+      address?: number;
+      type: UiLiveWatchValueType;
+    }>
+  ): void => {
+    const keepIds = new Set<string>();
+    for (const entry of entries) {
+      if (entry.address === undefined || !Number.isFinite(entry.address)) continue;
+      keepIds.add(entry.id);
+      const existing = liveWatchEngine.listEntries().find((e) => e.id === entry.id);
+      if (existing) {
+        if (existing.address !== (entry.address >>> 0) || existing.type !== entry.type) {
+          liveWatchEngine.updateEntry(entry.id, {
+            expression: entry.expression,
+            address: entry.address >>> 0,
+            type: entry.type,
+          });
+        }
+      } else {
+        liveWatchEngine.addEntry({
+          id: entry.id,
+          expression: entry.expression,
+          address: entry.address >>> 0,
+          type: entry.type,
+        });
+      }
+    }
+    for (const old of liveWatchEngine.listEntries()) {
+      if (!keepIds.has(old.id)) {
+        liveWatchEngine.removeEntry(old.id);
+      }
+    }
+  };
+
+  const resolveLiveWatchExpr = async (
+    expression: string,
+    preferredType?: CoreLiveWatchValueType
+  ): Promise<{
+    expression: string;
+    address: number;
+    size: number;
+    type: CoreLiveWatchValueType;
+  }> => {
+    const syms = await queryCurrentElfSymbols();
+    const resolved = resolveWatchExpression(expression, syms);
+    return {
+      expression: resolved.expression,
+      address: resolved.address >>> 0,
+      size: resolved.size,
+      type: preferredType ?? resolved.type,
+    };
+  };
+
+  const liveWatchView = new MamboLiveWatchViewProvider({
+    getProbeName: () => state.activeProbeLabel ?? `${state.runner} (${state.board})`,
+    resolveExpression: async (expression, preferredType) => {
+      const r = await resolveLiveWatchExpr(expression, preferredType);
+      return {
+        expression: r.expression,
+        address: r.address,
+        size: r.size,
+        suggestedType: toUiWatchType(r.type),
+      };
+    },
+    listElfSymbols: async () => {
+      const syms = await queryCurrentElfSymbols();
+      return syms
+        .filter((s) => s.type === 'object' || s.section.includes('ram') || s.section.includes('bss') || s.section.includes('data') || s.address >= 0x10000000)
+        .slice(0, 400);
+    },
+    pollValues: async (entries) => {
+      syncUiEntriesToLiveWatchEngine(entries);
+      if (liveWatchEngine.listEntries().length === 0) {
+        return {
+          values: entries.map((e) => ({
+            id: e.id,
+            error: e.address === undefined ? '未解析符号地址（请先执行 West Build）' : undefined,
+          })),
+          probeName: state.activeProbeLabel ?? state.runner,
+          timestamp: Date.now(),
+        };
+      }
+      try {
+        const transport = await acquireLiveWatchTransport();
+        const samples = await liveWatchEngine.sampleOnce(transport);
+        const byId = new Map(samples.map((s) => [s.id, s]));
+        return {
+          values: entries.map((e) => {
+            const s = byId.get(e.id);
+            if (!s) {
+              return { id: e.id, error: '未解析地址' };
+            }
+            return {
+              id: s.id,
+              address: s.address,
+              value: s.value,
+              formattedValue: s.formatted,
+              numericValue: typeof s.value === 'boolean' ? (s.value ? 1 : 0) : Number(s.value),
+              rawHex: s.rawHex,
+            };
+          }),
+          probeName: transport.probeName,
+          timestamp: Date.now(),
+        };
+      } catch (err) {
+        liveWatchView.stopPolling();
+        await releaseLiveWatchTransport();
+        throw err;
+      }
+    },
+    writeValue: async (req) => {
+      const gate = await arbiter.enforceHardwareWriteGate(
+        `通过 Live Watch 写入 MCU SRAM 变量 ${req.expression}`,
+        'user'
+      );
+      if (!gate.allowed) {
+        return { ok: false, cancelled: true, message: gate.reason };
+      }
+      let targetAddr = req.address;
+      if (targetAddr === undefined) {
+        const resolved = await resolveLiveWatchExpr(req.expression, req.type);
+        targetAddr = resolved.address;
+      }
+      const parsedVal = parseWatchScalarValue(req.value, req.type);
+      const existing = liveWatchEngine.listEntries().find((e) => e.id === req.id);
+      if (!existing) {
+        liveWatchEngine.addEntry({
+          id: req.id,
+          expression: req.expression,
+          address: targetAddr >>> 0,
+          type: req.type,
+        });
+      } else {
+        liveWatchEngine.updateEntry(req.id, {
+          expression: req.expression,
+          address: targetAddr >>> 0,
+          type: req.type,
+        });
+      }
+      const execWrite = async (transport: SwdTraceTransport) => {
+        const sample = await liveWatchEngine.writeEntryValue(transport, req.id, parsedVal, state.board);
+        return {
+          ok: true,
+          newValue: sample.value,
+          formattedValue: sample.formatted,
+          message: `已通过 SWD 安全写入并回读验证 ${req.expression} = ${sample.formatted}`,
+        };
+      };
+      if (liveWatchTransport) {
+        return execWrite(liveWatchTransport);
+      }
+      return withTemporarySwdTransport(state.runner, state.board, execWrite);
+    },
+    onPollingStateChange: (running) => {
+      if (!running) {
+        void releaseLiveWatchTransport();
+      }
+    },
+  });
+  liveWatchViewRef = liveWatchView;
+  context.subscriptions.push(liveWatchView);
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(MamboLiveWatchViewProvider.viewType, liveWatchView)
+  );
+
+  // ---- 4.9.2 Hex Memory 面板（懒单例，短生命周期 SWD 传输，绝不长占探针） ----
+  let hexMemoryPanel: MamboHexMemoryPanel | undefined;
+  const getHexMemoryPanel = (): MamboHexMemoryPanel => {
+    if (!hexMemoryPanel) {
+      hexMemoryPanel = new MamboHexMemoryPanel({
+        getBoard: () => state.board,
+        getPresets: (board) =>
+          getBoardMemoryPresets(board ?? state.board).map((p) => ({
+            id: p.id,
+            label: p.label,
+            address: p.address,
+            description: p.description,
+          })),
+        listSymbols: async () => {
+          const syms = await queryCurrentElfSymbols();
+          return syms.slice(0, 400).map((s) => ({
+            name: s.name,
+            address: s.address,
+            size: s.size,
+          }));
+        },
+        resolveSymbol: async (query) => {
+          const syms = await queryCurrentElfSymbols(query);
+          const exact = syms.find((s) => s.name === query) ?? syms[0];
+          return exact ? { name: exact.name, address: exact.address, size: exact.size } : undefined;
+        },
+        readMemory: async (address, length) =>
+          withTemporarySwdTransport(state.runner, state.board, async (transport) => {
+            const page = await readMemoryPage(transport, address, length);
+            return {
+              address: page.baseAddress,
+              bytes: page.bytes,
+              board: state.board,
+              probeName: transport.probeName,
+              timestamp: page.timestampMs,
+            };
+          }),
+        writeMemory: async (req) => {
+          const addrHex = `0x${(req.address >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
+          const gate = await arbiter.enforceHardwareWriteGate(
+            `通过 Hex Memory 写入目标内存 ${addrHex} (${req.rawBytes.byteLength} B)`,
+            'user'
+          );
+          if (!gate.allowed) {
+            return { ok: false, cancelled: true, message: gate.reason };
+          }
+          const isPeripheralRange = (req.address >>> 0) >= 0x40000000 && (req.address >>> 0) < 0x60000000;
+          await withTemporarySwdTransport(state.runner, state.board, async (transport) => {
+            await writeMemoryBytes(transport, req.address, req.rawBytes, {
+              board: state.board,
+              allowPeripheralWrite: isPeripheralRange,
+              verify: true,
+            });
+          });
+          return {
+            ok: true,
+            message: `已安全写入 ${addrHex} (${req.rawBytes.byteLength} B) 并回读校验通过`,
+          };
+        },
+      });
+      context.subscriptions.push(hexMemoryPanel);
+    }
+    return hexMemoryPanel;
+  };
+
+  // ---- 4.9.3 Build Analyzer 面板（懒单例 + previousReport Δ 差值） ----
+  let previousCoreBuildReport: CoreBuildAnalysisReport | undefined;
+  const runFirmwareBuildAnalysis = (opts?: {
+    board?: SupportedBoardId;
+    topN?: number;
+  }): { coreReport: CoreBuildAnalysisReport; uiReport: UiBuildAnalysisReport } | undefined => {
+    const board = opts?.board && isSupportedBoard(opts.board) ? opts.board : state.board;
+    const elfBytes = getCurrentElfBytes();
+    const mapText = fs.hasFile('build/zephyr/zephyr.map')
+      ? fs.readTextFile('build/zephyr/zephyr.map')
+      : undefined;
+    if (!elfBytes && !mapText) return undefined;
+
+    const stackUsageFiles: Record<string, string> = {};
+    for (const [p, text] of fs.getAllTextFiles().entries()) {
+      if (p.endsWith('.su')) {
+        stackUsageFiles[p] = text;
+      }
+    }
+
+    const coreReport = analyzeFirmwareBuild({
+      board,
+      elfBytes,
+      mapText,
+      stackUsageFiles: Object.keys(stackUsageFiles).length > 0 ? stackUsageFiles : undefined,
+      previousReport:
+        previousCoreBuildReport && previousCoreBuildReport.board === board
+          ? previousCoreBuildReport
+          : undefined,
+      topSymbolLimit: opts?.topN ?? 100,
+    });
+    previousCoreBuildReport = coreReport;
+
+    const boardMeta = SUPPORTED_BOARDS[board];
+    const uiReport: UiBuildAnalysisReport = {
+      app: state.app,
+      board,
+      boardDisplayName: boardMeta?.displayName ?? board,
+      generatedAt: new Date().toISOString(),
+      regions: coreReport.regions.map((r) => ({
+        name: r.name,
+        kind: r.kind,
+        usedBytes: r.usedBytes,
+        totalBytes: r.sizeBytes,
+        deltaBytes: r.deltaBytes,
+        baseAddress: r.base,
+      })),
+      modules: flattenTreemapModules(coreReport.flashTreemap, coreReport.ramTreemap),
+      symbols: coreReport.topSymbols.map((s) => {
+        const loc = findSymbolSourceLocation(s.name);
+        return {
+          name: s.name,
+          section: s.section,
+          region: s.memoryKind,
+          modulePath: s.modulePath,
+          sizeBytes: s.size,
+          deltaBytes: s.deltaBytes,
+          address: s.address,
+          file: loc?.file,
+          line: loc?.line,
+        };
+      }),
+      stacks: coreReport.stackRisks.map((s) => ({
+        name: s.name,
+        source: s.source === 'runtime+static' ? 'combined' : s.source,
+        staticBytes: s.staticFrameBytes,
+        runtimeHighWaterBytes: s.runtimeUsedBytes,
+        stackSizeBytes: s.runtimeTotalBytes ?? Math.max(s.staticFrameBytes ?? 256, 1024),
+        usagePercent: s.runtimePeakPercent,
+        note: s.reason,
+      })),
+    };
+    return { coreReport, uiReport };
+  };
+
+  let buildAnalyzerPanel: MamboBuildAnalyzerPanel | undefined;
+  const getBuildAnalyzerPanel = (): MamboBuildAnalyzerPanel => {
+    if (!buildAnalyzerPanel) {
+      buildAnalyzerPanel = new MamboBuildAnalyzerPanel({
+        analyzeBuild: async () => runFirmwareBuildAnalysis()?.uiReport,
+        openLocation: async (file, line) => openWorkspaceLocation(file, line),
+      });
+      context.subscriptions.push(buildAnalyzerPanel);
+    }
+    return buildAnalyzerPanel;
+  };
+
+  // ---- 4.9.4 Pinout & DTS Inspector 面板（优先 build/zephyr/zephyr.dts，回退 sdk/generated/zephyr.dts） ----
+  const runDeviceTreePinoutAnalysis = async (
+    targetBoard?: SupportedBoardId
+  ): Promise<{ coreReport: CorePinoutAnalysisReport; uiReport: PinoutDtsReport; dtsPath: string } | undefined> => {
+    const board = targetBoard && isSupportedBoard(targetBoard) ? targetBoard : state.board;
+    let dtsPath = 'build/zephyr/zephyr.dts';
+    let dtsText: string | null = fs.hasFile(dtsPath) ? fs.readTextFile(dtsPath) : null;
+
+    if (!dtsText || !dtsText.trim()) {
+      await mountOverlayForBoard(board);
+      const fallbackPath = 'sdk/generated/zephyr.dts';
+      const overlayDts = await zephyrOverlay.readText(fallbackPath).catch(() => null);
+      if (overlayDts && overlayDts.trim()) {
+        dtsPath = fallbackPath;
+        dtsText = overlayDts;
+      }
+    }
+
+    if (!dtsText || !dtsText.trim()) {
+      const sdkMeta = await getCoreAdapter()?.getSdkMetadata?.(board).catch(() => undefined);
+      if (sdkMeta?.baselineConfig?.zephyrDts) {
+        const metaDts = sdkMeta.baselineConfig.zephyrDts;
+        if (metaDts.includes('{') && metaDts.includes('}')) {
+          dtsPath = 'sdk/generated/zephyr.dts';
+          dtsText = metaDts;
+        }
+      }
+    }
+
+    if (!dtsText || !dtsText.trim()) return undefined;
+
+    const coreReport = analyzeDeviceTreePinout(dtsText, board);
+    const conflictByPin = new Map<string, string[]>();
+    for (const c of coreReport.conflicts) {
+      if (c.kind === 'pin-conflict') {
+        conflictByPin.set(
+          c.resource.toUpperCase(),
+          c.participants.map((p) => p.peripheral)
+        );
+      }
+    }
+    const dmaConflictKeys = new Set(
+      coreReport.conflicts.filter((c) => c.kind === 'dma-conflict').map((c) => c.resource)
+    );
+
+    const boardMeta = SUPPORTED_BOARDS[board];
+    const uiReport: PinoutDtsReport = {
+      board,
+      boardDisplayName: boardMeta?.displayName ?? board,
+      mcu: coreReport.boardSummary.mcu || boardMeta?.mcu || board,
+      dtsPath,
+      pins: coreReport.pins.map((p) => {
+        const conflictsWith = conflictByPin.get(p.pin.toUpperCase());
+        return {
+          pin: p.pin,
+          port: p.port,
+          pinNumber: p.pinNumber,
+          peripheral: p.peripheral,
+          signal: p.signal,
+          category: mapCorePinCategory(p.category),
+          altFunction: p.sourceRef,
+          deviceLabel: p.parentPeripheral,
+          conflict: Boolean(conflictsWith),
+          conflictWith: conflictsWith?.filter((n) => n !== p.peripheral),
+          dtsFile: dtsPath,
+          dtsLine: p.line,
+        };
+      }),
+      peripherals: coreReport.peripherals.map((p) => {
+        const params: Array<{ key: string; value: string }> = [];
+        if (p.frequencyHz !== undefined) {
+          params.push({
+            key: '频率/波特率',
+            value: p.frequencyHz >= 1_000_000 ? `${(p.frequencyHz / 1_000_000).toFixed(2)} MHz` : `${p.frequencyHz} Hz`,
+          });
+        }
+        if (p.interrupts.length > 0) {
+          params.push({ key: 'IRQ', value: p.interrupts.join(', ') });
+        }
+        if (p.compatible.length > 0) {
+          params.push({ key: 'compatible', value: p.compatible[0] });
+        }
+        const hasPinConflict = p.pins.some((pin) => conflictByPin.has(pin.pin.toUpperCase()));
+        return {
+          id: p.path,
+          name: p.displayName,
+          category: mapCorePinCategory(p.category),
+          targetDevice: p.children.map((c) => c.label || c.name).join(' / ') || undefined,
+          summary: p.summary,
+          params,
+          pins: p.pins.map((x) => x.pin),
+          dmaSummary:
+            p.dmas.length > 0
+              ? p.dmas.map((d) => `${d.controller} S${d.stream}C${d.channel}`).join(', ')
+              : undefined,
+          status: hasPinConflict ? 'conflict' : p.status === 'disabled' ? 'disabled' : 'okay',
+          dtsFile: dtsPath,
+          dtsLine: p.line,
+        };
+      }),
+      dmaAllocations: coreReport.dmas.map((d) => ({
+        controller: d.controller,
+        stream: `Stream${d.stream}`,
+        channel: `Ch${d.channel}`,
+        peripheral: d.peripheral,
+        direction: d.directionName,
+        conflict: dmaConflictKeys.has(`${d.controller} Stream${d.stream}`),
+        dtsFile: dtsPath,
+        dtsLine: d.line,
+      })),
+      conflicts: coreReport.conflicts.map((c) => ({
+        pin: c.resource,
+        peripherals: c.participants.map((p) => p.peripheral),
+        reason: c.message,
+        dtsFile: dtsPath,
+        dtsLine: c.participants[0]?.line,
+      })),
+    };
+    return { coreReport, uiReport, dtsPath };
+  };
+
+  let pinoutPanel: MamboPinoutInspectorPanel | undefined;
+  const getPinoutPanel = (): MamboPinoutInspectorPanel => {
+    if (!pinoutPanel) {
+      pinoutPanel = new MamboPinoutInspectorPanel({
+        parsePinout: async () => (await runDeviceTreePinoutAnalysis())?.uiReport,
+        openDtsLocation: async (file, line) => openWorkspaceLocation(file, line),
+      });
+      context.subscriptions.push(pinoutPanel);
+    }
+    return pinoutPanel;
+  };
+
+  // ---- 4.9.5 Kconfig Menuconfig 面板（parseKconfigCatalog + applyKconfigEditsToPrjConf + Pyodide 热重生成 + 刷新 LSP） ----
+  const loadKconfigCatalogForApp = async (targetApp?: string, targetBoard?: SupportedBoardId) => {
+    const appPath = normalizeMamboPath(targetApp || state.app);
+    const board = targetBoard && isSupportedBoard(targetBoard) ? targetBoard : state.board;
+    const appPrefix = appPath && appPath !== '.' ? `${appPath}/` : '';
+    const prjConfPath = `${appPrefix}prj.conf`;
+    const appPrjConf = fs.hasFile(prjConfPath) ? fs.readTextFile(prjConfPath) : '';
+
+    await mountOverlayForBoard(board);
+    const baselineDotConfigText =
+      (await zephyrOverlay.readText('sdk/generated/.config').catch(() => null)) ?? '';
+    const dotConfigText = fs.hasFile('build/zephyr/.config')
+      ? fs.readTextFile('build/zephyr/.config')
+      : baselineDotConfigText || appPrjConf;
+    const autoconfH = fs.hasFile('build/zephyr/include/generated/zephyr/autoconf.h')
+      ? fs.readTextFile('build/zephyr/include/generated/zephyr/autoconf.h')
+      : ((await zephyrOverlay.readText('sdk/generated/zephyr/autoconf.h').catch(() => null)) ?? '');
+
+    const kconfigSources: Record<string, string> = {};
+    let kconfigCount = 0;
+    for (const [p, text] of fs.getAllTextFiles().entries()) {
+      const base = p.split('/').pop() ?? '';
+      if ((base === 'Kconfig' || base.startsWith('Kconfig.')) && kconfigCount < 80) {
+        kconfigSources[p] = text;
+        kconfigCount++;
+      }
+    }
+
+    const catalog = parseKconfigCatalog({
+      dotConfigText,
+      autoconfH,
+      kconfigSources,
+      appPrjConf,
+      baselineDotConfigText: baselineDotConfigText || undefined,
+    });
+
+    const uiSymbols: KconfigSymbolItem[] = catalog.items.map((item) => {
+      const uiType: UiKconfigValueType = item.type === 'tristate' ? 'bool' : item.type;
+      return {
+        name: item.key,
+        prompt: item.prompt,
+        type: uiType,
+        category: item.category,
+        value: item.currentValue,
+        defaultValue: item.defaultValue ?? item.baselineValue ?? item.currentValue,
+        dependsOn: item.dependsOn,
+        dependencyMet: true,
+        help: item.help,
+      };
+    });
+
+    return {
+      appPath,
+      prjConfPath,
+      board,
+      catalog,
+      uiLoadResult: {
+        appPath,
+        prjConfPath,
+        board,
+        categories: catalog.groups.map((g) => g.name),
+        symbols: uiSymbols,
+      },
+    };
+  };
+
+  const applyKconfigEditsForApp = async (
+    edits: Record<string, KconfigEditValue>,
+    targetApp?: string,
+    regenerate = true
+  ) => {
+    const appPath = normalizeMamboPath(targetApp || state.app);
+    const appPrefix = appPath && appPath !== '.' ? `${appPath}/` : '';
+    const prjConfPath = `${appPrefix}prj.conf`;
+    const existingPrjConf = fs.hasFile(prjConfPath) ? fs.readTextFile(prjConfPath) : '';
+    const updatedPrjConf = applyKconfigEditsToPrjConf(existingPrjConf, edits);
+    await fs.writeTextFile(prjConfPath, updatedPrjConf);
+
+    const startMs = Date.now();
+    let engine: 'pyodide' | 'deterministic-merge' = 'deterministic-merge';
+    let durationMs = 0;
+    let warnings: string[] = [];
+
+    if (regenerate) {
+      const core = getCoreAdapter();
+      if (core?.regenerateConfigWithPyodide) {
+        const appOverlayPath = `${appPrefix}app.overlay`;
+        const overlayText = fs.hasFile(appOverlayPath) ? fs.readTextFile(appOverlayPath) : '';
+        const regen = await core.regenerateConfigWithPyodide(
+          state.board,
+          appPath,
+          updatedPrjConf,
+          overlayText
+        );
+        engine = regen.engine === 'pyodide-real' ? 'pyodide' : 'deterministic-merge';
+        durationMs = regen.durationMs;
+        warnings = regen.warnings;
+      }
+      await indexer.refreshFromBuildOutputs().catch(() => undefined);
+    }
+
+    if (durationMs === 0) durationMs = Date.now() - startMs;
+    const updatedKeys = Object.keys(edits);
+    state.dirtyCount = fs.getDirtyFiles().length;
+    sidebarRef?.pushState();
+
+    return {
+      ok: true,
+      prjConfPath,
+      engine,
+      durationMs,
+      updatedKeys,
+      warnings,
+      message: `已更新 ${prjConfPath}（${updatedKeys.length} 项）${regenerate ? `并完成热重生成 (${engine}, ${Math.round(durationMs)} ms)` : ''}`,
+    };
+  };
+
+  let menuconfigPanel: MamboMenuconfigPanel | undefined;
+  const getMenuconfigPanel = (): MamboMenuconfigPanel => {
+    if (!menuconfigPanel) {
+      menuconfigPanel = new MamboMenuconfigPanel({
+        loadConfig: async () => (await loadKconfigCatalogForApp()).uiLoadResult,
+        applyAndRegenerate: async (changes, appPath) =>
+          applyKconfigEditsForApp(changes, appPath, true),
+      });
+      context.subscriptions.push(menuconfigPanel);
+    }
+    return menuconfigPanel;
+  };
+
+  // ---- 4.9.6 Crash Inspector 面板（SWD 采集 + JSON 离线还原 + Backtrace 直跳源码） ----
+  let lastCoreCrashReport: CrashInspectionReport | undefined;
+
+  const toUiCrashReport = (
+    report: CrashInspectionReport,
+    source: 'swd' | 'json-import' | 'rtt-log'
+  ): CrashReportData => {
+    const suggestions = Array.from(
+      new Set(report.diagnoses.flatMap((d) => d.suggestions).filter(Boolean))
+    );
+    return {
+      capturedAt: new Date().toISOString(),
+      board: isSupportedBoard(report.board) ? report.board : state.board,
+      app: state.app,
+      source,
+      faultType: report.faultTitle,
+      severity: report.hasFault ? 'critical' : 'warning',
+      rootCauseZh: report.diagnoses[0]?.explanation ?? report.summary,
+      suggestions:
+        suggestions.length > 0
+          ? suggestions
+          : ['请结合 Backtrace 调用栈与寄存器状态排查触发异常的源码行。'],
+      faultRegisters: {
+        cfsr: report.registers.cfsr,
+        hfsr: report.registers.hfsr,
+        dfsr: report.registers.dfsr,
+        mmfar: report.registers.mmfar,
+        bfar: report.registers.bfar,
+        shcsr: report.registers.shcsr,
+      },
+      coreRegisters: {
+        ...report.coreRegs,
+        ...(report.exceptionFrame
+          ? {
+              pc: report.exceptionFrame.pc,
+              lr: report.exceptionFrame.lr,
+              sp: report.exceptionFrame.callerSp,
+              xpsr: report.exceptionFrame.xpsr,
+              r0: report.exceptionFrame.r0,
+              r1: report.exceptionFrame.r1,
+              r2: report.exceptionFrame.r2,
+              r3: report.exceptionFrame.r3,
+              r12: report.exceptionFrame.r12,
+            }
+          : {}),
+      },
+      backtrace: report.backtrace.map((f) => {
+        const loc = findSymbolSourceLocation(f.symbol);
+        return {
+          index: f.frameIndex,
+          address: f.address,
+          addressHex: f.addressHex,
+          symbol: f.symbol,
+          offset: f.offset,
+          file: loc?.file,
+          line: loc?.line,
+          sourcePreview: f.sourceHint,
+        };
+      }),
+    };
+  };
+
+  const inspectOfflineCrashJson = (jsonText: string): CrashReportData => {
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+    const reproSub =
+      (parsed.reproSnapshot as Record<string, unknown> | undefined) ??
+      (parsed.crashSnapshot as Record<string, unknown> | undefined) ??
+      parsed;
+    const regsRaw =
+      (reproSub.registers as Record<string, unknown> | undefined) ??
+      (reproSub.faultRegisters as Record<string, unknown> | undefined) ??
+      reproSub;
+    const coreRegsRaw =
+      (reproSub.coreRegs as Record<string, unknown> | undefined) ??
+      (reproSub.coreRegisters as Record<string, unknown> | undefined);
+
+    const stackBase64 = typeof reproSub.stackBase64 === 'string' ? reproSub.stackBase64 : undefined;
+    const snapshot: CrashRegisterSnapshot = {
+      cfsr: Number(regsRaw.cfsr ?? 0) >>> 0,
+      hfsr: Number(regsRaw.hfsr ?? 0) >>> 0,
+      dfsr: regsRaw.dfsr !== undefined ? Number(regsRaw.dfsr) >>> 0 : undefined,
+      mmfar: regsRaw.mmfar !== undefined ? Number(regsRaw.mmfar) >>> 0 : undefined,
+      bfar: regsRaw.bfar !== undefined ? Number(regsRaw.bfar) >>> 0 : undefined,
+      afsr: regsRaw.afsr !== undefined ? Number(regsRaw.afsr) >>> 0 : undefined,
+      shcsr: regsRaw.shcsr !== undefined ? Number(regsRaw.shcsr) >>> 0 : undefined,
+      icsr: regsRaw.icsr !== undefined ? Number(regsRaw.icsr) >>> 0 : undefined,
+      coreRegs: coreRegsRaw
+        ? (coreRegsRaw as CrashRegisterSnapshot['coreRegs'])
+        : regsRaw.pc !== undefined || regsRaw.lr !== undefined || regsRaw.sp !== undefined
+          ? {
+              pc: regsRaw.pc !== undefined ? Number(regsRaw.pc) >>> 0 : undefined,
+              lr: regsRaw.lr !== undefined ? Number(regsRaw.lr) >>> 0 : undefined,
+              sp: regsRaw.sp !== undefined ? Number(regsRaw.sp) >>> 0 : undefined,
+            }
+          : undefined,
+      stackAddress:
+        reproSub.stackAddress !== undefined ? Number(reproSub.stackAddress) >>> 0 : undefined,
+      stackBytes: stackBase64 ? decodeBase64ToBytes(stackBase64) : undefined,
+    };
+
+    const board =
+      typeof reproSub.board === 'string' && reproSub.board.trim()
+        ? reproSub.board.trim()
+        : typeof parsed.board === 'string' && parsed.board.trim()
+          ? parsed.board.trim()
+          : state.board;
+
+    const coreReport = inspectCortexMCrashOffline({
+      board,
+      snapshot,
+      elfBytes: getCurrentElfBytes(),
+    });
+    lastCoreCrashReport = coreReport;
+    return toUiCrashReport(coreReport, 'json-import');
+  };
+
+  let crashInspectorPanel: MamboCrashInspectorPanel | undefined;
+  const getCrashInspectorPanel = (): MamboCrashInspectorPanel => {
+    if (!crashInspectorPanel) {
+      crashInspectorPanel = new MamboCrashInspectorPanel({
+        captureHardwareCrash: async () => {
+          const core = getCoreAdapter();
+          const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
+          let coreReport: CrashInspectionReport;
+          if (core?.inspectCrash) {
+            const plotter = arbiter.getPlotterApi();
+            let suspendedPlotter = false;
+            if (plotter?.suspendHardwareProbe && (await isPlotterHardwareConnected())) {
+              await plotter.suspendHardwareProbe().catch(() => undefined);
+              suspendedPlotter = true;
+            }
+            try {
+              coreReport = await core.inspectCrash(state.runner, state.board, swdSpeedKhz);
+            } finally {
+              if (suspendedPlotter && plotter?.resumeHardwareProbe) {
+                await plotter.resumeHardwareProbe().catch(() => undefined);
+              }
+            }
+          } else {
+            coreReport = await withTemporarySwdTransport(state.runner, state.board, async (transport) =>
+              inspectCortexMCrash({
+                board: state.board,
+                transport,
+                elfBytes: getCurrentElfBytes(),
+              })
+            );
+          }
+          lastCoreCrashReport = coreReport;
+          return toUiCrashReport(coreReport, 'swd');
+        },
+        parseImportedSnapshot: (jsonText) => inspectOfflineCrashJson(jsonText),
+        openSourceLocation: async (file, line) => openWorkspaceLocation(file, line),
+      });
+      context.subscriptions.push(crashInspectorPanel);
+    }
+    return crashInspectorPanel;
+  };
+
+  // ---- 4.9.7 Target Console 面板（TargetConsoleBuffer + Plotter 零抢占协同 + 非停核 SWD RTT） ----
+  const targetConsoleBuffer = new TargetConsoleBuffer();
+  let consoleRttTransport: SwdTraceTransport | null = null;
+  let consoleRttAddr: number | null = null;
+  let consoleRttTimer: ReturnType<typeof setInterval> | null = null;
+  let consoleRttPollInFlight = false;
+  let targetConsolePanel: MamboTargetConsolePanel | undefined;
+
+  const disconnectConsoleRtt = async (): Promise<boolean> => {
+    const hadSession = Boolean(consoleRttTransport || consoleRttTimer);
+    if (consoleRttTimer) {
+      clearInterval(consoleRttTimer);
+      consoleRttTimer = null;
+    }
+    consoleRttAddr = null;
+    consoleRttPollInFlight = false;
+    if (consoleRttTransport) {
+      const t = consoleRttTransport;
+      consoleRttTransport = null;
+      await t.close().catch(() => undefined);
+    }
+    return hadSession;
+  };
+
+  const mapConsoleLevel = (lvl: string): UiTargetLogLevel => {
+    const up = lvl.toUpperCase();
+    if (up === 'ERR' || up === 'WRN' || up === 'INF' || up === 'DBG') return up;
+    return 'RAW';
+  };
+
+  const getTargetConsolePanel = (): MamboTargetConsolePanel => {
+    if (!targetConsolePanel) {
+      targetConsolePanel = new MamboTargetConsolePanel({
+        getPlotterStatus: async () => ({
+          connected: await isPlotterHardwareConnected(),
+          mode: 'rtt',
+          probeName: state.activeProbeLabel ?? state.runner,
+        }),
+        focusPlotterTerminal: async () => {
+          const terminals = (vscode.window as { terminals?: readonly vscode.Terminal[] }).terminals;
+          const existing = Array.isArray(terminals)
+            ? terminals.find((t) => /ares.*stream|rtt/i.test(t.name))
+            : undefined;
+          if (existing) {
+            existing.show(false);
+            return;
+          }
+          await runAction('openPlotter');
+        },
+        connectRtt: async () => {
+          if (await isPlotterHardwareConnected()) {
+            return {
+              ok: false,
+              message: '检测到 ARES Plotter 已占用 USB 探针，请使用「切换/聚焦 ARES Stream Terminal」。',
+            };
+          }
+          const core = getCoreAdapter();
+          if (!core?.openSwdTraceTransport) {
+            return { ok: false, message: '当前运行时未启用 @mambo/core SWD RTT 传输驱动。' };
+          }
+          const rttSyms = await queryCurrentElfSymbols('_SEGGER_RTT');
+          const rttSym = rttSyms.find((s) => s.name === '_SEGGER_RTT') ?? rttSyms[0];
+          if (!rttSym) {
+            return {
+              ok: false,
+              message: '未在 zephyr.elf 中找到 _SEGGER_RTT 符号，请先构建带 RTT 控制台的固件。',
+            };
+          }
+          await disconnectConsoleRtt();
+          const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
+          const transport = await core.openSwdTraceTransport(state.runner, state.board, swdSpeedKhz);
+          consoleRttTransport = transport;
+          consoleRttAddr = rttSym.address >>> 0;
+          consoleRttTimer = setInterval(() => {
+            if (!consoleRttTransport || consoleRttAddr === null || consoleRttPollInFlight) return;
+            consoleRttPollInFlight = true;
+            void targetConsoleBuffer
+              .pollFromRtt(consoleRttTransport, consoleRttAddr)
+              .then((entries) => {
+                for (const entry of entries) {
+                  targetConsolePanel?.appendLine({
+                    timestampMs: entry.hostTimestampMs,
+                    level: mapConsoleLevel(entry.level),
+                    module: entry.module,
+                    spans: entry.spans,
+                    rawText: entry.plainText,
+                  });
+                }
+              })
+              .catch(() => {
+                void targetConsolePanel?.disconnectRtt();
+              })
+              .finally(() => {
+                consoleRttPollInFlight = false;
+              });
+          }, 120);
+          return {
+            ok: true,
+            probeName: transport.probeName,
+            message: `已建立非停核 SWD RTT 连接 (${transport.probeName}, _SEGGER_RTT @ ${rttSym.addressHex})`,
+          };
+        },
+        disconnectRtt: async () => {
+          await disconnectConsoleRtt();
+        },
+        sendCommand: async (command) => {
+          if (consoleRttTransport && consoleRttAddr !== null) {
+            const written = await targetConsoleBuffer.sendCommandToRtt(
+              consoleRttTransport,
+              consoleRttAddr,
+              command
+            );
+            return {
+              ok: written > 0,
+              message: written > 0 ? undefined : 'RTT Down 通道缓冲区已满，未写入任何字节',
+            };
+          }
+          const core = getCoreAdapter();
+          if (core?.targetIo) {
+            const res = await core.targetIo('write', `${command}\n`, getCurrentElfBytes());
+            if (res.output) {
+              for (const line of res.output.split(/\r?\n/).filter(Boolean)) {
+                targetConsolePanel?.appendRawText(line);
+              }
+            }
+            return { ok: true };
+          }
+          return {
+            ok: false,
+            message: '请先点击「连接 SWD RTT」或使用「切换/聚焦 ARES Stream Terminal」。',
+          };
+        },
+      });
+      context.subscriptions.push(targetConsolePanel);
+    }
+    return targetConsolePanel;
+  };
+
+  releaseAuxSwdProbesRef = async (): Promise<string[]> => {
+    const notes: string[] = [];
+    if (liveWatchView.isPolling()) {
+      liveWatchView.stopPolling();
+      notes.push('已停止 Live Watch 轮询');
+    }
+    if (await releaseLiveWatchTransport()) {
+      notes.push('已释放 Live Watch SWD 探针');
+    }
+    if (await disconnectConsoleRtt()) {
+      notes.push('已断开 Target Console RTT 探针');
+    }
+    return notes;
+  };
+
+  activeCleanup = async () => {
+    await releaseAuxSwdProbesRef?.();
+  };
+
+  // ==================== 4.10 PR #7：多探针管理 + 可复现现场包 + PWA 离线预缓存 ====================
+
+  const selectProbeInteractive = async (): Promise<void> => {
+    const detected = (await getCoreAdapter()?.listConnectedProbes?.().catch(() => [])) ?? [];
+    probeRegistry.upsertDetectedProbes(detected);
+    await persistAndSyncProbes();
+
+    const probes = probeRegistry.listProbes();
+    const activeIds = new Set<string>(
+      [
+        probeRegistry.getActiveProbe('stlink')?.id,
+        probeRegistry.getActiveProbe('cmsis-dap')?.id,
+      ].filter((id): id is string => Boolean(id))
+    );
+
+    type ProbePickItem = vscode.QuickPickItem & {
+      action: 'select' | 'alias' | 'authorize';
+      probeId?: string;
+      probeKind?: ProbeKind;
+    };
+
+    const items: ProbePickItem[] = probes.map((p) => ({
+      label: `${p.online ? '$(plug)' : '$(circle-slash)'} ${formatProbeLabel(p)}${activeIds.has(p.id) ? ' [当前]' : ''}`,
+      description: `${p.kind} · ${p.online ? '在线' : '离线记忆'}`,
+      detail: `ID: ${p.id}`,
+      action: 'select',
+      probeId: p.id,
+      probeKind: p.kind,
+    }));
+
+    if (probes.length > 0) {
+      items.push({
+        label: '$(edit) 绑定 / 编辑探针别名',
+        description: '为已记忆探针设置易识别名称（如 云台-STLink / 底盘-DAP）',
+        action: 'alias',
+      });
+    }
+    items.push({
+      label: '$(add) 授权新的 WebUSB / WebHID 调试探针',
+      description: '弹出浏览器硬件设备授权对话框以发现新探针',
+      action: 'authorize',
+    });
+
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: `选择或管理调试探针（当前: ${state.activeProbeLabel ?? '自动'}）`,
+    });
+    if (!picked) return;
+
+    if (picked.action === 'select' && picked.probeId && picked.probeKind) {
+      const selected = probeRegistry.selectActiveProbe(picked.probeKind, picked.probeId);
+      state.runner = picked.probeKind;
+      await persistAndSyncProbes();
+      void vscode.window.showInformationMessage(`已切换当前探针：${formatProbeLabel(selected)}`);
+      return;
+    }
+
+    if (picked.action === 'alias') {
+      const targetPick = await vscode.window.showQuickPick(
+        probes.map((p) => ({
+          label: formatProbeLabel(p),
+          description: `${p.kind} · ${p.online ? '在线' : '离线'}`,
+          probeId: p.id,
+          currentAlias: p.alias ?? '',
+        })),
+        { placeHolder: '选择要设置别名的调试探针' }
+      );
+      if (!targetPick) return;
+      const newAlias = await vscode.window.showInputBox({
+        prompt: '输入探针别名（留空则清除别名）',
+        placeHolder: '例如: 云台-STLink 或 底盘-DAP',
+        value: targetPick.currentAlias,
+      });
+      if (newAlias === undefined) return;
+      const updated = probeRegistry.setAlias(targetPick.probeId, newAlias);
+      await persistAndSyncProbes();
+      if (updated) {
+        void vscode.window.showInformationMessage(`已更新探针别名：${formatProbeLabel(updated)}`);
+      }
+      return;
+    }
+
+    if (picked.action === 'authorize') {
+      const nav = (globalThis as {
+        navigator?: {
+          usb?: { requestDevice?(opts: { filters: Array<{ vendorId: number }> }): Promise<unknown> };
+          hid?: { requestDevice?(opts: { filters: Array<{ vendorId: number }> }): Promise<unknown[]> };
+        };
+      }).navigator;
+      try {
+        if (state.runner === 'cmsis-dap' && typeof nav?.hid?.requestDevice === 'function') {
+          await nav.hid.requestDevice({ filters: [{ vendorId: 0x0d28 }, { vendorId: 0xc251 }] });
+        } else if (typeof nav?.usb?.requestDevice === 'function') {
+          await nav.usb.requestDevice({ filters: [{ vendorId: 0x0483 }] });
+        } else {
+          void vscode.window.showInformationMessage(
+            '请在浏览器环境中通过点击按钮或执行 West Flash 完成 WebUSB/WebHID 探针授权。'
+          );
+          return;
+        }
+        const refreshed = (await getCoreAdapter()?.listConnectedProbes?.().catch(() => [])) ?? [];
+        probeRegistry.upsertDetectedProbes(refreshed);
+        await persistAndSyncProbes();
+        void vscode.window.showInformationMessage(`已完成探针授权，当前已识别 ${probeRegistry.listProbes().length} 台探针。`);
+      } catch (err) {
+        void vscode.window.showWarningMessage(
+          `授权新探针未完成：${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+  };
+
+  const buildReproBundlePayload = async (opts?: {
+    title?: string;
+    notes?: string;
+    includeTrace?: boolean;
+  }) => {
+    const unifiedDiff = fs.exportUnifiedDiff();
+    const crashSnapshot: ReproCrashSnapshot | undefined = lastCoreCrashReport
+      ? {
+          cfsr: lastCoreCrashReport.registers.cfsr,
+          hfsr: lastCoreCrashReport.registers.hfsr,
+          mmfar: lastCoreCrashReport.registers.mmfar,
+          bfar: lastCoreCrashReport.registers.bfar,
+          pc: lastCoreCrashReport.exceptionFrame?.pc ?? lastCoreCrashReport.coreRegs?.pc,
+          lr: lastCoreCrashReport.exceptionFrame?.lr ?? lastCoreCrashReport.coreRegs?.lr,
+          sp: lastCoreCrashReport.exceptionFrame?.callerSp ?? lastCoreCrashReport.coreRegs?.sp,
+          summary: lastCoreCrashReport.summary,
+          decodedFlags: lastCoreCrashReport.baseFaultReport?.decodedFlags ?? [],
+        }
+      : undefined;
+
+    const created = await createReproBundle({
+      title: opts?.title?.trim() || `${state.app} (${state.board}) 复现现场`,
+      notes: opts?.notes,
+      board: state.board,
+      app: state.app,
+      runner: state.runner,
+      buildOptions: {
+        pristine: state.pristine,
+        overlayFiles: state.extraOverlay.trim() ? [state.extraOverlay.trim()] : undefined,
+        swdSpeedKhz: state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined,
+      },
+      unifiedDiff,
+      crashSnapshot,
+    });
+    const summary = summarizeReproBundle(created.bundle);
+    const urlEncode = await encodeReproToUrlParam(created.bundle);
+    return { ...created, summary, urlEncode };
+  };
+
+  const buildShareableReproLink = (queryString: string): string => {
+    if (hostOriginHref) {
+      try {
+        const u = new URL(hostOriginHref);
+        const paramVal = new URLSearchParams(queryString.replace(/^\?/, '')).get('repro');
+        if (paramVal) {
+          u.searchParams.set('repro', paramVal);
+          return u.toString();
+        }
+      } catch {
+        // 回退返回相对 queryString
+      }
+    }
+    return queryString;
+  };
+
+  const previewAndApplyReproInput = async (rawInput: string): Promise<boolean> => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return false;
+
+    const isUrlToken =
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('?') ||
+      trimmed.includes('repro=') ||
+      trimmed.startsWith('gz1.') ||
+      trimmed.startsWith('raw1.');
+
+    const verifyRes = isUrlToken
+      ? await decodeReproFromUrlParam(trimmed)
+      : await parseAndVerifyReproBundle(trimmed);
+
+    if (!verifyRes.ok || !verifyRes.bundle || !verifyRes.summary) {
+      void vscode.window.showErrorMessage(
+        `可复现现场包校验失败：${verifyRes.error ?? '格式无效或 SHA-256 不匹配'}`
+      );
+      return false;
+    }
+
+    const { bundle, summary } = verifyRes;
+    const filesPreview =
+      summary.files.length > 0
+        ? summary.files
+            .slice(0, 6)
+            .map((f) => `${f.path} (+${f.additions}/-${f.deletions})`)
+            .join('、')
+        : '无代码补丁（仅切换板卡/应用/诊断快照）';
+
+    const confirmBtn = '确认还原现场';
+    const choice = await vscode.window.showInformationMessage(
+      `即将还原可复现现场「${summary.title}」\n板卡: ${summary.board} | 应用: ${summary.app}\n涉及 ${summary.fileCount} 个文件（+${summary.totalAdditions} / -${summary.totalDeletions} 行）：${filesPreview}\nSHA-256: ${bundle.checksumSha256.slice(0, 12)}...${summary.hasCrashSnapshot ? ' | 含崩溃快照' : ''}`,
+      { modal: true },
+      confirmBtn
+    );
+    if (choice !== confirmBtn) return false;
+
+    if (bundle.unifiedDiff.trim()) {
+      const applyRes = await fs.applyUnifiedDiff(bundle.unifiedDiff);
+      if (applyRes.rejectedHunks.length > 0) {
+        void vscode.window.showWarningMessage(
+          `已还原 ${applyRes.appliedFiles.length} 个文件，另有 ${applyRes.rejectedHunks.length} 处 Diff Hunk 未能自动应用。`
+        );
+      }
+    }
+
+    if (isSupportedBoard(bundle.board) && bundle.board !== state.board) {
+      state.board = bundle.board;
+      void svdView.loadForBoard(bundle.board);
+      void mountOverlayForBoard(bundle.board);
+    }
+    if (bundle.app) {
+      state.app = normalizeMamboPath(bundle.app);
+    }
+    if (bundle.runner === 'stlink' || bundle.runner === 'cmsis-dap') {
+      state.runner = bundle.runner;
+      syncProbeSelectionToAdapterAndState();
+    }
+    if (bundle.crashSnapshot) {
+      const offlineReport = inspectCortexMCrashOffline({
+        board: state.board,
+        snapshot: {
+          cfsr: bundle.crashSnapshot.cfsr ?? 0,
+          hfsr: bundle.crashSnapshot.hfsr ?? 0,
+          mmfar: bundle.crashSnapshot.mmfar,
+          bfar: bundle.crashSnapshot.bfar,
+          coreRegs: {
+            pc: bundle.crashSnapshot.pc,
+            lr: bundle.crashSnapshot.lr,
+            sp: bundle.crashSnapshot.sp,
+          },
+        },
+        elfBytes: getCurrentElfBytes(),
+      });
+      lastCoreCrashReport = offlineReport;
+      crashInspectorPanel?.setReport(toUiCrashReport(offlineReport, 'json-import'));
+    }
+
+    syncWorkspaceState();
+    void vscode.window.showInformationMessage(
+      `已成功还原现场「${summary.title}」（${state.board} / ${state.app}）`
+    );
+    return true;
+  };
+  previewAndApplyReproRef = previewAndApplyReproInput;
+
+  // 若初始 URL 深链直接带 ?repro=，立即触发预览确认
+  if (deepLink.repro) {
+    void applyDeepLinkIfNeeded(deepLink);
+  }
+
+  // PR #7：启动异步拉取顶层宿主 URL 查询串与 PWA 离线就绪状态
+  void requestHostBridgeState()
+    .then((hostState) => {
+      if (!hostState) return;
+      hostOriginHref = hostState.href || '';
+      state.offlineReady = Boolean(hostState.offlineReady);
+      sidebarRef?.pushState();
+      if (hostState.search) {
+        const topDeepLink = parseDeepLinkParams(hostState.search);
+        void applyDeepLinkIfNeeded(topDeepLink);
+      }
+    })
+    .catch(() => undefined);
+
+  const triggerPwaPrecache = async (): Promise<void> => {
+    if (typeof BroadcastChannel !== 'function') {
+      void vscode.window.showWarningMessage(
+        '当前宿主环境不支持 BroadcastChannel / PWA Service Worker 离线预缓存。'
+      );
+      return;
+    }
+    const id = `pwa-precache-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const result = await new Promise<{
+      ok: boolean;
+      done?: number;
+      total?: number;
+      cached?: number;
+      failed?: number;
+      error?: string;
+    }>((resolve) => {
+      let ch: BroadcastChannel | null = null;
+      let settled = false;
+      const finish = (payload: {
+        ok: boolean;
+        done?: number;
+        total?: number;
+        cached?: number;
+        failed?: number;
+        error?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          ch?.close();
+        } catch {
+          // ignore
+        }
+        resolve(payload);
+      };
+      const timer = setTimeout(
+        () => finish({ ok: false, error: '等待宿主 PWA Service Worker 响应超时（请确认已在 HTTPS/localhost 页面中打开）。' }),
+        180_000
+      );
+      try {
+        ch = new BroadcastChannel('mambo-hw-bridge');
+        ch.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+          const msg = ev.data;
+          if (!msg || msg.id !== id || msg.type !== 'host.pwaPrecacheResult') return;
+          finish({
+            ok: Boolean(msg.ok),
+            done: typeof msg.done === 'number' ? msg.done : undefined,
+            total: typeof msg.total === 'number' ? msg.total : undefined,
+            cached: typeof msg.cached === 'number' ? msg.cached : undefined,
+            failed: typeof msg.failed === 'number' ? msg.failed : undefined,
+            error: typeof msg.error === 'string' ? msg.error : undefined,
+          });
+        };
+        ch.postMessage({ type: 'host.pwaPrecache', id });
+      } catch (err) {
+        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    if (result.ok) {
+      state.offlineReady = true;
+      sidebarRef?.pushState();
+      void vscode.window.showInformationMessage(
+        `赛场纯离线 PWA 预缓存已完成（已缓存 ${result.cached ?? result.done ?? 0}/${result.total ?? 0} 项核心资产），断网后可直接编译与烧录。`
+      );
+    } else {
+      void vscode.window.showWarningMessage(
+        `离线 PWA 预缓存未完成：${result.error ?? '未知错误'}`
+      );
+    }
+  };
+
+  // ==================== PR #5 辅助：SDK Override 与 .clang-format 命令实现 ====================
+
+  const resolveSdkTargetPath = (rawArg?: unknown): string | undefined => {
+    if (typeof rawArg === 'string' && rawArg.trim()) {
+      return normalizeMamboPath(rawArg);
+    }
+    if (rawArg && typeof rawArg === 'object' && 'path' in rawArg) {
+      const uriLike = rawArg as { scheme?: string; path?: string };
+      if (!uriLike.scheme || uriLike.scheme === MAMBO_FS_SCHEME) {
+        return normalizeMamboPath(String(uriLike.path ?? ''));
+      }
+    }
+    const activeUri = vscode.window.activeTextEditor?.document?.uri;
+    if (activeUri && activeUri.scheme === MAMBO_FS_SCHEME) {
+      return normalizeMamboPath(activeUri.path);
+    }
+    return undefined;
+  };
+
+  const formatWorkspaceFileOrActive = async (targetPath?: string): Promise<string> => {
+    if (targetPath) {
+      const norm = normalizeMamboPath(targetPath);
+      if (!fs.hasFile(norm)) {
+        throw new Error(`工作区文件不存在: ${norm}`);
+      }
+      const original = fs.readTextFile(norm);
+      const res = await indexer.formatCode(original, norm);
+      if (res.changed) {
+        await fs.writeTextFile(norm, res.formatted);
+        return `[format] 已使用 ${res.engine} 格式化 ${norm}`;
+      }
+      return `[format] ${norm} 已符合 .clang-format 规范 (${res.engine})，无需修改`;
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      void vscode.window.showInformationMessage('请先打开要格式化的 C/C++ 文件。');
+      return '[format] 当前无活动编辑器文件。';
+    }
+    const res = await indexer.formatDocument(editor.document);
+    if (res.changed && res.edits.length > 0) {
+      if (typeof editor.edit === 'function') {
+        await editor.edit((eb) => {
+          for (const e of res.edits) {
+            eb.replace(e.range, e.newText);
+          }
+        });
+      } else if (editor.document.uri.scheme === MAMBO_FS_SCHEME) {
+        await fs.writeTextFile(normalizeMamboPath(editor.document.uri.path), res.formatted);
+      }
+      const msg = `已使用 .clang-format (${res.engine}) 格式化当前文件。`;
+      void vscode.window.showInformationMessage(msg);
+      return msg;
+    }
+    const msg = `当前文件已符合 .clang-format 规范 (${res.engine})。`;
+    void vscode.window.showInformationMessage(msg);
+    return msg;
+  };
+
   // 5. 左侧 WebviewView (`mambo.sidebar`)
   const sidebar = new MamboSidebarViewProvider({
     getState: () => ({
       ...state,
       workspaceMode: fs.getWorkspaceMode(),
       dirtyCount: fs.getDirtyFiles().length,
+      sdkOverrideCount: fs.listSdkOverrides().length,
     }),
     onStateChange: (partial) => {
       const prevBoard = state.board;
+      const prevRunner = state.runner;
       Object.assign(state, partial);
       if (partial.authMode) {
         arbiter.setAuthMode(partial.authMode);
       }
       if (partial.board && partial.board !== prevBoard) {
         void svdView.loadForBoard(partial.board);
+        void mountOverlayForBoard(partial.board);
+      }
+      if (partial.runner && partial.runner !== prevRunner) {
+        syncProbeSelectionToAdapterAndState();
       }
     },
     onAction: runAction,
@@ -1129,8 +2992,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     vscode.window.registerWebviewViewProvider(MamboSidebarViewProvider.viewType, sidebar)
   );
 
-  // 6. 注册全部命令
-  const commands: Array<[string, () => Promise<void>]> = [
+  // 6. 注册全部命令（38 个命令全量覆盖 package.json#contributes.commands）
+  const commands: Array<[string, (...args: unknown[]) => Promise<void>]> = [
     ['mambo.build', () => runAction('build')],
     ['mambo.flash', () => runAction('flash')],
     ['mambo.buildAndFlash', () => runAction('buildAndFlash')],
@@ -1231,6 +3094,140 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       void vscode.window.showInformationMessage(`Mambo 本地工具链缓存已清理（${details}）。`);
     }],
     ['mambo.newTerminal', async () => { openNewWestTerminal(); }],
+    // PR #5: SDK Override 与 .clang-format 命令
+    [
+      'mambo.unlockSdkOverride',
+      async (arg?: unknown) => {
+        const target = resolveSdkTargetPath(arg);
+        if (!target || !isSdkOverlayPath(target)) {
+          void vscode.window.showWarningMessage(
+            '请先在编辑器或资源管理器中选中 zephyr/、modules/ 或 sdk/generated/ 下的只读 SDK 文件。'
+          );
+          return;
+        }
+        const ok = await fs.unlockSdkOverride(target);
+        refreshSdkOverlayContextKeys();
+        if (ok) {
+          void vscode.window.showInformationMessage(
+            `已解锁 SDK Override 覆写：${target}（修改仅生效于本地构建与独立 .patch，绝不污染 Mambo 主仓 PR）。`
+          );
+        } else {
+          void vscode.window.showWarningMessage(`无法解锁 SDK 文件：${target}`);
+        }
+      },
+    ],
+    [
+      'mambo.revertSdkOverride',
+      async (arg?: unknown) => {
+        const target = resolveSdkTargetPath(arg);
+        if (!target) {
+          void vscode.window.showWarningMessage('未定位到需要还原的 SDK Override 文件。');
+          return;
+        }
+        const ok = fs.revertSdkOverride(target);
+        refreshSdkOverlayContextKeys();
+        if (ok) {
+          void vscode.window.showInformationMessage(`已还原上游 SDK 原版并恢复只读保护：${target}`);
+        } else {
+          void vscode.window.showInformationMessage(`文件 ${target} 当前未处于 SDK Override 解锁状态。`);
+        }
+      },
+    ],
+    [
+      'mambo.exportSdkOverridePatch',
+      async () => {
+        const patch = fs.exportSdkOverridesPatch();
+        if (!patch.trim()) {
+          void vscode.window.showInformationMessage('当前没有已修改的 SDK Override 补丁可导出。');
+          return;
+        }
+        const doc = await vscode.workspace.openTextDocument({ content: patch, language: 'diff' });
+        await vscode.window.showTextDocument(doc);
+      },
+    ],
+    [
+      'mambo.formatDocument',
+      async (arg?: unknown) => {
+        const targetPath = typeof arg === 'string' ? arg : undefined;
+        await formatWorkspaceFileOrActive(targetPath);
+      },
+    ],
+    // PR #6: 6 大 Editor Tab 原生面板命令
+    ['mambo.openHexMemory', async () => getHexMemoryPanel().openPanel()],
+    ['mambo.openBuildAnalyzer', async () => getBuildAnalyzerPanel().openPanel({ autoAnalyze: true })],
+    ['mambo.openPinoutInspector', async () => getPinoutPanel().openPanel({ autoParse: true })],
+    ['mambo.openMenuconfig', async () => getMenuconfigPanel().openPanel({ reload: true })],
+    ['mambo.openCrashInspector', async () => getCrashInspectorPanel().openPanel()],
+    ['mambo.openTargetConsole', async () => getTargetConsolePanel().openPanel()],
+    // PR #7: 多探针管理、可复现现场包导出/导入、离线 PWA 预缓存
+    ['mambo.selectProbe', async () => selectProbeInteractive()],
+    [
+      'mambo.exportReproBundle',
+      async () => {
+        const title = await vscode.window.showInputBox({
+          prompt: '输入可复现现场包标题',
+          value: `${state.app} (${state.board}) 复现现场`,
+        });
+        if (title === undefined) return;
+        const { json, filename, summary, urlEncode } = await buildReproBundlePayload({ title });
+        const copyLinkBtn = '复制 ?repro= 分享链接';
+        const openJsonBtn = '打开 .mambo-repro.json 分享包';
+        if (!urlEncode.tooLargeForUrl && urlEncode.queryString) {
+          const shareLink = buildShareableReproLink(urlEncode.queryString);
+          const pick = await vscode.window.showInformationMessage(
+            `已生成可复现现场包（${summary.fileCount} 文件, +${summary.totalAdditions}/-${summary.totalDeletions} 行，短链 ${urlEncode.encodedBytes} B）`,
+            copyLinkBtn,
+            openJsonBtn
+          );
+          if (pick === copyLinkBtn) {
+            await vscode.env?.clipboard?.writeText?.(shareLink);
+            void vscode.window.showInformationMessage('已复制 ?repro= 分享链接到剪贴板。');
+            return;
+          }
+          if (pick === openJsonBtn) {
+            const doc = await vscode.workspace.openTextDocument({ content: json, language: 'json' });
+            await vscode.window.showTextDocument(doc);
+          }
+        } else {
+          const pick = await vscode.window.showInformationMessage(
+            `已生成可复现现场包 ${filename}（${summary.estimatedJsonBytes} B，超出 6 KB 短链上限，建议使用文件分享）`,
+            openJsonBtn
+          );
+          if (pick === openJsonBtn) {
+            const doc = await vscode.workspace.openTextDocument({ content: json, language: 'json' });
+            await vscode.window.showTextDocument(doc);
+          }
+        }
+      },
+    ],
+    [
+      'mambo.importReproBundle',
+      async (arg?: unknown) => {
+        let raw = typeof arg === 'string' ? arg : '';
+        if (!raw) {
+          const clip =
+            (await Promise.resolve(vscode.env?.clipboard?.readText?.()).catch(() => '')) ?? '';
+          const prefill =
+            clip.includes('repro=') || clip.trim().startsWith('{') || clip.startsWith('gz1.') || clip.startsWith('raw1.')
+              ? clip.trim()
+              : '';
+          const input = await vscode.window.showInputBox({
+            prompt: '粘贴 ?repro=... 分享链接、.mambo-repro.json 内容，或输入工作区内的 .mambo-repro.json 路径',
+            placeHolder: '例如: ?repro=gz1... 或 repro.mambo-repro.json',
+            value: prefill,
+            ignoreFocusOut: true,
+          });
+          if (!input?.trim()) return;
+          raw = input.trim();
+        }
+        const maybePath = normalizeMamboPath(raw);
+        if (maybePath && fs.hasFile(maybePath)) {
+          raw = fs.readTextFile(maybePath);
+        }
+        await previewAndApplyReproInput(raw);
+      },
+    ],
+    ['mambo.precacheOfflinePwa', async () => triggerPwaPrecache()],
   ];
   for (const [id, handler] of commands) {
     context.subscriptions.push(vscode.commands.registerCommand(id, handler));
@@ -1257,7 +3254,125 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     )
   );
 
-  // 7. 统一 MCP Router (6 大域 28 工具 + 3 条通道)
+  // 6.8 接入 West Terminal 全部 8 个新子命令回调（同步应用到主终端及未来多开终端）
+  westTerminalOptionsRef = {
+    onOpenBuildAnalyzer: () => getBuildAnalyzerPanel().openPanel({ autoAnalyze: true }),
+    onOpenPinoutInspector: () => getPinoutPanel().openPanel({ autoParse: true }),
+    onOpenMenuconfig: () => getMenuconfigPanel().openPanel({ reload: true }),
+    onOpenTargetConsole: () => getTargetConsolePanel().openPanel(),
+    onManageProbes: async (subArgs) => {
+      const detected = (await getCoreAdapter()?.listConnectedProbes?.().catch(() => [])) ?? [];
+      probeRegistry.upsertDetectedProbes(detected);
+      await persistAndSyncProbes();
+      const action = (subArgs[0] ?? 'list').toLowerCase();
+      if (action === 'list' || action === 'info') {
+        const list = probeRegistry.listProbes();
+        if (list.length === 0) {
+          return '[west probe] 暂无已授权或记忆的调试探针，运行 `west probe select` 或点击侧边栏「多探针切换」授权。';
+        }
+        const activeSt = probeRegistry.getActiveProbe('stlink')?.id;
+        const activeDap = probeRegistry.getActiveProbe('cmsis-dap')?.id;
+        const lines = list.map((p) => {
+          const mark = p.id === activeSt || p.id === activeDap ? '*' : ' ';
+          return `  ${mark} [${p.online ? 'ONLINE' : 'OFFLINE'}] ${p.kind.padEnd(9)} ${formatProbeLabel(p)}  (${p.id})`;
+        });
+        return `[west probe] 探针列表 (${list.length}):\n${lines.join('\n')}`;
+      }
+      if (action === 'select') {
+        const query = subArgs[1]?.trim();
+        if (!query) {
+          await selectProbeInteractive();
+          return '[west probe] 已打开多探针交互选择菜单。';
+        }
+        const target = probeRegistry
+          .listProbes()
+          .find((p) => p.id === query || p.serialNumber === query || p.alias === query);
+        if (!target) {
+          throw new Error(`未找到匹配 "${query}" 的探针（请先运行 west probe list 查看 ID/序列号）`);
+        }
+        const selected = probeRegistry.selectActiveProbe(target.kind, target.id);
+        state.runner = target.kind;
+        await persistAndSyncProbes();
+        return `[west probe] 已切换活跃探针为: ${formatProbeLabel(selected)}`;
+      }
+      if (action === 'alias') {
+        const idOrSn = subArgs[1]?.trim();
+        const alias = subArgs.slice(2).join(' ').trim();
+        if (!idOrSn) throw new Error('用法: west probe alias <id|serial> <别名>');
+        const target = probeRegistry
+          .listProbes()
+          .find((p) => p.id === idOrSn || p.serialNumber === idOrSn);
+        if (!target) throw new Error(`未找到探针: ${idOrSn}`);
+        const updated = probeRegistry.setAlias(target.id, alias);
+        await persistAndSyncProbes();
+        return `[west probe] 已更新探针别名: ${updated ? formatProbeLabel(updated) : target.id}`;
+      }
+      await selectProbeInteractive();
+      return '[west probe] 已打开探针管理面板。';
+    },
+    onReproBundle: async (subArgs) => {
+      const action = (subArgs[0] ?? 'export').toLowerCase();
+      if (action === 'import') {
+        const fileArg = subArgs[1];
+        if (fileArg && fs.hasFile(normalizeMamboPath(fileArg))) {
+          const applied = await previewAndApplyReproInput(fs.readTextFile(normalizeMamboPath(fileArg)));
+          return applied ? `[west repro] 已从 ${fileArg} 还原现场。` : '[west repro] 已取消还原现场。';
+        }
+        await vscode.commands.executeCommand('mambo.importReproBundle', fileArg);
+        return '[west repro] 已完成现场包导入流程。';
+      }
+      if (action === 'inspect') {
+        const fileArg = subArgs[1];
+        if (!fileArg) throw new Error('用法: west repro inspect <path/to/file.mambo-repro.json>');
+        const norm = normalizeMamboPath(fileArg);
+        if (!fs.hasFile(norm)) throw new Error(`文件不存在: ${norm}`);
+        const res = await parseAndVerifyReproBundle(fs.readTextFile(norm));
+        if (!res.ok || !res.summary) throw new Error(res.error ?? '校验失败');
+        return `[west repro] 校验通过: "${res.summary.title}" (${res.summary.board} / ${res.summary.app})，${res.summary.fileCount} 文件 (+${res.summary.totalAdditions}/-${res.summary.totalDeletions})`;
+      }
+      const { filename, summary, urlEncode } = await buildReproBundlePayload();
+      const linkNote =
+        !urlEncode.tooLargeForUrl && urlEncode.queryString
+          ? `\n  短链参数 (${urlEncode.encodedBytes} B): ${urlEncode.queryString}`
+          : `\n  (${urlEncode.reason ?? '体积超过短链上限，请使用 JSON 导出'})`;
+      return `[west repro] 已生成现场包 ${filename}（${summary.fileCount} 文件, +${summary.totalAdditions}/-${summary.totalDeletions} 行）${linkNote}`;
+    },
+    onFormatFile: async (targetPath) => formatWorkspaceFileOrActive(targetPath),
+    onManageOverrides: async (subArgs) => {
+      const action = (subArgs[0] ?? 'list').toLowerCase();
+      if (action === 'unlock') {
+        const rawPath = subArgs[1];
+        if (!rawPath) throw new Error('用法: west override unlock <zephyr/...|modules/...>');
+        const ok = await fs.unlockSdkOverride(rawPath);
+        refreshSdkOverlayContextKeys();
+        if (!ok) throw new Error(`无法解锁 SDK 路径: ${rawPath}`);
+        return `[west override] 已解锁 SDK Override: ${normalizeMamboPath(rawPath)}`;
+      }
+      if (action === 'revert') {
+        const rawPath = subArgs[1];
+        if (!rawPath) throw new Error('用法: west override revert <path>');
+        const ok = fs.revertSdkOverride(rawPath);
+        refreshSdkOverlayContextKeys();
+        return ok
+          ? `[west override] 已还原上游原版: ${normalizeMamboPath(rawPath)}`
+          : `[west override] 未找到已解锁覆写: ${normalizeMamboPath(rawPath)}`;
+      }
+      if (action === 'diff' || action === 'export-patch') {
+        const patch = fs.exportSdkOverridesPatch();
+        return patch ? patch : '[west override] 当前无已修改的 SDK 覆写补丁。';
+      }
+      const list = fs.listSdkOverrides();
+      if (list.length === 0) {
+        return '[west override] 当前无已解锁的上游 SDK 覆写文件。';
+      }
+      return `[west override] 已解锁 SDK 覆写 (${list.length}):\n${list
+        .map((it) => `  [OVR${it.modified ? '*' : ''}] ${it.path} (${it.byteLength} B)`)
+        .join('\n')}`;
+    },
+  };
+  terminal.setTerminalOptions(westTerminalOptionsRef);
+
+  // 7. 统一 MCP Router (6 大域 35 工具 + 3 条通道)
   const mcpRouter = new MamboMcpRouter(
     fs,
     arbiter,
@@ -1277,12 +3392,392 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     cfg.get<string>('bridge.wsUrl', 'ws://127.0.0.1:17890')
   );
   mcpRouter.setPerfettoTraceHost(perfettoView);
+  mcpRouter.setRouterOptions({
+    queryLsp: async (params) => indexer.queryLsp(params as unknown as MamboLspQueryRequest),
+    analyzeBuild: async (params) => {
+      const board = isSupportedBoard(params.board) ? params.board : state.board;
+      const topN =
+        typeof params.topN === 'number' && Number.isFinite(params.topN) && params.topN > 0
+          ? Math.floor(params.topN)
+          : 50;
+      const res = runFirmwareBuildAnalysis({ board, topN });
+      if (!res) {
+        return {
+          ok: false,
+          error: '当前会话尚未找到构建生成的 zephyr.elf / zephyr.map，请先执行 mambo_west_build。',
+        };
+      }
+      const { coreReport } = res;
+      return {
+        ok: true,
+        board: coreReport.board,
+        totals: coreReport.totals,
+        regions: coreReport.regions.map((r) => ({
+          name: r.name,
+          kind: r.kind,
+          usedBytes: r.usedBytes,
+          sizeBytes: r.sizeBytes,
+          freeBytes: r.freeBytes,
+          percent: r.percent,
+          deltaBytes: r.deltaBytes,
+        })),
+        topSymbols: coreReport.topSymbols.slice(0, topN),
+        stackRisks: coreReport.stackRisks,
+        warnings: coreReport.warnings,
+      };
+    },
+    analyzePinout: async (params) => {
+      const board = isSupportedBoard(params.board) ? params.board : state.board;
+      const res = await runDeviceTreePinoutAnalysis(board);
+      if (!res) {
+        return {
+          ok: false,
+          error: `未找到板卡 ${board} 的 build/zephyr/zephyr.dts 或 sdk/generated/zephyr.dts。`,
+        };
+      }
+      const { coreReport, dtsPath } = res;
+      const catFilter = typeof params.category === 'string' ? params.category.trim().toUpperCase() : '';
+      const conflictsOnly = Boolean(params.conflictsOnly);
+      const filteredPeripherals = catFilter
+        ? coreReport.peripherals.filter(
+            (p) =>
+              p.category.toUpperCase() === catFilter ||
+              mapCorePinCategory(p.category) === catFilter
+          )
+        : coreReport.peripherals;
+      const filteredPins = catFilter
+        ? coreReport.pins.filter(
+            (p) =>
+              p.category.toUpperCase() === catFilter ||
+              mapCorePinCategory(p.category) === catFilter
+          )
+        : coreReport.pins;
+      return {
+        ok: true,
+        board: coreReport.board,
+        dtsPath,
+        healthScore: coreReport.healthScore,
+        healthGrade: coreReport.healthGrade,
+        boardSummary: coreReport.boardSummary,
+        conflicts: coreReport.conflicts,
+        ...(conflictsOnly
+          ? {}
+          : {
+              peripherals: filteredPeripherals,
+              pins: filteredPins,
+              dmas: coreReport.dmas,
+            }),
+      };
+    },
+    editKconfig: async (params) => {
+      const action = String(params.action ?? 'list').trim().toLowerCase();
+      const appPath = typeof params.app === 'string' ? params.app : state.app;
+      if (action === 'apply') {
+        const rawEdits = params.edits;
+        if (!rawEdits || typeof rawEdits !== 'object' || Array.isArray(rawEdits)) {
+          return { ok: false, error: 'mambo_kconfig_edit (apply) 必须提供非空 edits 对象。' };
+        }
+        const edits: Record<string, KconfigEditValue> = {};
+        for (const [k, v] of Object.entries(rawEdits as Record<string, unknown>)) {
+          if (v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
+            edits[k] = v;
+          } else {
+            edits[k] = String(v);
+          }
+        }
+        return applyKconfigEditsForApp(edits, appPath, params.regenerate !== false);
+      }
+      const loaded = await loadKconfigCatalogForApp(appPath);
+      if (action === 'search') {
+        const q = String(params.query ?? '').trim().toLowerCase();
+        const matches = loaded.catalog.items
+          .filter(
+            (it) =>
+              !q ||
+              it.key.toLowerCase().includes(q) ||
+              it.prompt.toLowerCase().includes(q) ||
+              it.help.toLowerCase().includes(q)
+          )
+          .slice(0, 100);
+        return {
+          ok: true,
+          app: loaded.appPath,
+          prjConfPath: loaded.prjConfPath,
+          query: params.query ?? '',
+          totalMatches: matches.length,
+          items: matches,
+        };
+      }
+      return {
+        ok: true,
+        app: loaded.appPath,
+        prjConfPath: loaded.prjConfPath,
+        stats: loaded.catalog.stats,
+        groups: loaded.catalog.groups.map((g) => ({
+          name: g.name,
+          count: g.items.length,
+          enabledCount: g.enabledCount,
+          overriddenCount: g.overriddenCount,
+        })),
+        items: loaded.catalog.items.slice(0, 150),
+      };
+    },
+    liveWatchAction: async (params, _initiator) => {
+      const action = String(params.action ?? 'list').trim().toLowerCase();
+      const runner: FlashRunnerId =
+        params.runner === 'stlink' || params.runner === 'cmsis-dap' ? params.runner : state.runner;
+      const board: SupportedBoardId = isSupportedBoard(params.board) ? params.board : state.board;
+
+      if (action === 'list') {
+        syncUiEntriesToLiveWatchEngine(liveWatchView.getEntries());
+        return {
+          ok: true,
+          polling: liveWatchView.isPolling(),
+          rateHz: liveWatchView.getSampleRateHz(),
+          entries: liveWatchView.getEntries(),
+        };
+      }
+
+      if (action === 'add') {
+        const expr = String(params.expression ?? '').trim();
+        if (!expr) return { ok: false, error: 'liveWatch add 需要提供 expression 参数。' };
+        const prefType =
+          typeof params.type === 'string'
+            ? (params.type as CoreLiveWatchValueType)
+            : undefined;
+        const added = await liveWatchView.addExpression(
+          expr,
+          prefType ? toUiWatchType(prefType) : undefined
+        );
+        if (!added) return { ok: false, error: `添加监视表达式 "${expr}" 失败。` };
+        if (added.address !== undefined) {
+          syncUiEntriesToLiveWatchEngine(liveWatchView.getEntries());
+        }
+        return { ok: true, entry: added };
+      }
+
+      if (action === 'remove') {
+        const exprOrId = String(params.expression ?? params.id ?? '').trim();
+        if (!exprOrId) return { ok: false, error: 'liveWatch remove 需要提供 expression 或 id。' };
+        const match = liveWatchView
+          .getEntries()
+          .find((e) => e.id === exprOrId || e.expression === exprOrId);
+        if (!match) return { ok: false, error: `未找到监视项 "${exprOrId}"。` };
+        liveWatchView.removeEntry(match.id);
+        liveWatchEngine.removeEntry(match.id);
+        return { ok: true, removedId: match.id, expression: match.expression };
+      }
+
+      if (action === 'sample') {
+        syncUiEntriesToLiveWatchEngine(liveWatchView.getEntries());
+        if (liveWatchEngine.listEntries().length === 0) {
+          return { ok: true, samples: [], note: '当前 Live Watch 列表为空或尚无已解析地址的条目。' };
+        }
+        const execSample = async (transport: SwdTraceTransport) => {
+          const samples = await liveWatchEngine.sampleOnce(transport);
+          liveWatchView.applyPollResult({
+            probeName: transport.probeName,
+            timestamp: Date.now(),
+            values: samples.map((s) => ({
+              id: s.id,
+              address: s.address,
+              value: s.value,
+              formattedValue: s.formatted,
+              numericValue: typeof s.value === 'boolean' ? (s.value ? 1 : 0) : Number(s.value),
+              rawHex: s.rawHex,
+            })),
+          });
+          return { ok: true, probeName: transport.probeName, samples };
+        };
+        if (liveWatchTransport) {
+          return execSample(liveWatchTransport);
+        }
+        return withTemporarySwdTransport(runner, board, execSample);
+      }
+
+      if (action === 'write') {
+        const expr = String(params.expression ?? '').trim();
+        if (!expr) return { ok: false, error: 'liveWatch write 需要提供 expression 参数。' };
+        if (params.value === undefined) return { ok: false, error: 'liveWatch write 需要提供 value 参数。' };
+
+        let uiEntry = liveWatchView
+          .getEntries()
+          .find((e) => e.expression === expr || e.id === expr);
+        const explicitType =
+          typeof params.type === 'string'
+            ? (params.type as CoreLiveWatchValueType)
+            : undefined;
+        if (!uiEntry) {
+          uiEntry = await liveWatchView.addExpression(
+            expr,
+            explicitType ? toUiWatchType(explicitType) : undefined
+          );
+        }
+        if (!uiEntry) return { ok: false, error: `无法解析监视目标 "${expr}"。` };
+        let address = uiEntry.address;
+        const effectiveType: CoreLiveWatchValueType = explicitType ?? uiEntry.type;
+        if (address === undefined) {
+          const resolved = await resolveLiveWatchExpr(expr, effectiveType);
+          address = resolved.address;
+        }
+        const parsedVal = parseWatchScalarValue(
+          params.value as string | number | boolean,
+          effectiveType
+        );
+        const existingEngineEntry = liveWatchEngine.listEntries().find((e) => e.id === uiEntry!.id);
+        if (existingEngineEntry) {
+          liveWatchEngine.updateEntry(uiEntry.id, {
+            expression: uiEntry.expression,
+            address: address >>> 0,
+            type: effectiveType,
+          });
+        } else {
+          liveWatchEngine.addEntry({
+            id: uiEntry.id,
+            expression: uiEntry.expression,
+            address: address >>> 0,
+            type: effectiveType,
+          });
+        }
+        const execWrite = async (transport: SwdTraceTransport) => {
+          const sample = await liveWatchEngine.writeEntryValue(
+            transport,
+            uiEntry!.id,
+            parsedVal,
+            board
+          );
+          liveWatchView.applyPollResult({
+            probeName: transport.probeName,
+            timestamp: sample.timestampMs,
+            values: [
+              {
+                id: sample.id,
+                address: sample.address,
+                value: sample.value,
+                formattedValue: sample.formatted,
+                numericValue: typeof sample.value === 'boolean' ? (sample.value ? 1 : 0) : Number(sample.value),
+                rawHex: sample.rawHex,
+              },
+            ],
+          });
+          return { ok: true, sample };
+        };
+        if (liveWatchTransport) {
+          return execWrite(liveWatchTransport);
+        }
+        return withTemporarySwdTransport(runner, board, execWrite);
+      }
+
+      return { ok: false, error: `不支持的 mambo_live_watch action: "${action}"` };
+    },
+    manageProbes: async (params) => {
+      const detected = (await getCoreAdapter()?.listConnectedProbes?.().catch(() => [])) ?? [];
+      probeRegistry.upsertDetectedProbes(detected);
+      const action = String(params.action ?? 'list').trim().toLowerCase();
+
+      if (action === 'select') {
+        const probeId = String(params.probeId ?? '').trim();
+        if (!probeId) return { ok: false, error: 'mambo_probe_manage (select) 需要提供 probeId。' };
+        const target = probeRegistry
+          .listProbes()
+          .find((p) => p.id === probeId || p.serialNumber === probeId);
+        if (!target) return { ok: false, error: `未找到探针 "${probeId}"。` };
+        const kind: ProbeKind =
+          params.kind === 'stlink' || params.kind === 'cmsis-dap' ? params.kind : target.kind;
+        const selected = probeRegistry.selectActiveProbe(kind, target.id);
+        state.runner = kind;
+        await persistAndSyncProbes();
+        return {
+          ok: true,
+          selected,
+          label: formatProbeLabel(selected),
+          preferredSerial: probeRegistry.getPreferredSerial(kind),
+        };
+      }
+
+      if (action === 'alias') {
+        const probeId = String(params.probeId ?? '').trim();
+        if (!probeId) return { ok: false, error: 'mambo_probe_manage (alias) 需要提供 probeId。' };
+        const target = probeRegistry
+          .listProbes()
+          .find((p) => p.id === probeId || p.serialNumber === probeId);
+        if (!target) return { ok: false, error: `未找到探针 "${probeId}"。` };
+        const updated = probeRegistry.setAlias(target.id, String(params.alias ?? ''));
+        await persistAndSyncProbes();
+        return {
+          ok: true,
+          probe: updated,
+          label: updated ? formatProbeLabel(updated) : undefined,
+        };
+      }
+
+      await persistAndSyncProbes();
+      const kindFilter: ProbeKind | undefined =
+        params.kind === 'stlink' || params.kind === 'cmsis-dap' ? params.kind : undefined;
+      return {
+        ok: true,
+        probes: probeRegistry.listProbes(kindFilter ? { kind: kindFilter } : undefined),
+        active: {
+          stlink: probeRegistry.getActiveProbe('stlink') ?? null,
+          'cmsis-dap': probeRegistry.getActiveProbe('cmsis-dap') ?? null,
+        },
+        preferredSerials: {
+          stlink: probeRegistry.getPreferredSerial('stlink') ?? null,
+          'cmsis-dap': probeRegistry.getPreferredSerial('cmsis-dap') ?? null,
+        },
+      };
+    },
+    reproBundleAction: async (params) => {
+      const action = String(params.action ?? 'export').trim().toLowerCase();
+      if (action === 'inspect') {
+        const raw = String(params.bundleJson ?? '').trim();
+        if (!raw) return { ok: false, error: 'mambo_repro_bundle (inspect) 需要提供 bundleJson 或 ?repro= 参数。' };
+        const isUrlToken =
+          raw.startsWith('http://') ||
+          raw.startsWith('https://') ||
+          raw.startsWith('?') ||
+          raw.includes('repro=') ||
+          raw.startsWith('gz1.') ||
+          raw.startsWith('raw1.');
+        const res = isUrlToken
+          ? await decodeReproFromUrlParam(raw)
+          : await parseAndVerifyReproBundle(raw);
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: res.error ?? '现场包校验失败',
+            errorCode: res.errorCode,
+          };
+        }
+        return {
+          ok: true,
+          summary: res.summary,
+          bundle: res.bundle,
+        };
+      }
+      const { bundle, filename, summary, urlEncode } = await buildReproBundlePayload({
+        title: typeof params.title === 'string' ? params.title : undefined,
+        notes: typeof params.notes === 'string' ? params.notes : undefined,
+        includeTrace: Boolean(params.includeTrace),
+      });
+      return {
+        ok: true,
+        filename,
+        summary,
+        bundle,
+        tooLargeForUrl: urlEncode.tooLargeForUrl,
+        urlQuery: urlEncode.queryString,
+        encodedBytes: urlEncode.encodedBytes,
+      };
+    },
+  });
   mcpRouter.startAllTransports();
   activeRouter = mcpRouter;
   context.subscriptions.push(mcpRouter);
 
   fs.onDidChangeFile(() => {
     state.dirtyCount = fs.getDirtyFiles().length;
+    state.sdkOverrideCount = fs.listSdkOverrides().length;
     sidebar.pushState();
   });
 
@@ -1293,14 +3788,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     indexer,
     mcpRouter,
     perfettoView,
+    zephyrOverlay,
+    liveWatchView,
+    probeRegistry,
     toolCount: MAMBO_MCP_TOOLS.length,
     setCoreAdapter(adapter: MamboCoreAdapter) {
       coreAdapter = adapter;
+      syncProbeSelectionToAdapterAndState();
     },
   };
 }
 
 export function deactivate(): void {
+  void Promise.resolve(activeCleanup?.()).catch(() => undefined);
+  activeCleanup = undefined;
   activeRouter?.dispose();
   activeRouter = undefined;
 }

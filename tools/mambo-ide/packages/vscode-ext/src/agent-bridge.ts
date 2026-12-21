@@ -31,8 +31,18 @@ export interface McpToolCallResult {
   content: Array<{ type: 'text'; text: string }>;
 }
 
+export interface MamboMcpRouterOptions {
+  queryLsp?: (params: Record<string, unknown>) => Promise<unknown>;
+  analyzeBuild?: (params: Record<string, unknown>) => Promise<unknown>;
+  analyzePinout?: (params: Record<string, unknown>) => Promise<unknown>;
+  editKconfig?: (params: Record<string, unknown>) => Promise<unknown>;
+  liveWatchAction?: (params: Record<string, unknown>, initiator: 'agent' | 'user') => Promise<unknown>;
+  manageProbes?: (params: Record<string, unknown>) => Promise<unknown>;
+  reproBundleAction?: (params: Record<string, unknown>) => Promise<unknown>;
+}
+
 /**
- * 6 大域 27 个 MCP 工具权威定义
+ * 6 大域 35 个 MCP 工具权威定义
  */
 export const MAMBO_MCP_TOOLS: readonly McpToolDefinition[] = [
   // ---- 域 1: 文件系统 (8) ----
@@ -437,6 +447,144 @@ export const MAMBO_MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ['title'],
     },
   },
+
+  // ---- 扩展能力: LSP / 构建与引脚分析 / Kconfig / Live Watch / 探针与复现包 (7) ----
+  {
+    name: 'mambo_lsp_query',
+    domain: 'editor',
+    description:
+      '通过内置 Clangd/Wasm LSP 与符号引擎查询定义、声明、实现、悬停文档、补全、签名提示、文档/工作区符号与引用（Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'definition',
+            'declaration',
+            'implementation',
+            'hover',
+            'completion',
+            'signatureHelp',
+            'documentSymbols',
+            'workspaceSymbols',
+            'references',
+          ],
+        },
+        path: { type: 'string' },
+        line: { type: 'number', description: '0-based line index' },
+        column: { type: 'number', description: '0-based column index' },
+        query: { type: 'string' },
+        limit: { type: 'number' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_build_analyze',
+    domain: 'build',
+    description:
+      '分析最近构建的 zephyr.elf 内存占用（Flash/RAM 分区、段分布与 Top-N 体积符号排行，Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        board: { type: 'string', enum: ['robomaster_board_c', 'dm_mc02', 'robomaster_board_a'] },
+        topN: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'mambo_dts_pinout',
+    domain: 'hw',
+    description:
+      '查询目标开发板 DeviceTree 引脚复用映射、外设分类与引脚冲突检测结果（Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        board: { type: 'string' },
+        category: { type: 'string' },
+        conflictsOnly: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'mambo_kconfig_edit',
+    domain: 'build',
+    description:
+      '浏览、搜索或修改应用 Kconfig (prj.conf) 配置项，并支持按需重新生成构建配置（Level 0）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'search', 'apply'] },
+        app: { type: 'string' },
+        query: { type: 'string' },
+        edits: { type: 'object' },
+        regenerate: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_live_watch',
+    domain: 'hw',
+    description:
+      '管理非停核 SWD Live Watch 实时监视变量：列表/增删/采样（Level 0 只读）或在线改写目标变量值（Level 2 物理安全强门禁）。',
+    safetyLevel: 2,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'remove', 'sample', 'write'] },
+        expression: { type: 'string' },
+        type: {
+          type: 'string',
+          enum: ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'f32', 'f64', 'bool', 'hex32'],
+        },
+        value: { type: ['string', 'number', 'boolean'] },
+        runner: { type: 'string', enum: ['stlink', 'cmsis-dap'] },
+        board: { type: 'string' },
+        powerDisconnectedConfirmed: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_probe_manage',
+    domain: 'hw',
+    description: '枚举、切换或别名标记已授权的 ST-Link / CMSIS-DAP 调试探针（Level 0）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'select', 'alias'] },
+        kind: { type: 'string', enum: ['stlink', 'cmsis-dap'] },
+        probeId: { type: 'string' },
+        alias: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'mambo_repro_bundle',
+    domain: 'workflow',
+    description:
+      '导出或解析一键可复现现场分享包（含补丁、构建与诊断摘要及可选追踪数据，Level 0）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['export', 'inspect'] },
+        title: { type: 'string' },
+        notes: { type: 'string' },
+        includeTrace: { type: 'boolean' },
+        bundleJson: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 function okJson(payload: unknown): McpToolCallResult {
@@ -452,13 +600,30 @@ function errJson(message: string, details?: unknown): McpToolCallResult {
   };
 }
 
+function failJson(payload: { ok: false; error: string; [key: string]: unknown }): McpToolCallResult {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+function wrapHandlerResult(result: unknown): McpToolCallResult {
+  if (result && typeof result === 'object' && (result as Record<string, unknown>).ok === false) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  }
+  return okJson(result === undefined ? { ok: true } : result);
+}
+
 function generateSessionId(): string {
   return `mambo-sess-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
  * 统一 MCP 路由器 (`MamboMcpRouter`)：
- * - 实现 6 大域 27 个 MCP 工具
+ * - 实现 6 大域 35 个 MCP 工具
  * - 统一执行 Level 0/1/2 三级物理硬件安全门禁
  * - 同时接入 3 条通道：
  *   1. 页内 WebMCP：`BroadcastChannel('mambo-mcp')`
@@ -473,6 +638,7 @@ export class MamboMcpRouter implements vscode.Disposable {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private disposed = false;
+  private routerOptions: MamboMcpRouterOptions;
   private traceHost?: {
     openPanel(opts?: { mode?: 'swd-kernel' | 'mambo-ring' | 'sysview-rtt'; app?: string }): Promise<void>;
     startCapture(opts?: {
@@ -499,8 +665,15 @@ export class MamboMcpRouter implements vscode.Disposable {
       optLevel?: BuildOptLevel;
       optAll?: boolean;
     },
-    private readonly wsUrl = 'ws://127.0.0.1:17890'
-  ) {}
+    private readonly wsUrl = 'ws://127.0.0.1:17890',
+    options?: MamboMcpRouterOptions
+  ) {
+    this.routerOptions = options ? { ...options } : {};
+  }
+
+  setRouterOptions(options: MamboMcpRouterOptions): void {
+    this.routerOptions = { ...this.routerOptions, ...options };
+  }
 
   setPerfettoTraceHost(
     host:
@@ -1152,6 +1325,94 @@ export class MamboMcpRouter implements vscode.Disposable {
             body: String(args.body ?? ''),
           });
           return res.ok ? okJson(res) : errJson(res.message, res);
+        }
+
+        // 扩展能力: LSP / 构建与引脚分析 / Kconfig / Live Watch / 探针与复现包 (7)
+        case 'mambo_lsp_query': {
+          if (!this.routerOptions.queryLsp) {
+            return failJson({
+              ok: false,
+              error: 'LSP 查询回调 (queryLsp) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.queryLsp(args ?? {}));
+        }
+
+        case 'mambo_build_analyze': {
+          if (!this.routerOptions.analyzeBuild) {
+            return failJson({
+              ok: false,
+              error: '构建内存分析回调 (analyzeBuild) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.analyzeBuild(args ?? {}));
+        }
+
+        case 'mambo_dts_pinout': {
+          if (!this.routerOptions.analyzePinout) {
+            return failJson({
+              ok: false,
+              error: 'DeviceTree 引脚分析回调 (analyzePinout) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.analyzePinout(args ?? {}));
+        }
+
+        case 'mambo_kconfig_edit': {
+          if (!this.routerOptions.editKconfig) {
+            return failJson({
+              ok: false,
+              error: 'Kconfig 编辑回调 (editKconfig) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.editKconfig(args ?? {}));
+        }
+
+        case 'mambo_live_watch': {
+          const params = args ?? {};
+          const action = String(params.action ?? '').trim().toLowerCase();
+          if (action === 'write') {
+            const gate = await this.arbiter.enforceSafetyGate(
+              2,
+              '通过 Live Watch 在线写入 MCU SRAM 变量',
+              'agent',
+              Boolean(params.powerDisconnectedConfirmed)
+            );
+            if (!gate.allowed) {
+              return failJson({
+                ok: false,
+                blocked: true,
+                error: gate.reason ?? '用户未通过 Level 2 物理安全确认门禁。',
+              });
+            }
+          }
+          if (!this.routerOptions.liveWatchAction) {
+            return failJson({
+              ok: false,
+              error: 'Live Watch 回调 (liveWatchAction) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.liveWatchAction(params, 'agent'));
+        }
+
+        case 'mambo_probe_manage': {
+          if (!this.routerOptions.manageProbes) {
+            return failJson({
+              ok: false,
+              error: '调试探针管理回调 (manageProbes) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.manageProbes(args ?? {}));
+        }
+
+        case 'mambo_repro_bundle': {
+          if (!this.routerOptions.reproBundleAction) {
+            return failJson({
+              ok: false,
+              error: '复现现场分享包回调 (reproBundleAction) 尚未配置，请确认扩展已初始化。',
+            });
+          }
+          return wrapHandlerResult(await this.routerOptions.reproBundleAction(args ?? {}));
         }
 
         default:

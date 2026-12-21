@@ -10,6 +10,9 @@
  *  3. VS Code Web standalone (official update.code.visualstudio.com API)
  *  4. web-serial-plotter (pinned branch HEAD via GitHub API)
  *  5. Perfetto UI (official GitHub Release perfetto-ui.zip)
+ *  6. web-tree-sitter (tree-sitter/tree-sitter GitHub Release web-tree-sitter.tar.gz)
+ *  7. tree-sitter-c (tree-sitter/tree-sitter-c GitHub Release tree-sitter-c.wasm)
+ *  8. clang-format Wasm (wasm-fmt/clang-format GitHub Release clang-format-cli.wasm)
  */
 
 import { execFileSync } from 'node:child_process';
@@ -104,6 +107,54 @@ function computeNpmFileHashes(pkgSpec, relPaths, workDir) {
   return out;
 }
 
+async function checkGithubReleaseAssetUpdate({
+  currentEntry,
+  updatedEntry,
+  label,
+  defaultAsset,
+  ghHeaders,
+  tmpRoot,
+  subdir,
+}) {
+  if (!currentEntry?.repo) return null;
+  const release = await fetchJson(
+    `https://api.github.com/repos/${currentEntry.repo}/releases/latest`,
+    ghHeaders
+  );
+  const latestTag = release?.tag_name;
+  const assetName = currentEntry.asset || defaultAsset;
+  if (!latestTag || latestTag === currentEntry.version) {
+    return null;
+  }
+
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const asset = assets.find((a) => a && a.name === assetName);
+  if (!asset?.browser_download_url) {
+    throw new Error(
+      `${label} release ${latestTag} (${currentEntry.repo}) missing expected asset "${assetName}"`
+    );
+  }
+
+  const workDir = path.join(tmpRoot, subdir);
+  fs.mkdirSync(workDir, { recursive: true });
+  const assetDest = path.join(workDir, assetName);
+  execFileSync('curl', [
+    '-fsSL',
+    '--retry',
+    '3',
+    '-H',
+    'User-Agent: mambo-upstream-roller',
+    '-o',
+    assetDest,
+    asset.browser_download_url,
+  ]);
+  const sha256 = sha256File(assetDest);
+  updatedEntry.version = latestTag;
+  updatedEntry.url = asset.browser_download_url;
+  updatedEntry.sha256 = sha256;
+  return `- \`${label}\` (\`${currentEntry.repo}\`): \`${currentEntry.version}\` -> \`${latestTag}\``;
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   const pinsPath = path.resolve(args.pins || DEFAULT_PINS_PATH);
@@ -176,40 +227,62 @@ async function main() {
     }
 
     // 5. Perfetto UI static release bundle (google/perfetto)
-    if (current.perfettoUi?.repo) {
-      const release = await fetchJson(
-        `https://api.github.com/repos/${current.perfettoUi.repo}/releases/latest`,
-        ghHeaders
-      );
-      const latestTag = release?.tag_name;
-      const assetName = current.perfettoUi.asset || 'perfetto-ui.zip';
-      if (latestTag && latestTag !== current.perfettoUi.version) {
-        const assets = Array.isArray(release.assets) ? release.assets : [];
-        const asset = assets.find((a) => a && a.name === assetName);
-        if (!asset?.browser_download_url) {
-          throw new Error(
-            `Perfetto release ${latestTag} (${current.perfettoUi.repo}) missing expected asset "${assetName}"`
-          );
-        }
-        const zipDest = path.join(tmpRoot, assetName);
-        execFileSync('curl', [
-          '-fsSL',
-          '--retry',
-          '3',
-          '-H',
-          'User-Agent: mambo-upstream-roller',
-          '-o',
-          zipDest,
-          asset.browser_download_url,
-        ]);
-        const sha256 = sha256File(zipDest);
-        updated.perfettoUi.version = latestTag;
-        updated.perfettoUi.url = asset.browser_download_url;
-        updated.perfettoUi.sha256 = sha256;
-        changes.push(
-          `- \`perfetto-ui\` (\`${current.perfettoUi.repo}\`): \`${current.perfettoUi.version}\` -> \`${latestTag}\``
-        );
-      }
+    const perfettoChange = await checkGithubReleaseAssetUpdate({
+      currentEntry: current.perfettoUi,
+      updatedEntry: updated.perfettoUi,
+      label: 'perfetto-ui',
+      defaultAsset: 'perfetto-ui.zip',
+      ghHeaders,
+      tmpRoot,
+      subdir: 'perfetto-ui',
+    });
+    if (perfettoChange) {
+      changes.push(perfettoChange);
+    }
+
+    // 6. web-tree-sitter runtime (tree-sitter/tree-sitter)
+    const webTreeSitterChange = await checkGithubReleaseAssetUpdate({
+      currentEntry: current.webTreeSitter,
+      updatedEntry: updated.webTreeSitter,
+      label: 'web-tree-sitter',
+      defaultAsset: 'web-tree-sitter.tar.gz',
+      ghHeaders,
+      tmpRoot,
+      subdir: 'web-tree-sitter',
+    });
+    if (webTreeSitterChange) {
+      hasThirdPartyWasmUpdates = true;
+      changes.push(webTreeSitterChange);
+    }
+
+    // 7. tree-sitter-c grammar Wasm (tree-sitter/tree-sitter-c)
+    const treeSitterCChange = await checkGithubReleaseAssetUpdate({
+      currentEntry: current.treeSitterC,
+      updatedEntry: updated.treeSitterC,
+      label: 'tree-sitter-c',
+      defaultAsset: 'tree-sitter-c.wasm',
+      ghHeaders,
+      tmpRoot,
+      subdir: 'tree-sitter-c',
+    });
+    if (treeSitterCChange) {
+      hasThirdPartyWasmUpdates = true;
+      changes.push(treeSitterCChange);
+    }
+
+    // 8. clang-format CLI Wasm (wasm-fmt/clang-format)
+    const clangFormatChange = await checkGithubReleaseAssetUpdate({
+      currentEntry: current.clangFormatWasm,
+      updatedEntry: updated.clangFormatWasm,
+      label: 'clang-format-wasm',
+      defaultAsset: 'clang-format-cli.wasm',
+      ghHeaders,
+      tmpRoot,
+      subdir: 'clang-format-wasm',
+    });
+    if (clangFormatChange) {
+      hasThirdPartyWasmUpdates = true;
+      changes.push(clangFormatChange);
     }
 
     if (changes.length === 0) {

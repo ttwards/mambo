@@ -16,6 +16,10 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.pages-dist', '.sdk-out', '.git']);
@@ -137,9 +141,21 @@ function isProbablyText(buf) {
   return true;
 }
 
+function resolveDefaultRepoDir() {
+  const cwd = process.cwd();
+  if (fs.existsSync(path.join(cwd, 'tools/mambo-ide/upstream-pins.json'))) {
+    return cwd;
+  }
+  const inferred = path.resolve(__dirname, '..', '..', '..');
+  if (fs.existsSync(path.join(inferred, 'tools/mambo-ide/upstream-pins.json'))) {
+    return inferred;
+  }
+  return cwd;
+}
+
 function main() {
   const args = parseArgs(process.argv);
-  const repoDir = path.resolve(args.repo || process.cwd());
+  const repoDir = path.resolve(args.repo || resolveDefaultRepoDir());
   const violations = [];
 
   const files = listCandidateFiles(repoDir);
@@ -210,8 +226,22 @@ function main() {
       if (!COMMIT40_RE.test(String(pins.vscodeWeb?.commit || ''))) {
         violations.push('[PINS] upstream-pins.json.vscodeWeb.commit must be a 40-char commit SHA');
       }
+      if (!SHA256_RE.test(String(pins.vscodeWeb?.sha256 || ''))) {
+        violations.push('[PINS] upstream-pins.json.vscodeWeb.sha256 must be a 64-char SHA-256 hex digest');
+      }
       if (!COMMIT40_RE.test(String(pins.plotter?.commit || ''))) {
         violations.push('[PINS] upstream-pins.json.plotter.commit must be a 40-char commit SHA');
+      }
+      const releasePinKeys = ['perfettoUi', 'webTreeSitter', 'treeSitterC', 'clangFormatWasm'];
+      for (const key of releasePinKeys) {
+        const entry = pins[key];
+        if (!entry?.repo || !entry?.version || !entry?.asset || !entry?.url) {
+          violations.push(`[PINS] upstream-pins.json.${key}: missing repo/version/asset/url`);
+          continue;
+        }
+        if (!SHA256_RE.test(String(entry.sha256 || ''))) {
+          violations.push(`[PINS] upstream-pins.json.${key}.sha256 must be a 64-char SHA-256 hex digest`);
+        }
       }
     } catch (err) {
       violations.push(`[PINS] Invalid JSON in upstream-pins.json: ${err instanceof Error ? err.message : err}`);

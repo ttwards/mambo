@@ -3,7 +3,7 @@
   "publisher": "ttwards",
   "version": "1.0.0",
   "displayName": "Mambo Zephyr Web IDE",
-  "description": "Universal VS Code extension for Mambo Zephyr robotics development: mambo-fs workspace, Wasm build/flash arbitration, C/DT indexing, and 27-tool MCP agent bridge.",
+  "description": "Universal VS Code extension for Mambo Zephyr robotics development: mambo-fs workspace, Wasm build/flash arbitration, C/DT indexing, and 35-tool MCP agent bridge.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -24,6 +24,7 @@
   ],
   "activationEvents": [
     "onView:mambo.sidebar",
+    "onView:mambo.liveWatch",
     "onFileSystem:mambo-fs",
     "onCommand:mambo.build",
     "onCommand:mambo.flash",
@@ -38,7 +39,21 @@
     "onCommand:mambo.startPerfettoCapture",
     "onCommand:mambo.importTraceFile",
     "onCommand:mambo.overlayPlotterCsv",
-    "onCommand:mambo.clearAssetCache"
+    "onCommand:mambo.clearAssetCache",
+    "onCommand:mambo.unlockSdkOverride",
+    "onCommand:mambo.revertSdkOverride",
+    "onCommand:mambo.exportSdkOverridePatch",
+    "onCommand:mambo.formatDocument",
+    "onCommand:mambo.openHexMemory",
+    "onCommand:mambo.openBuildAnalyzer",
+    "onCommand:mambo.openPinoutInspector",
+    "onCommand:mambo.openMenuconfig",
+    "onCommand:mambo.openCrashInspector",
+    "onCommand:mambo.openTargetConsole",
+    "onCommand:mambo.selectProbe",
+    "onCommand:mambo.exportReproBundle",
+    "onCommand:mambo.importReproBundle",
+    "onCommand:mambo.precacheOfflinePwa"
   ],
   "contributes": {
     "viewsContainers": {
@@ -55,6 +70,11 @@
         {
           "id": "mambo.sidebar",
           "name": "Mambo Control",
+          "type": "webview"
+        },
+        {
+          "id": "mambo.liveWatch",
+          "name": "Live Watch (SWD)",
           "type": "webview"
         }
       ],
@@ -301,9 +321,113 @@
         "command": "mambo.peripherals.copyValue",
         "title": "Copy Value",
         "icon": "$(copy)"
+      },
+      {
+        "command": "mambo.unlockSdkOverride",
+        "title": "Mambo: 解锁覆写上游 SDK 文件 (SDK Override)",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "mambo.revertSdkOverride",
+        "title": "Mambo: 还原上游 SDK 原版",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "mambo.exportSdkOverridePatch",
+        "title": "Mambo: 导出 SDK 覆写独立补丁 (.patch)",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "mambo.formatDocument",
+        "title": "Mambo: 使用仓库 .clang-format 格式化 C/C++",
+        "icon": "$(symbol-ruler)"
+      },
+      {
+        "command": "mambo.openHexMemory",
+        "title": "Mambo: 打开十六进制内存查看器 (Hex Memory)",
+        "icon": "$(file-binary)"
+      },
+      {
+        "command": "mambo.openBuildAnalyzer",
+        "title": "Mambo: 打开构建内存分析器 (Build Analyzer)",
+        "icon": "$(pie-chart)"
+      },
+      {
+        "command": "mambo.openPinoutInspector",
+        "title": "Mambo: 打开板卡引脚与 DeviceTree 检视器",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "mambo.openMenuconfig",
+        "title": "Mambo: 打开可视化 Kconfig Menuconfig",
+        "icon": "$(settings)"
+      },
+      {
+        "command": "mambo.openCrashInspector",
+        "title": "Mambo: 打开一键崩溃现场还原 (Crash Inspector)",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "mambo.openTargetConsole",
+        "title": "Mambo: 打开目标板彩色日志与 Zephyr Shell 控制台",
+        "icon": "$(output)"
+      },
+      {
+        "command": "mambo.selectProbe",
+        "title": "Mambo: 管理与切换多探针 (ST-Link / CMSIS-DAP)",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "mambo.exportReproBundle",
+        "title": "Mambo: 导出一键可复现现场分享包",
+        "icon": "$(export)"
+      },
+      {
+        "command": "mambo.importReproBundle",
+        "title": "Mambo: 导入/还原可复现现场分享包",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "mambo.precacheOfflinePwa",
+        "title": "Mambo: 预缓存纯离线赛场模式 (PWA)",
+        "icon": "$(cloud-offline)"
       }
     ],
     "menus": {
+      "editor/title": [
+        {
+          "command": "mambo.unlockSdkOverride",
+          "when": "resourceScheme == mambo-fs && mambo.isSdkOverlayFile && !mambo.isSdkOverrideUnlocked",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mambo.revertSdkOverride",
+          "when": "resourceScheme == mambo-fs && mambo.isSdkOverrideUnlocked",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mambo.exportSdkOverridePatch",
+          "when": "mambo.hasSdkOverrides",
+          "group": "navigation@3"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "mambo.unlockSdkOverride",
+          "when": "resourceScheme == mambo-fs && mambo.isSdkOverlayFile && !mambo.isSdkOverrideUnlocked",
+          "group": "mambo@1"
+        },
+        {
+          "command": "mambo.revertSdkOverride",
+          "when": "resourceScheme == mambo-fs && mambo.isSdkOverrideUnlocked",
+          "group": "mambo@2"
+        },
+        {
+          "command": "mambo.exportSdkOverridePatch",
+          "when": "mambo.hasSdkOverrides",
+          "group": "mambo@3"
+        }
+      ],
       "view/title": [
         {
           "command": "mambo.peripherals.refresh",
@@ -541,6 +665,41 @@
         "name": "mambo_git_create_pr",
         "displayName": "mambo_git_create_pr",
         "modelDescription": "基于 SecretStorage Fine-grained PAT 直调 GitHub API Fork -> Tree -> PR。"
+      },
+      {
+        "name": "mambo_lsp_query",
+        "displayName": "mambo_lsp_query",
+        "modelDescription": "通过内置 Clangd/Wasm LSP 与符号引擎查询定义、声明、实现、悬停文档、补全、签名提示、文档/工作区符号与引用（Level 0 只读）。"
+      },
+      {
+        "name": "mambo_build_analyze",
+        "displayName": "mambo_build_analyze",
+        "modelDescription": "分析最近构建的 zephyr.elf 内存占用（Flash/RAM 分区、段分布与 Top-N 体积符号排行，Level 0 只读）。"
+      },
+      {
+        "name": "mambo_dts_pinout",
+        "displayName": "mambo_dts_pinout",
+        "modelDescription": "查询目标开发板 DeviceTree 引脚复用映射、外设分类与引脚冲突检测结果（Level 0 只读）。"
+      },
+      {
+        "name": "mambo_kconfig_edit",
+        "displayName": "mambo_kconfig_edit",
+        "modelDescription": "浏览、搜索或修改应用 Kconfig (prj.conf) 配置项，并支持按需重新生成构建配置（Level 0）。"
+      },
+      {
+        "name": "mambo_live_watch",
+        "displayName": "mambo_live_watch",
+        "modelDescription": "管理非停核 SWD Live Watch 实时监视变量：列表/增删/采样（Level 0 只读）或在线改写目标变量值（Level 2 物理安全强门禁）。"
+      },
+      {
+        "name": "mambo_probe_manage",
+        "displayName": "mambo_probe_manage",
+        "modelDescription": "枚举、切换或别名标记已授权的 ST-Link / CMSIS-DAP 调试探针（Level 0）。"
+      },
+      {
+        "name": "mambo_repro_bundle",
+        "displayName": "mambo_repro_bundle",
+        "modelDescription": "导出或解析一键可复现现场分享包（含补丁、构建与诊断摘要及可选追踪数据，Level 0）。"
       }
     ]
   },

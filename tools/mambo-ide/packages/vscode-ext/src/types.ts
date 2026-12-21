@@ -15,6 +15,7 @@ export interface DeepLinkParams {
   board?: SupportedBoardId;
   repo?: string;
   ref?: string;
+  repro?: string;
 }
 
 export interface BuildOptions {
@@ -212,6 +213,50 @@ export interface MamboCoreAdapter {
   ): Promise<{ dotConfig?: string; offsetsH?: string; cpuFreqHz?: number }>;
   hasTracingSdk?(board: SupportedBoardId): Promise<boolean>;
   clearAssetCache?(): Promise<{ cacheDeleted: boolean; idbDeleted: boolean }>;
+  getSdkOverlayBundle?(board: SupportedBoardId): Promise<{
+    sdkFiles: Record<string, string | Uint8Array>;
+    zephyrCommit?: string;
+    includeDirs: string[];
+    defines: string[];
+  }>;
+  loadClangFormatWasmBytes?(): Promise<Uint8Array | null>;
+  loadTreeSitterAssets?(): Promise<{
+    jsUrl: string;
+    coreWasmBytes: Uint8Array;
+    cWasmBytes: Uint8Array;
+  } | null>;
+  setPreferredProbeSerial?(kind: 'stlink' | 'cmsis-dap', serial?: string): void;
+  getPreferredProbeSerial?(kind: 'stlink' | 'cmsis-dap'): string | undefined;
+  listConnectedProbes?(): Promise<
+    Array<{
+      kind: 'stlink' | 'cmsis-dap';
+      vendorId: number;
+      productId: number;
+      serialNumber?: string;
+      productName?: string;
+      index?: number;
+    }>
+  >;
+  inspectCrash?(
+    runner: FlashRunnerId,
+    board: SupportedBoardId,
+    swdSpeedKhz?: number
+  ): Promise<import('../../core/src/crash-inspector.ts').CrashInspectionReport>;
+  regenerateConfigWithPyodide?(
+    board: SupportedBoardId,
+    app: string,
+    prjConfText: string,
+    overlayText: string,
+    runPython?: (code: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>
+  ): Promise<{
+    engine: 'pyodide-real' | 'deterministic-fallback';
+    durationMs: number;
+    warnings: string[];
+    dotConfig: string;
+    autoconfH: string;
+    zephyrDts: string;
+    devicetreeGeneratedH: string;
+  }>;
 }
 
 export interface BoardMetadata {
@@ -270,4 +315,8 @@ export interface SidebarBuildState {
   workspaceMode: 'memory' | 'indexeddb' | 'local-folder';
   dirtyCount: number;
   mountedRepos?: Array<{ repo: string; ref: string; mountPrefix: string }>;
+  activeProbeId?: string;
+  activeProbeLabel?: string;
+  offlineReady?: boolean;
+  sdkOverrideCount?: number;
 }

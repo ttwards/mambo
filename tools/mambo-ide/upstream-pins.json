@@ -43,5 +43,26 @@
     "asset": "perfetto-ui.zip",
     "url": "https://github.com/google/perfetto/releases/download/v60.0/perfetto-ui.zip",
     "sha256": "394469790515812bf18f7aab2fa155dff529336e812a498d43257e13e9ed7469"
+  },
+  "webTreeSitter": {
+    "repo": "tree-sitter/tree-sitter",
+    "version": "v0.27.3",
+    "asset": "web-tree-sitter.tar.gz",
+    "url": "https://github.com/tree-sitter/tree-sitter/releases/download/v0.27.3/web-tree-sitter.tar.gz",
+    "sha256": "d243969e5b80ac43f98b73a755dc89fe16398b71d3528fd5b2f77e4051b5184c"
+  },
+  "treeSitterC": {
+    "repo": "tree-sitter/tree-sitter-c",
+    "version": "v0.24.2",
+    "asset": "tree-sitter-c.wasm",
+    "url": "https://github.com/tree-sitter/tree-sitter-c/releases/download/v0.24.2/tree-sitter-c.wasm",
+    "sha256": "83e8d7902b9d7f8c7c5cd4bd9acb5c7eb5faf42c09f85546b183964d3b5f48f9"
+  },
+  "clangFormatWasm": {
+    "repo": "wasm-fmt/clang-format",
+    "version": "v23.1.7",
+    "asset": "clang-format-cli.wasm",
+    "url": "https://github.com/wasm-fmt/clang-format/releases/download/v23.1.7/clang-format-cli.wasm",
+    "sha256": "b80af8b32278650adf6f60f65726922a91cbfbba57523a0426ff0fff173b1583"
   }
 }
