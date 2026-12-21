@@ -21,6 +21,13 @@ import {
   parsePinFromPinctrlRef,
 } from '../src/dts-pinout-analyzer.ts';
 import {
+  lookupMcuPackageFromIndex,
+  matchStm32RefNamePattern,
+  type Stm32PackageIndex,
+} from '../src/stm32-packages.ts';
+import { WebUsbStLinkDriver, type UsbDeviceLike } from '../src/webusb-stlink.ts';
+import { WebHidCmsisDapDriver, type HidDeviceLike } from '../src/webhid-cmsis-dap.ts';
+import {
   applyKconfigEditsToPrjConf,
   buildPyodideConfigCodegenScript,
   createBrowserConfigCodegenRunner,
@@ -679,6 +686,161 @@ test('7. dts-pinout-analyzer: STM32H7 dm_mc02 DMAMUX 通道冲突与特殊引脚
   assert.equal(report.conflicts.length, 1);
   assert.equal(report.conflicts[0].kind, 'dma-conflict');
   assert.equal(report.conflicts[0].resource, 'DMAMUX1 Stream2');
+});
+
+test('7b. dts-pinout-analyzer & stm32-packages: UFBGA176/LQFP100 真实封装、数字括号解析修复、okay 冲突与全系列索引通配', () => {
+  const boardCDts = `/dts-v1/;
+/ {
+	leds: leds {
+		compatible = "gpio-leds";
+		led_0_b: led_0_b {
+			gpios = <&gpioh 10 GPIO_ACTIVE_HIGH>;
+		};
+	};
+	buttons {
+		compatible = "gpio-keys";
+		user_button: button_0 {
+			gpios = <&gpioa 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		};
+	};
+};
+&timers5 {
+	status = "okay";
+	pwm5: pwm {
+		status = "okay";
+		pinctrl-0 = <&tim5_ch1_ph10>;
+	};
+};
+&usart2 {
+	status = "disabled";
+	pinctrl-0 = <&usart2_tx_pa0>;
+};
+`;
+  const reportC = analyzeDeviceTreePinout(boardCDts, 'robomaster_board_c');
+  assert.equal(reportC.boardSummary.mcu, 'STM32F407IGH6');
+  assert.equal(reportC.boardSummary.packageType, 'UFBGA176+25');
+  assert.equal(reportC.boardSummary.packageKind, 'BGA');
+  assert.equal(reportC.packageSpec?.totalPositions, 201);
+  assert.equal(reportC.packageSpec?.gpioCount, 140);
+  // 数字 0 后跟空格+括号表达式绝不能被误拼为函数调用，PA0 必须正确解析
+  const pa0 = reportC.pins.find((p) => p.pin === 'PA0');
+  assert.ok(pa0, '应正确解析 user_button 的 PA0 引脚');
+  assert.equal(pa0?.packagePosition, 'N3');
+  // disabled 的 usart2 不得与 PA0 产生冲突；但 okay 的 pwm5 与隐式 okay 的 led_0_b 抢 PH10 必须报冲突
+  assert.equal(reportC.conflicts.length, 1);
+  assert.equal(reportC.conflicts[0].resource, 'PH10');
+  assert.match(reportC.conflicts[0].message, /L13/);
+  assert.match(reportC.conflicts[0].message, /status="okay"/);
+
+  // 通过 overlay 将 leds 改为 status = "disabled" 后，PH10 冲突必须清零
+  const resolvedDts = `${boardCDts}\n&leds { status = "disabled"; };\n`;
+  const resolvedReport = analyzeDeviceTreePinout(resolvedDts, 'robomaster_board_c');
+  assert.equal(resolvedReport.conflicts.length, 0);
+
+  // dm_mc02 必须解析为真 LQFP100 封装
+  const mc02Report = analyzeDeviceTreePinout(`/dts-v1/; &usart2 { status = "okay"; pinctrl-0 = <&usart3_de_pb14>; };`, 'dm_mc02');
+  assert.equal(mc02Report.boardSummary.packageType, 'LQFP100');
+  assert.equal(mc02Report.boardSummary.packageKind, 'LQFP');
+  assert.equal(mc02Report.packageSpec?.totalPositions, 100);
+  assert.equal(mc02Report.pins.find((p) => p.pin === 'PB14')?.packagePosition, '53');
+
+  // 通用全系列 ST 官方索引通配查询（支持任意新 STM32 型号）
+  assert.equal(matchStm32RefNamePattern('STM32F407I(E-G)Hx', 'STM32F407IGH6'), true);
+  assert.equal(matchStm32RefNamePattern('STM32H743V(G-I)Tx', 'STM32H743VIT6'), true);
+  assert.equal(matchStm32RefNamePattern('STM32H743V(G-I)Tx', 'STM32H743VIH6'), false);
+  const mockIndex: Stm32PackageIndex = {
+    schemaVersion: 1,
+    layouts: [
+      {
+        package: 'LQFP64',
+        pins: [
+          ['1', 'VBAT'],
+          ['14', 'PA0'],
+          ['15', 'PA1'],
+          ['64', 'VDD'],
+        ],
+      },
+    ],
+    mcus: { 'STM32G474R(B-C-E)Tx': 0 },
+  };
+  const g474Pkg = lookupMcuPackageFromIndex('STM32G474RET6', mockIndex);
+  assert.equal(g474Pkg?.displayName, 'LQFP64');
+  assert.equal(g474Pkg?.kind, 'LQFP');
+  assert.equal(g474Pkg?.gpioCount, 2);
+});
+
+test('7c. webusb-stlink & webhid-cmsis-dap: open() 握手失败自动回滚 releaseInterface + close()，绝不泄漏句柄', async () => {
+  let usbReleased = 0;
+  let usbClosed = 0;
+  const failingUsbDevice: UsbDeviceLike = {
+    vendorId: 0x0483,
+    productId: 0x3748,
+    productName: 'Mock ST-Link',
+    opened: false,
+    configuration: {
+      configurationValue: 1,
+      interfaces: [
+        {
+          interfaceNumber: 0,
+          alternate: {
+            alternateSetting: 0,
+            endpoints: [
+              { endpointNumber: 1, direction: 'in', type: 'bulk' },
+              { endpointNumber: 2, direction: 'out', type: 'bulk' },
+            ],
+          },
+        },
+      ],
+    },
+    configurations: [],
+    async open() {
+      this.opened = true;
+    },
+    async close() {
+      usbClosed += 1;
+      this.opened = false;
+    },
+    async selectConfiguration() {},
+    async claimInterface() {},
+    async releaseInterface() {
+      usbReleased += 1;
+    },
+    async transferOut() {
+      throw new Error('simulated USB stall during handshake');
+    },
+    async transferIn() {
+      return { status: 'ok' };
+    },
+  };
+  const stDriver = new WebUsbStLinkDriver(failingUsbDevice);
+  await assert.rejects(() => stDriver.open(), /simulated USB stall/);
+  assert.equal(usbReleased, 1, 'open() 失败时必须释放已 claim 的 USB 接口');
+  assert.equal(usbClosed, 1, 'open() 失败时必须关闭 USB 设备句柄');
+  assert.equal(failingUsbDevice.opened, false);
+
+  let hidClosed = 0;
+  const failingHidDevice: HidDeviceLike = {
+    vendorId: 0x0d28,
+    productId: 0x0204,
+    productName: 'Mock CMSIS-DAP',
+    opened: false,
+    async open() {
+      this.opened = true;
+    },
+    async close() {
+      hidClosed += 1;
+      this.opened = false;
+    },
+    async sendReport() {},
+    addEventListener() {
+      throw new Error('simulated HID listener attach failure');
+    },
+    removeEventListener() {},
+  };
+  const dapDriver = new WebHidCmsisDapDriver(failingHidDevice);
+  await assert.rejects(() => dapDriver.open(), /simulated HID listener/);
+  assert.equal(hidClosed, 1, 'CMSIS-DAP open() 失败时必须关闭 HID 设备句柄');
+  assert.equal(failingHidDevice.opened, false);
 });
 
 // ==================== 测试 8-10：crash-inspector ====================

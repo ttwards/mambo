@@ -87,7 +87,8 @@ const AUXILIARY_TOOLCHAIN_FILES = [
   'web-tree-sitter.js',
   'tree-sitter.wasm.gz',
   'tree-sitter-c.wasm.gz',
-  'clang-format-cli.wasm.gz',
+  'clang-format.wasm.gz',
+  'stm32-packages.json.gz',
 ];
 
 const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
@@ -271,6 +272,7 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
           serialNumber: d.serialNumber ? String(d.serialNumber) : "",
           productName: d.productName ? String(d.productName) : "",
           manufacturerName: d.manufacturerName ? String(d.manufacturerName) : "",
+          opened: Boolean(d.opened),
         }));
         ch.postMessage({ type: "usb.listed", id: msg.id, ok: true, devices });
       } catch (err) {
@@ -431,8 +433,89 @@ const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
       hidSessions.delete(msg.sessionId);
       if (s) {
         try { s.dev.removeEventListener("inputreport", s.listener); } catch (_) { /* ignore */ }
-        try { if (s.dev.opened) await s.dev.close(); } catch (_) { /* ignore */ }
+        try {
+          if (s.dev.opened) {
+            await Promise.race([
+              s.dev.close().catch(() => {}),
+              new Promise((resolve) => setTimeout(resolve, 800)),
+            ]);
+          }
+        } catch (_) { /* ignore */ }
       }
+      if (msg.id) {
+        ch.postMessage({ type: "hid.closed", id: msg.id, ok: true });
+      }
+      return;
+    }
+
+    if (msg.type === "hw.releaseAll") {
+      const withTimeout = (p, ms) =>
+        Promise.race([
+          Promise.resolve(p).catch(() => undefined),
+          new Promise((resolve) => setTimeout(() => resolve(undefined), ms)),
+        ]);
+      let closedHidSessions = 0;
+      let closedUsb = 0;
+      let closedHid = 0;
+      let remainingOpened = 0;
+
+      // 1. Force close all bridged WebHID sessions
+      for (const [sid, s] of Array.from(hidSessions.entries())) {
+        hidSessions.delete(sid);
+        try { s.dev.removeEventListener("inputreport", s.listener); } catch (_) { /* ignore */ }
+        try {
+          if (s.dev && s.dev.opened) {
+            await withTimeout(s.dev.close(), 800);
+          }
+          closedHidSessions++;
+        } catch (_) { /* ignore */ }
+      }
+
+      // 2. Sweep any opened WebUSB devices held in main window context (releaseInterface first, then close)
+      try {
+        if (navigator.usb && typeof navigator.usb.getDevices === "function") {
+          const usbDevs = await navigator.usb.getDevices();
+          for (const d of usbDevs) {
+            if (!d.opened) continue;
+            const ifaces = (d.configuration && Array.isArray(d.configuration.interfaces))
+              ? d.configuration.interfaces
+              : [];
+            for (const iface of ifaces) {
+              if (iface && iface.claimed !== false && typeof d.releaseInterface === "function") {
+                await withTimeout(d.releaseInterface(iface.interfaceNumber), 400);
+              }
+            }
+            await withTimeout(d.close(), 800);
+            closedUsb++;
+          }
+          const postUsb = await navigator.usb.getDevices();
+          remainingOpened += postUsb.filter((d) => d.opened).length;
+        }
+      } catch (_) { /* ignore */ }
+
+      // 3. Sweep any opened WebHID devices held in main window context
+      try {
+        if (navigator.hid && typeof navigator.hid.getDevices === "function") {
+          const hidDevs = await navigator.hid.getDevices();
+          for (const d of hidDevs) {
+            if (!d.opened) continue;
+            await withTimeout(d.close(), 800);
+            closedHid++;
+          }
+          const postHid = await navigator.hid.getDevices();
+          remainingOpened += postHid.filter((d) => d.opened).length;
+        }
+      } catch (_) { /* ignore */ }
+
+      ch.postMessage({
+        type: "hw.releasedAll",
+        id: msg.id,
+        ok: true,
+        closedHidSessions,
+        closedUsb,
+        closedHid,
+        remainingOpened,
+      });
       return;
     }
 
@@ -1698,7 +1781,8 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
   const hasWebTreeSitterJs = fs.existsSync(path.join(toolchainDir, 'web-tree-sitter.js'));
   const hasTreeSitterWasmGz = fs.existsSync(path.join(toolchainDir, 'tree-sitter.wasm.gz'));
   const hasTreeSitterCWasmGz = fs.existsSync(path.join(toolchainDir, 'tree-sitter-c.wasm.gz'));
-  const hasClangFormatWasmGz = fs.existsSync(path.join(toolchainDir, 'clang-format-cli.wasm.gz'));
+  const hasClangFormatWasmGz = fs.existsSync(path.join(toolchainDir, 'clang-format.wasm.gz'));
+  const hasStm32PackagesGz = fs.existsSync(path.join(toolchainDir, 'stm32-packages.json.gz'));
 
   const buildLspSection = (prefix) => {
     const lsp = {};
@@ -1710,14 +1794,22 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
   const buildFormatterSection = (prefix) => {
     if (!hasClangFormatWasmGz) return null;
     return {
-      clangFormatWasmGz: `${prefix}toolchain/clang-format-cli.wasm.gz`,
+      clangFormatWasmGz: `${prefix}toolchain/clang-format.wasm.gz`,
+    };
+  };
+  const buildPinoutSection = (prefix) => {
+    if (!hasStm32PackagesGz) return null;
+    return {
+      stm32PackagesGz: `${prefix}toolchain/stm32-packages.json.gz`,
     };
   };
 
   const rootLsp = buildLspSection('assets/');
   const rootFormatter = buildFormatterSection('assets/');
+  const rootPinout = buildPinoutSection('assets/');
   const assetsLsp = buildLspSection('');
   const assetsFormatter = buildFormatterSection('');
+  const assetsPinout = buildPinoutSection('');
 
   const rootManifest = {
     schemaVersion: 1,
@@ -1737,6 +1829,7 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
     },
     ...(rootLsp ? { lsp: rootLsp } : {}),
     ...(rootFormatter ? { formatter: rootFormatter } : {}),
+    ...(rootPinout ? { pinout: rootPinout } : {}),
     svd: meta.svdResult.svdPaths,
     svdMeta: meta.svdResult.svdMeta,
     sdkIndex: 'assets/sdk/index.json',
@@ -1787,6 +1880,7 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
     },
     ...(assetsLsp ? { lsp: assetsLsp } : {}),
     ...(assetsFormatter ? { formatter: assetsFormatter } : {}),
+    ...(assetsPinout ? { pinout: assetsPinout } : {}),
     svd: meta.svdResult.svdPaths,
     svdMeta: meta.svdResult.svdMeta,
     sdkIndex: 'sdk/index.json',

@@ -666,7 +666,8 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
   <title>Mambo Live Watch</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -839,7 +840,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       background: var(--vscode-list-hoverBackground);
     }
     .sym-name {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11.5px;
       font-weight: 600;
       white-space: nowrap;
@@ -847,7 +848,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       text-overflow: ellipsis;
     }
     .sym-addr {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 10px;
       opacity: 0.68;
       margin-top: 1px;
@@ -857,10 +858,10 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       height: 21px;
       font-size: 10.5px;
       padding: 0 3px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .val-cell {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 12px;
       font-weight: 600;
       border-radius: 3px;
@@ -943,7 +944,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       height: 22px;
       padding: 0 8px;
       border-radius: 11px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11px;
       border: 1px solid var(--vscode-panel-border);
       background: var(--vscode-editor-background);

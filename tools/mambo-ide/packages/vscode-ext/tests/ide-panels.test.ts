@@ -927,3 +927,66 @@ test('7. Target Console: Plotter USB 零抢占协同、安全 AnsiSpan 渲染与
   assert.equal(disconnectRttCalls, 1);
   panelCtrl.dispose();
 });
+
+test('8. Debug 视图归位与零自动抢占回归: Hex Memory 打开不碰硬件 / Pinout 忽略 disabled / package.json 视图归属', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const pkgPath = resolve(import.meta.dirname, '..', 'package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+
+  // Mambo Control 侧边栏容器仅放 mambo.sidebar；Live Watch 与 Peripherals 归属 Run & Debug 窗口且仅在 mambo-gdb 调试时显现
+  const mamboIdeViews = pkg.contributes.views['mambo-ide'];
+  assert.deepEqual(
+    mamboIdeViews.map((v: { id: string }) => v.id),
+    ['mambo.sidebar'],
+    'Mambo IDE 侧边栏不应直接挂载 Live Watch'
+  );
+  const debugViews = pkg.contributes.views.debug;
+  const liveWatchView = debugViews.find((v: { id: string }) => v.id === 'mambo.liveWatch');
+  const svdView = debugViews.find((v: { id: string }) => v.id === 'mambo.peripherals');
+  assert.ok(liveWatchView, 'Live Watch 必须归属 debug 视图容器');
+  assert.equal(liveWatchView.when, "debugType == 'mambo-gdb'");
+  assert.ok(svdView, 'Peripherals (SVD) 必须归属 debug 视图容器');
+  assert.equal(svdView.when, "debugType == 'mambo-gdb'");
+  assert.ok(
+    pkg.contributes.menus['debug/toolBar'].some(
+      (m: { command: string; when?: string }) =>
+        m.command === 'mambo.openHexMemory' && m.when === "debugType == 'mambo-gdb'"
+    ),
+    'Hex Memory 必须作为 Debug 工具栏功能入口'
+  );
+
+  // 打开 Hex Memory 面板绝不自动调用 readMemory 抢占 ST-Link / CMSIS-DAP
+  harness.reset();
+  let readCalls = 0;
+  const hexCtrl = new hexMemoryMod.MamboHexMemoryPanel({
+    getBoard: () => 'robomaster_board_c',
+    isDebugSessionActive: () => false,
+    readMemory: async (address, length) => {
+      readCalls += 1;
+      return { address, bytes: new Uint8Array(length) };
+    },
+  });
+  await hexCtrl.openPanel();
+  assert.equal(readCalls, 0, '未指定地址打开 Hex Memory 时绝不可自动读取硬件抢占探针');
+  hexCtrl.dispose();
+
+  // Pinout detectPinConflicts 必须严格过滤 disabled 节点，只检测 okay 引脚冲突
+  const conflicts = pinoutMod.detectPinConflicts({
+    board: 'robomaster_board_c',
+    mcu: 'STM32F407IGH6',
+    packageType: 'UFBGA176+25',
+    packageKind: 'BGA',
+    pins: [
+      { pin: 'PA9', port: 'A', pinNumber: 9, packagePosition: 'E15', peripheral: 'USART1', signal: 'TX', category: 'UART', status: 'okay' },
+      { pin: 'PA9', port: 'A', pinNumber: 9, packagePosition: 'E15', peripheral: 'TIM1', signal: 'CH2', category: 'TIM', status: 'disabled' },
+      { pin: 'PH10', port: 'H', pinNumber: 10, packagePosition: 'L13', peripheral: 'PWM5', signal: 'CH1', category: 'TIM', status: 'okay' },
+      { pin: 'PH10', port: 'H', pinNumber: 10, packagePosition: 'L13', peripheral: 'LED0', signal: 'GPIO', category: 'GPIO', status: 'implicit-okay' },
+    ],
+    peripherals: [],
+    dmaAllocations: [],
+  });
+  assert.equal(conflicts.length, 1, 'disabled 的 TIM1 不得与 PA9 冲突，只有启用态 PH10 应报冲突');
+  assert.equal(conflicts[0].pin, 'PH10');
+  assert.equal(conflicts[0].packagePosition, 'L13');
+});

@@ -504,7 +504,8 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
   <title>Mambo: Target Console</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -593,7 +594,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
       border-radius: 10px;
       font-size: 10.5px;
       font-weight: 700;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       border: 1px solid var(--vscode-panel-border);
       background: transparent;
       color: var(--vscode-foreground);
@@ -661,7 +662,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
       min-height: 0;
       overflow-y: auto;
       padding: 8px 14px;
-      font-family: var(--vscode-editor-font-family, 'Consolas', monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 12px;
       line-height: 1.55;
       background: var(--vscode-terminal-background, var(--vscode-editor-background));
@@ -723,7 +724,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
       height: 21px;
       padding: 0 8px;
       border-radius: 10px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11px;
       border: 1px solid var(--vscode-panel-border);
       background: var(--vscode-editor-background);
@@ -735,7 +736,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
       gap: 7px;
     }
     .shell-prompt {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-weight: 700;
       color: var(--vscode-charts-green, #4ec9b0);
       white-space: nowrap;
@@ -743,7 +744,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
     #shellInput {
       flex: 1;
       height: 26px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .empty-msg {
       padding: 36px 20px;

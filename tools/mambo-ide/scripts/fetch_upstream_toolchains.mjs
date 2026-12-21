@@ -7,7 +7,8 @@
  *  - google/perfetto (perfetto-ui.zip, optional via --perfetto-out-dir / --perfetto-only) -> static Perfetto UI
  *  - tree-sitter/tree-sitter (web-tree-sitter.tar.gz) -> web-tree-sitter.js + tree-sitter.wasm.gz
  *  - tree-sitter/tree-sitter-c (tree-sitter-c.wasm) -> tree-sitter-c.wasm.gz
- *  - wasm-fmt/clang-format (clang-format-cli.wasm) -> clang-format-cli.wasm.gz
+ *  - wasm-fmt/clang-format (clang-format.wasm) -> clang-format.wasm.gz
+ *  - STMicroelectronics/STM32_open_pin_data -> stm32-packages.json.gz (deduplicated official MCU pinout index)
  *
  * Every upstream binary is strictly verified against SHA-256 hashes in upstream-pins.json.
  * Optional `--release-cache-dir <dir>` reuses verified mirror assets from GitHub Releases
@@ -530,7 +531,7 @@ function smokeTestAuxiliaryWasmAssets({ outDir, hasWebTreeSitter, hasTreeSitterC
     checkGzipWasm('tree-sitter-c.wasm.gz');
   }
   if (hasClangFormat) {
-    checkGzipWasm('clang-format-cli.wasm.gz');
+    checkGzipWasm('clang-format.wasm.gz');
   }
 
   if (checked.length > 0) {
@@ -803,6 +804,161 @@ function extractClangHeadersFromTar(tarPath) {
   return { resourceVersion, files };
 }
 
+function fetchAndBuildStm32Packages({ pin, outDir, releaseCacheDir, tmpRoot }) {
+  if (!pin?.repo || !pin?.commit) {
+    throw new Error('stm32OpenPinData pin missing repo or commit');
+  }
+  const outGzPath = path.join(outDir, 'stm32-packages.json.gz');
+
+  // 1. Try verified release cache reuse (commit match)
+  if (releaseCacheDir && fs.existsSync(releaseCacheDir)) {
+    const cachedGzPath = path.join(releaseCacheDir, 'stm32-packages.json.gz');
+    if (fs.existsSync(cachedGzPath)) {
+      try {
+        const cachedGz = fs.readFileSync(cachedGzPath);
+        const parsed = JSON.parse(zlib.gunzipSync(cachedGz).toString('utf8'));
+        if (
+          parsed?.schemaVersion === 1 &&
+          parsed?.commit === pin.commit &&
+          Array.isArray(parsed?.layouts) &&
+          parsed.layouts.length >= 20 &&
+          parsed?.mcus &&
+          Object.keys(parsed.mcus).length >= 200
+        ) {
+          fs.writeFileSync(outGzPath, cachedGz);
+          const gzSha = sha256Buffer(cachedGz);
+          console.log(
+            `[fetch_upstream_toolchains] Reused verified release cache for STM32_open_pin_data@${pin.commit.slice(0, 10)}: stm32-packages.json.gz=${(cachedGz.byteLength / 1024).toFixed(1)} KB (${parsed.layouts.length} unique layouts, ${Object.keys(parsed.mcus).length} MCU families)`
+          );
+          return {
+            source: 'release-cache',
+            gzSha,
+            layoutCount: parsed.layouts.length,
+            mcuCount: Object.keys(parsed.mcus).length,
+          };
+        }
+      } catch {
+        // Fallback to upstream fetch
+      }
+    }
+  }
+
+  // 2. Download official STMicroelectronics/STM32_open_pin_data tarball for pinned commit
+  const workDir = path.join(tmpRoot, 'stm32-open-pin-data');
+  fs.mkdirSync(workDir, { recursive: true });
+  const tarPath = path.join(workDir, 'stm32-open-pin-data.tar.gz');
+  const tarUrl = `https://github.com/${pin.repo}/archive/${pin.commit}.tar.gz`;
+  console.log(`[fetch_upstream_toolchains] Fetching ${pin.repo}@${pin.commit.slice(0, 10)}...`);
+  execFileSync('curl', [
+    '-fsSL',
+    '--retry',
+    '3',
+    '-H',
+    'User-Agent: mambo-ide-fetch',
+    '-o',
+    tarPath,
+    tarUrl,
+  ]);
+
+  const extractDir = path.join(workDir, 'extracted');
+  fs.mkdirSync(extractDir, { recursive: true });
+  execFileSync('tar', ['-xzf', tarPath, '-C', extractDir]);
+
+  const topEntries = fs.readdirSync(extractDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+  if (topEntries.length === 0) {
+    throw new Error('Extracted STM32_open_pin_data archive has no root directory');
+  }
+  const mcuDir = path.join(extractDir, topEntries[0].name, 'mcu');
+  if (!fs.existsSync(mcuDir)) {
+    throw new Error(`STM32_open_pin_data archive missing mcu/ directory at ${mcuDir}`);
+  }
+
+  const xmlFiles = fs
+    .readdirSync(mcuDir)
+    .filter((f) => f.endsWith('.xml') && /^STM32/i.test(f))
+    .sort();
+
+  const layouts = [];
+  const layoutKeyToIdx = new Map();
+  const mcus = {};
+
+  for (const xmlName of xmlFiles) {
+    const xml = fs.readFileSync(path.join(mcuDir, xmlName), 'utf8');
+    const mcuTag = xml.match(/<Mcu\b([^>]*)>/);
+    if (!mcuTag) continue;
+    const attrs = mcuTag[1];
+    const pkgMatch = attrs.match(/\bPackage="([^"]+)"/);
+    const refMatch = attrs.match(/\bRefName="([^"]+)"/);
+    if (!pkgMatch || !refMatch) continue;
+    const pkgName = pkgMatch[1].trim();
+    const refName = refMatch[1].trim();
+
+    const pinMap = new Map();
+    const pinRe = /<Pin\b([^>]*)>/g;
+    let pm;
+    while ((pm = pinRe.exec(xml)) !== null) {
+      const pAttrs = pm[1];
+      const nameM = pAttrs.match(/\bName="([^"]+)"/);
+      const posM = pAttrs.match(/\bPosition="([^"]+)"/);
+      if (!nameM || !posM) continue;
+      const pos = posM[1].trim();
+      const rawName = nameM[1].trim();
+      // ST XML sometimes appends alternate descriptions separated by '/' or space; keep primary pin name clean
+      const name = rawName.split(/\s+/)[0];
+      if (!pos || !name) continue;
+      if (!pinMap.has(pos)) {
+        pinMap.set(pos, name);
+      } else {
+        const existing = pinMap.get(pos);
+        if (!existing.split('/').includes(name)) {
+          pinMap.set(pos, `${existing}/${name}`);
+        }
+      }
+    }
+
+    if (pinMap.size < 8) continue;
+    const pins = Array.from(pinMap.entries()).sort((a, b) => a[0].localeCompare(b[0], 'en', { numeric: true }));
+    const layoutKey = `${pkgName}::${JSON.stringify(pins)}`;
+    let idx = layoutKeyToIdx.get(layoutKey);
+    if (idx === undefined) {
+      idx = layouts.length;
+      layoutKeyToIdx.set(layoutKey, idx);
+      layouts.push({ package: pkgName, pins });
+    }
+    mcus[refName] = idx;
+  }
+
+  if (layouts.length < 20 || Object.keys(mcus).length < 200) {
+    throw new Error(
+      `STM32_open_pin_data extraction yielded too few entries (layouts=${layouts.length}, mcus=${Object.keys(mcus).length})`
+    );
+  }
+
+  const indexPayload = {
+    schemaVersion: 1,
+    source: pin.repo,
+    license: pin.license || 'BSD-3-Clause',
+    commit: pin.commit,
+    layouts,
+    mcus,
+  };
+  const gzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(indexPayload), 'utf8'), { level: 9, mtime: 0 });
+  if (gzBuf.byteLength >= MAX_STATIC_FILE_BYTES) {
+    throw new Error(`stm32-packages.json.gz exceeds 25 MB limit (${gzBuf.byteLength} B)`);
+  }
+  fs.writeFileSync(outGzPath, gzBuf);
+  const gzSha = sha256Buffer(gzBuf);
+  console.log(
+    `[fetch_upstream_toolchains] Built STM32 package index from ${pin.repo}@${pin.commit.slice(0, 10)}: stm32-packages.json.gz=${(gzBuf.byteLength / 1024).toFixed(1)} KB (${layouts.length} unique layouts, ${Object.keys(mcus).length} MCU families)`
+  );
+  return {
+    source: 'upstream-github',
+    gzSha,
+    layoutCount: layouts.length,
+    mcuCount: Object.keys(mcus).length,
+  };
+}
+
 async function runSmokeTest({ outDir, coreDistPath, hasGdb }) {
   const llvmGz = fs.readFileSync(path.join(outDir, 'llvm-arm.wasm.gz'));
   const llvmWasm = zlib.gunzipSync(llvmGz);
@@ -975,13 +1131,25 @@ async function main() {
   const wantClangFormat =
     !perfettoOnly &&
     Boolean(pins.clangFormatWasm && wantTool(['clang-format', 'clang-format-wasm', 'clangformatwasm', 'clangformat']));
+  const wantStm32Packages =
+    !perfettoOnly &&
+    Boolean(
+      pins.stm32OpenPinData &&
+        wantTool(['stm32-packages', 'stm32packages', 'stm32-pin-data', 'pinout', 'packages'])
+    );
 
   if (perfettoOnly && !pins.perfettoUi) {
     throw new Error(`--perfetto-only requested but ${pinsPath} has no perfettoUi entry`);
   }
 
   const writeToolchainOutputs =
-    wantLlvm || wantGdb || wantWebTreeSitter || wantTreeSitterC || wantClangFormat || mirrorPerfettoArchive;
+    wantLlvm ||
+    wantGdb ||
+    wantWebTreeSitter ||
+    wantTreeSitterC ||
+    wantClangFormat ||
+    wantStm32Packages ||
+    mirrorPerfettoArchive;
   if (writeToolchainOutputs) {
     fs.mkdirSync(outDir, { recursive: true });
   }
@@ -1248,15 +1416,15 @@ async function main() {
     if (wantClangFormat) {
       const cf = fetchAndVerifyPinnedWasmAsset({
         pin: pins.clangFormatWasm,
-        outGzName: 'clang-format-cli.wasm.gz',
-        outRawName: 'clang-format-cli.wasm',
+        outGzName: 'clang-format.wasm.gz',
+        outRawName: 'clang-format.wasm',
         outDir,
         releaseCacheDir,
         keepUncompressed,
         tmpRoot,
         labelPrefix: 'clangFormatWasm',
       });
-      checksumLines.push(`${cf.wasmGzSha}  clang-format-cli.wasm.gz`);
+      checksumLines.push(`${cf.wasmGzSha}  clang-format.wasm.gz`);
       toolchainManifest.clangFormatWasm = {
         repo: pins.clangFormatWasm.repo,
         version: pins.clangFormatWasm.version,
@@ -1264,7 +1432,29 @@ async function main() {
         source: cf.source,
         sha256: pins.clangFormatWasm.sha256,
         outputs: {
-          'clang-format-cli.wasm.gz': cf.wasmGzSha,
+          'clang-format.wasm.gz': cf.wasmGzSha,
+        },
+      };
+    }
+
+    // 7. Optional official STMicroelectronics/STM32_open_pin_data package index
+    if (wantStm32Packages) {
+      const st = fetchAndBuildStm32Packages({
+        pin: pins.stm32OpenPinData,
+        outDir,
+        releaseCacheDir,
+        tmpRoot,
+      });
+      checksumLines.push(`${st.gzSha}  stm32-packages.json.gz`);
+      toolchainManifest.stm32OpenPinData = {
+        repo: pins.stm32OpenPinData.repo,
+        commit: pins.stm32OpenPinData.commit,
+        license: pins.stm32OpenPinData.license || 'BSD-3-Clause',
+        source: st.source,
+        layoutCount: st.layoutCount,
+        mcuCount: st.mcuCount,
+        outputs: {
+          'stm32-packages.json.gz': st.gzSha,
         },
       };
     }
@@ -1293,6 +1483,21 @@ async function main() {
           hasTreeSitterC: wantTreeSitterC,
           hasClangFormat: wantClangFormat,
         });
+      }
+      if (wantStm32Packages) {
+        const idxPath = path.join(outDir, 'stm32-packages.json.gz');
+        const idx = JSON.parse(zlib.gunzipSync(fs.readFileSync(idxPath)).toString('utf8'));
+        const f407Idx = idx.mcus['STM32F407I(E-G)Hx'];
+        const h723Idx = idx.mcus['STM32H723VGTx'] ?? idx.mcus['STM32H723V(E-G)Tx'];
+        if (f407Idx === undefined || !String(idx.layouts[f407Idx]?.package || '').includes('BGA176')) {
+          throw new Error('Smoke test failed: STM32F407IGH6 UFBGA176 entry missing in stm32-packages.json.gz');
+        }
+        if (h723Idx === undefined || idx.layouts[h723Idx]?.package !== 'LQFP100') {
+          throw new Error('Smoke test failed: STM32H723VGT6 LQFP100 entry missing in stm32-packages.json.gz');
+        }
+        console.log(
+          `[fetch_upstream_toolchains] STM32 packages smoke test PASSED: layouts=${idx.layouts.length}, mcus=${Object.keys(idx.mcus).length}, F407IGH=${idx.layouts[f407Idx].package}(${idx.layouts[f407Idx].pins.length}), H723VGT=${idx.layouts[h723Idx].package}(${idx.layouts[h723Idx].pins.length})`
+        );
       }
       if (perfettoSummary) {
         console.log(

@@ -211,7 +211,7 @@ node tools/mambo-ide/scripts/export_board_sdk.mjs \
 
 ## 组装同源 `pages-dist/`
 
-准备好官方 `vscode-web` standalone、构建好的 `mambo-vscode` 与 `serial-plotter-vscode`（`CaptainKAZ/web-serial-plotter`，锁定提交 `0cf09307a255f4934ad40d53141f388166aa0f16`）、`assets/`（`toolchain/` + 6 套 `sdk/`，含标准与 `-tracing` 变体）以及可选同源 `perfetto-ui`（`google/perfetto@v60.0`）后执行：
+准备好官方 `vscode-web` standalone、构建好的 `mambo-vscode` 与 `serial-plotter-vscode`（`CaptainKAZ/web-serial-plotter`，锁定提交 `64285ff00478f2be0692aac4e6c01eaf9b6c879c`）、`assets/`（`toolchain/` + 6 套 `sdk/`，含标准与 `-tracing` 变体）以及可选同源 `perfetto-ui`（`google/perfetto@v60.0`）后执行：
 
 ```shell
 node tools/mambo-ide/scripts/build_gh_pages.mjs \
@@ -229,7 +229,7 @@ node tools/mambo-ide/scripts/build_gh_pages.mjs \
 2. 生成 `mambo-hw-bridge.js`（顶层 `Window` ↔ Extension Worker 桥接：覆盖 WebUSB/WebHID/`showDirectoryPicker` 用户手势授权、多探针序列号枚举与防盲连选择 `usb.list`/`hid.list`/`hid.open`、顶层地址栏查询参数透传 `host.getUrlSearch` 以支撑 `?repro=`/`?repo=` 深链，以及 PWA 状态查询与预缓存进度回传 `host.pwaStatus`/`host.pwaPrecache`）与 `webmcp-host-shim.js`；
 3. 生成直开式 `index.html` 与无 COI 篡改的纯离线 PWA 壳（`manifest.webmanifest`、`assets/icon.svg`、`sw-offline.js`）：首屏自动注销旧会话残留的 `coi-serviceworker.js`，注册绝不篡改 COOP/COEP 响应头的同源离线 Service Worker（静态资产 Cache-First、HTML/Manifest Stale-While-Revalidate，支持一键全量预缓存）；
 4. 对 `webview/browser/pre/index.html` 注入同源校验补丁与 `usb`/`serial`/`hid` 权限，并动态重算 CSP `script-src 'sha256-...'`；
-5. 复制辅助 Wasm 工具链资产（来自 `upstream-pins.json` 锁定的 `web-tree-sitter@v0.27.3`、`tree-sitter-c@v0.24.2` 与 `clang-format@v23.1.7`，输出 `assets/toolchain/web-tree-sitter.js`、`tree-sitter.wasm.gz`、`tree-sitter-c.wasm.gz`、`clang-format-cli.wasm.gz`）、复制同源 `/perfetto/` 并注入 `mambo-theme-bridge.js`、压缩各板卡 `.svd.gz`、生成 `assets/sdk/index.json`（标记标准与 `-tracing` 变体）与 `assets/workspace-seed.json.gz`；
+5. 复制辅助 Wasm 工具链资产（来自 `upstream-pins.json` 锁定的 `web-tree-sitter@v0.27.3`、`tree-sitter-c@v0.24.2` 与 `clang-format@v23.1.7`，输出 `assets/toolchain/web-tree-sitter.js`、`tree-sitter.wasm.gz`、`tree-sitter-c.wasm.gz`、`clang-format.wasm.gz`）、复制同源 `/perfetto/` 并注入 `mambo-theme-bridge.js`、压缩各板卡 `.svd.gz`、生成 `assets/sdk/index.json`（标记标准与 `-tracing` 变体）与 `assets/workspace-seed.json.gz`；
 6. 扫描全量静态资产生成根目录与 `assets/assets-manifest.json`（含 `lsp`、`formatter`、`toolchain`、`svd` 字段及 `fileHashes` SHA-256 清单，供 `gzip-loader.ts` 执行 Cache API / IndexedDB 持久化缓存与 `sw-offline.js` 赛场离线预缓存），并强制校验单静态资产 `< 25 MB` 限制。
 
 ## 上游锁清单（`upstream-pins.json`）与关键能力说明

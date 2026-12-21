@@ -431,7 +431,8 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
   <title>Mambo: Build Analyzer</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -474,7 +475,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
       padding: 2px 8px;
       border-radius: 10px;
       font-size: 11px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: var(--vscode-badge-background, rgba(128,128,128,0.2));
       color: var(--vscode-badge-foreground, var(--vscode-foreground));
     }
@@ -507,7 +508,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
       border-radius: 9px;
       font-size: 10.5px;
       font-weight: 600;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .delta-pill.inc {
       background: rgba(241, 76, 76, 0.18);
@@ -737,13 +738,13 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
       color: var(--vscode-errorForeground, #f14c4c);
       font-weight: 600;
     }
-    .mono { font-family: var(--vscode-editor-font-family, monospace); }
+    .mono { font-family: var(--mambo-mono-font); }
     .link-btn {
       background: transparent;
       color: var(--vscode-textLink-foreground, #3794ff);
       padding: 0;
       height: auto;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11.5px;
       text-decoration: underline;
     }
@@ -751,7 +752,7 @@ export class MamboBuildAnalyzerPanel implements vscode.Disposable {
       padding: 1px 5px;
       border-radius: 3px;
       font-size: 10.5px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: rgba(128, 128, 128, 0.16);
     }
     .risk-badge {

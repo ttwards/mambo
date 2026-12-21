@@ -100,10 +100,14 @@ test('upstream-pins.json: 完整 schema、64 位 SHA-256 与 40 位 commit 校�
     '83e8d7902b9d7f8c7c5cd4bd9acb5c7eb5faf42c09f85546b183964d3b5f48f9',
   );
   assert.equal(pins.clangFormatWasm.version, 'v23.1.7');
+  assert.equal(pins.clangFormatWasm.asset, 'clang-format.wasm');
   assert.equal(
     pins.clangFormatWasm.sha256,
-    'b80af8b32278650adf6f60f65726922a91cbfbba57523a0426ff0fff173b1583',
+    'aa52737876be0e76c2820c2b4365c4738287481add8fefada362cb84ece5bb3f',
   );
+  assert.equal(pins.stm32OpenPinData.repo, 'STMicroelectronics/STM32_open_pin_data');
+  assert.equal(pins.stm32OpenPinData.license, 'BSD-3-Clause');
+  assert.match(pins.stm32OpenPinData.commit, /^[0-9a-f]{40}$/i);
 });
 
 test('verify_clean_provenance.mjs: 当前仓库供应链干净且 0 违规', () => {
@@ -248,7 +252,7 @@ test('writeAssetsManifest: 按存在性收录 web-tree-sitter.js 与 LSP/formatt
     fs.writeFileSync(path.join(tcDir, 'web-tree-sitter.js'), 'export const Parser = {};\n', 'utf8');
     fs.writeFileSync(path.join(tcDir, 'tree-sitter.wasm.gz'), gzWasm);
     fs.writeFileSync(path.join(tcDir, 'tree-sitter-c.wasm.gz'), gzWasm);
-    fs.writeFileSync(path.join(tcDir, 'clang-format-cli.wasm.gz'), gzWasm);
+    fs.writeFileSync(path.join(tcDir, 'clang-format.wasm.gz'), gzWasm);
 
     pagesMod.writeAssetsManifest(outDir, outAssetsDir, baseMeta);
     const rootFull = JSON.parse(fs.readFileSync(path.join(outDir, 'assets-manifest.json'), 'utf8'));
@@ -260,7 +264,7 @@ test('writeAssetsManifest: 按存在性收录 web-tree-sitter.js 与 LSP/formatt
       treeSitterCWasmGz: 'assets/toolchain/tree-sitter-c.wasm.gz',
     });
     assert.deepEqual(rootFull.formatter, {
-      clangFormatWasmGz: 'assets/toolchain/clang-format-cli.wasm.gz',
+      clangFormatWasmGz: 'assets/toolchain/clang-format.wasm.gz',
     });
     assert.deepEqual(assetsFull.lsp, {
       webTreeSitterJs: 'toolchain/web-tree-sitter.js',
@@ -268,14 +272,14 @@ test('writeAssetsManifest: 按存在性收录 web-tree-sitter.js 与 LSP/formatt
       treeSitterCWasmGz: 'toolchain/tree-sitter-c.wasm.gz',
     });
     assert.deepEqual(assetsFull.formatter, {
-      clangFormatWasmGz: 'toolchain/clang-format-cli.wasm.gz',
+      clangFormatWasmGz: 'toolchain/clang-format.wasm.gz',
     });
 
     for (const rel of [
       'toolchain/web-tree-sitter.js',
       'toolchain/tree-sitter.wasm.gz',
       'toolchain/tree-sitter-c.wasm.gz',
-      'toolchain/clang-format-cli.wasm.gz',
+      'toolchain/clang-format.wasm.gz',
     ]) {
       assert.match(assetsFull.fileHashes[rel]?.sha256 || '', SHA256_RE, `fileHashes 缺少 ${rel}`);
     }

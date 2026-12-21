@@ -189,6 +189,39 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       gap: 4px;
       margin: 0;
     }
+    .group-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+      margin: 0 0 6px 0;
+    }
+    .probe-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px 8px;
+      margin-bottom: 10px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-panel-border);
+      background: var(--vscode-editorWidget-background, var(--vscode-sideBarSectionHeader-background, transparent));
+    }
+    .probe-bar.busy {
+      border-color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
+    }
+    .probe-bar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .probe-bar-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+    }
     .btn-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -349,35 +382,54 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
   </div>
 
   <div class="section">
+    <div class="group-label">构建与烧录</div>
     <div class="btn-grid">
       <button class="primary" data-action="buildAndFlash">Build &amp; Flash</button>
       <button data-action="build">West Build</button>
       <button data-action="flash">West Flash</button>
-      <button data-action="debug" title="启动 Web GDB 硬件单步断点调试 (F5)">Debug (F5)</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="group-label">调试与实时观测</div>
+    <div class="probe-bar" id="probeBar">
+      <div class="probe-bar-head">
+        <span id="probeHolderText">硬件探针: 空闲</span>
+      </div>
+      <div class="probe-bar-actions">
+        <button class="mini-btn" data-action="selectProbe" title="在多台已连接的 ST-Link / CMSIS-DAP 探针间指定当前目标">切换探针</button>
+        <button class="mini-btn" data-action="releaseUsb" title="停止调试/追踪并彻底释放 ST-Link / CMSIS-DAP 所有跨线程 USB/HID 句柄">释放 USB 探针</button>
+      </div>
+    </div>
+    <div class="btn-grid">
+      <button data-action="debug" title="启动 Web GDB 硬件调试 (F5)；进入 Run &amp; Debug 窗口后可使用 SVD 外设、Live Watch 与 Hex Memory">Debug (F5)</button>
+      <button data-action="openPlotter" title="打开 ARES RTT 示波器与 Stream 终端">RTT Plotter</button>
       <button data-action="openPerfettoTrace" title="打开 Perfetto 实时追踪面板，采集 Cortex-M 线程调度、热点与变量曲线">Perfetto Trace</button>
-      <button data-action="openPlotter">RTT Plotter</button>
-      <button data-action="faultDump">Fault 诊断</button>
-      <button data-action="precommit">Pre-commit</button>
-      <button data-action="createPr">Commit &amp; PR</button>
-      <button data-action="dryRunBuild">构建检视 (Dry-Run)</button>
-      <button data-action="importRepo">导入外部仓库</button>
-      <button data-action="openLocalFolder">打开本地文件夹</button>
+      <button data-action="openCrashInspector" title="可视化解析 Cortex-M HardFault / BusFault 寄存器与调用栈（不自动抢占探针，支持离线 JSON 导入）">Crash Inspector</button>
     </div>
   </div>
 
   <details class="diag-box">
-    <summary>诊断分析与赛场工具</summary>
+    <summary>静态分析与配置（不占探针）</summary>
     <div class="diag-grid">
       <button class="mini-btn" data-action="openBuildAnalyzer" title="查看固件 Flash / SRAM 内存占用、段分布与符号体积剖析">Build Analyzer</button>
-      <button class="mini-btn" data-action="openPinoutInspector" title="查看芯片引脚复用、外设分配与 Devicetree 配置">Pinout &amp; DTS</button>
+      <button class="mini-btn" data-action="openPinoutInspector" title="查看真实物理封装引脚分布（UFBGA176 / LQFP100）与 okay 引脚冲突">Pinout &amp; DTS</button>
       <button class="mini-btn" data-action="openMenuconfig" title="可视化浏览与编辑 Zephyr Kconfig 配置项">Menuconfig</button>
-      <button class="mini-btn" data-action="openHexMemory" title="打开十六进制内存检视器，读取目标 MCU 实时内存">Hex Memory</button>
-      <button class="mini-btn" data-action="openCrashInspector" title="深度解析 Cortex-M HardFault / BusFault 寄存器与调用栈">Crash Inspector</button>
-      <button class="mini-btn" data-action="openTargetConsole" title="打开目标板串口 / RTT 交互控制台">Target Console</button>
-      <button class="mini-btn" data-action="selectProbe" title="在多台已连接的 ST-Link / CMSIS-DAP 探针间指定当前目标">多探针切换</button>
+      <button class="mini-btn" data-action="dryRunBuild" title="预览本次 west build 编译参数与文件清单，不实际执行编译">构建检视 (Dry-Run)</button>
+    </div>
+  </details>
+
+  <details class="diag-box">
+    <summary>工程、协作与赛场工具</summary>
+    <div class="diag-grid">
+      <button class="mini-btn" data-action="precommit" title="运行仓库规范检查（SPDX、换行、尾随空白）">Pre-commit</button>
+      <button class="mini-btn" data-action="createPr" title="一键提交改动并创建 GitHub PR">Commit &amp; PR</button>
+      <button class="mini-btn" data-action="importRepo" title="挂载外部兵种/驱动 GitHub 仓库">导入外部仓库</button>
+      <button class="mini-btn" data-action="openLocalFolder" title="打开本地磁盘文件夹进行开发">打开本地文件夹</button>
       <button class="mini-btn" data-action="exportReproBundle" title="将当前代码修改、配置与诊断上下文打包为可分享的现场复现包">分享现场包</button>
       <button class="mini-btn" data-action="importReproBundle" title="从分享链接或现场包恢复代码、板卡与构建配置">导入现场包</button>
-      <button class="mini-btn" data-action="precacheOfflinePwa" title="预下载工具链、Board SDK 与静态资源以支持赛场断网离线编译烧录">离线 PWA 预缓存</button>
+      <button class="mini-btn" data-action="precacheOfflinePwa" title="预下载工具链、Board SDK 与封装索引以支持赛场断网离线编译烧录">离线 PWA 预缓存</button>
+      <button class="mini-btn" data-action="openTargetConsole" title="独立无波形 RTT 彩色日志控制台（已连 Plotter 时请优先使用 Plotter 内置终端）">Target Console</button>
     </div>
   </details>
 
@@ -415,9 +467,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     </select>
 
     <div class="mini-actions">
-      <button class="mini-btn" data-action="releaseUsb" title="停止调试/追踪并立即关闭所有打开的 WebUSB/WebHID 探针句柄">释放 USB 探针</button>
       <button class="mini-btn" data-action="clearAssetCache" title="清理本地浏览器持久化缓存的 Wasm 工具链、SDK 与 GDB 资源">清理本地工具链缓存</button>
-      <button class="mini-btn full-span" data-action="exportSdkOverridePatch" title="导出针对底层 Board SDK / Zephyr 源码的本地覆写补丁">导出 SDK 覆写补丁</button>
+      <button class="mini-btn" data-action="exportSdkOverridePatch" title="导出针对底层 Board SDK / Zephyr 源码的本地覆写补丁">导出 SDK 覆写补丁</button>
     </div>
   </details>
 
@@ -451,6 +502,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       extraConf: document.getElementById('extraConf'),
       authMode: document.getElementById('authMode'),
       statusBadge: document.getElementById('statusBadge'),
+      probeBar: document.getElementById('probeBar'),
+      probeHolderText: document.getElementById('probeHolderText'),
       probePwaText: document.getElementById('probePwaText'),
       sdkOverrideBadge: document.getElementById('sdkOverrideBadge'),
     };
@@ -555,6 +608,16 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         typeof st.activeProbeLabel === 'string' && st.activeProbeLabel.trim()
           ? st.activeProbeLabel.trim()
           : '自动';
+      const holder =
+        typeof st.probeHolder === 'string' && st.probeHolder.trim()
+          ? st.probeHolder.trim()
+          : '空闲';
+      if (els.probeHolderText) {
+        els.probeHolderText.textContent = '硬件探针 (' + probeLabel + '): ' + holder;
+      }
+      if (els.probeBar) {
+        els.probeBar.classList.toggle('busy', Boolean(st.probeBusy));
+      }
       const pwaStatus = st.offlineReady ? '已就绪' : '在线';
       els.probePwaText.textContent = '探针: ' + probeLabel + ' | 离线 PWA: ' + pwaStatus;
       const overrideCount =
