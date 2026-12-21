@@ -922,6 +922,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   let probeStatusItem: vscode.StatusBarItem | undefined;
   let debugSessionActive = false;
   let tracingSessionActive = false;
+  let flashingSessionActive = false;
+  let consoleRttActive = false;
+  let swdTempSessionActive = false;
   let releaseGeneration = 0;
   let releaseAuxSwdProbesRef: (() => Promise<string[]>) | undefined;
   let hexMemoryPanelRef: MamboHexMemoryPanel | undefined;
@@ -991,17 +994,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   };
 
   const updateProbeStatusBar = (
-    mode: 'idle' | 'flashing' | 'debugging' | 'tracing' | 'released',
-    detail?: string
+    mode: 'idle' | 'flashing' | 'debugging' | 'tracing' | 'rtt' | 'swd' | 'released',
+    detail?: string,
+    runnerOverride?: FlashRunnerId
   ): void => {
+    const activeRunner = runnerOverride ?? state.runner;
     if (mode === 'debugging') {
-      state.probeHolder = `Web GDB 占用中 (${state.runner})`;
+      state.probeHolder = `Web GDB 占用中 (${activeRunner})`;
       state.probeBusy = true;
     } else if (mode === 'tracing') {
-      state.probeHolder = `Perfetto 采集中 (${state.runner})`;
+      state.probeHolder = `Perfetto 采集中 (${activeRunner})`;
       state.probeBusy = true;
     } else if (mode === 'flashing') {
-      state.probeHolder = `正在烧录 (${state.runner})...`;
+      state.probeHolder = `正在烧录 (${activeRunner})...`;
+      state.probeBusy = true;
+    } else if (mode === 'rtt') {
+      state.probeHolder = `RTT 控制台占用 (${activeRunner})`;
+      state.probeBusy = true;
+    } else if (mode === 'swd') {
+      state.probeHolder = `SWD 读取中 (${activeRunner})...`;
       state.probeBusy = true;
     } else if (mode === 'released') {
       state.probeHolder = '已释放';
@@ -1013,18 +1024,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     sidebarRef?.pushState();
     if (!probeStatusItem) return;
     if (mode === 'debugging') {
-      probeStatusItem.text = `$(debug-alt) USB: Web GDB 占用中 (${state.runner})`;
+      probeStatusItem.text = `$(debug-alt) USB: Web GDB 占用中 (${activeRunner})`;
       probeStatusItem.tooltip =
         detail ?? 'Web GDB 正在独占硬件调试探针；点击可停止调试并彻底释放 USB 给其他工具。';
       probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else if (mode === 'tracing') {
-      probeStatusItem.text = `$(pulse) USB: Perfetto 采集中 (${state.runner})`;
+      probeStatusItem.text = `$(pulse) USB: Perfetto 采集中 (${activeRunner})`;
       probeStatusItem.tooltip =
         detail ?? 'Perfetto Trace 正在通过非停核 SWD 采集性能数据；点击可停止采集并彻底释放 USB 探针。';
       probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else if (mode === 'flashing') {
-      probeStatusItem.text = `$(sync~spin) USB: 正在烧录 (${state.runner})...`;
+      probeStatusItem.text = `$(sync~spin) USB: 正在烧录 (${activeRunner})...`;
       probeStatusItem.tooltip = detail ?? '正在通过 WebUSB/WebHID 烧录固件，完成后自动释放接口。';
+      probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else if (mode === 'rtt') {
+      probeStatusItem.text = `$(terminal) USB: RTT 控制台占用 (${activeRunner})`;
+      probeStatusItem.tooltip =
+        detail ?? 'Target Console 正在通过非停核 SWD 轮询 RTT 日志；点击可停止并彻底释放 USB 探针。';
+      probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else if (mode === 'swd') {
+      probeStatusItem.text = `$(sync~spin) USB: SWD 读取中 (${activeRunner})...`;
+      probeStatusItem.tooltip = detail ?? '正在通过非停核 SWD 通道读取目标板状态，完成后自动释放接口。';
       probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else if (mode === 'released') {
       probeStatusItem.text = '$(plug) USB: 探针已释放';
@@ -1038,6 +1058,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       probeStatusItem.backgroundColor = undefined;
     }
   };
+
+  const refreshProbeStatus = (detail?: string): void => {
+    if (flashingSessionActive) {
+      updateProbeStatusBar('flashing', detail);
+    } else if (debugSessionActive) {
+      updateProbeStatusBar('debugging', detail);
+    } else if (tracingSessionActive) {
+      updateProbeStatusBar('tracing', detail);
+    } else if (consoleRttActive) {
+      updateProbeStatusBar('rtt', detail);
+    } else if (swdTempSessionActive) {
+      updateProbeStatusBar('swd', detail);
+    } else {
+      updateProbeStatusBar('idle', detail);
+    }
+  };
+
+  // 全链路烧录生命周期监听（覆盖 Build & Flash / West Flash / 终端 west flash / MCP / Debug 预烧录）
+  arbiter.setFlashLifecycleListener((flashing, runner) => {
+    flashingSessionActive = flashing;
+    if (flashing) {
+      updateProbeStatusBar(
+        'flashing',
+        `正在通过 ${runner} 烧录固件，完成后自动释放接口。`,
+        runner
+      );
+    } else {
+      refreshProbeStatus();
+    }
+  });
 
   if (typeof vscode.window.createStatusBarItem === 'function') {
     probeStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
@@ -1153,6 +1203,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     }
     debugSessionActive = false;
     tracingSessionActive = false;
+    flashingSessionActive = false;
+    consoleRttActive = false;
+    swdTempSessionActive = false;
     svdViewRef?.setDebugSessionActive(false);
     hexMemoryPanelRef?.setDebugSessionActive(false);
     liveWatchViewRef?.pushState();
@@ -1764,11 +1817,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       suspendedPlotter = true;
     }
     const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
-    const transport = await core.openSwdTraceTransport(runner, board, swdSpeedKhz);
+    swdTempSessionActive = true;
+    updateProbeStatusBar('swd', undefined, runner);
+    let transport: SwdTraceTransport | undefined;
     try {
+      transport = await core.openSwdTraceTransport(runner, board, swdSpeedKhz);
       return await fn(transport);
     } finally {
-      await transport.close().catch(() => undefined);
+      await transport?.close().catch(() => undefined);
+      swdTempSessionActive = false;
+      refreshProbeStatus();
       if (suspendedPlotter && startGen === releaseGeneration && plotter?.resumeHardwareProbe) {
         await plotter.resumeHardwareProbe().catch(() => undefined);
       }
@@ -2674,6 +2732,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       consoleRttTransport = null;
       await t.close().catch(() => undefined);
     }
+    if (consoleRttActive) {
+      consoleRttActive = false;
+      refreshProbeStatus();
+    }
     return hadSession;
   };
 
@@ -2726,6 +2788,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           const transport = await core.openSwdTraceTransport(state.runner, state.board, swdSpeedKhz);
           consoleRttTransport = transport;
           consoleRttAddr = rttSym.address >>> 0;
+          consoleRttActive = true;
+          updateProbeStatusBar('rtt', `Target Console 正在通过 ${transport.probeName} 读取 RTT 日志。`, state.runner);
           consoleRttTimer = setInterval(() => {
             if (!consoleRttTransport || consoleRttAddr === null || consoleRttPollInFlight) return;
             consoleRttPollInFlight = true;

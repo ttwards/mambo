@@ -771,6 +771,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
   <title>Mambo Live Watch</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;

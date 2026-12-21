@@ -468,6 +468,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
   <title>Mambo: Crash Inspector</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;
@@ -588,7 +589,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
     }
     .two-col {
       display: grid;
-      grid-template-columns: minmax(360px, 1fr) minmax(360px, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
       gap: 12px;
       align-items: start;
     }
@@ -609,7 +610,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
     }
     .fault-regs-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
       gap: 6px;
       margin-bottom: 9px;
       font-variant-numeric: tabular-nums;
@@ -666,7 +667,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
     }
     .core-regs-grid {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
       gap: 5px;
       font-variant-numeric: tabular-nums;
     }

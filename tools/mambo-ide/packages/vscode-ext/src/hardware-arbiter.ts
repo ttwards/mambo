@@ -130,8 +130,18 @@ export class HardwareArbiter {
   private scopedPowerConfirmedDepth = 0;
   private lastFlashResult: FlashResult | null = null;
   private lastLoadedElfName: string | null = null;
+  private flashLifecycleListener?: (flashing: boolean, runner: FlashRunnerId) => void;
 
   constructor(private readonly getCoreAdapter: () => MamboCoreAdapter | undefined) {}
+
+  /**
+   * 监听物理烧录生命周期（任意入口触发 flashAtomic 都会实时通知状态栏与侧边栏）
+   */
+  setFlashLifecycleListener(
+    listener?: (flashing: boolean, runner: FlashRunnerId) => void
+  ): void {
+    this.flashLifecycleListener = listener;
+  }
 
   /**
    * 仅限已通过前置断电确认模态框的内部联动流程（如 Web GDB Launch 内的调试前烧录）复用，
@@ -373,6 +383,11 @@ export class HardwareArbiter {
     const start = Date.now();
     const plotter = await this.ensurePlotterApi();
     let probeSuspended = false;
+    try {
+      this.flashLifecycleListener?.(true, params.runner);
+    } catch {
+      // 状态通知异常不得中断烧录流程
+    }
 
     try {
       // Step 1: 暂停独立示波器插件的硬件探针
@@ -446,6 +461,11 @@ export class HardwareArbiter {
         } catch {
           // 防止 resume 异常掩盖主流程错误
         }
+      }
+      try {
+        this.flashLifecycleListener?.(false, params.runner);
+      } catch {
+        // 状态通知异常不得掩盖烧录结果
       }
       this.releaseLock();
     }

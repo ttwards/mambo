@@ -504,6 +504,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
   <title>Mambo: Target Console</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;
@@ -776,7 +777,7 @@ export class MamboTargetConsolePanel implements vscode.Disposable {
       <select id="moduleSelect" aria-label="模块过滤">
         <option value="__ALL__">全部模块</option>
       </select>
-      <input id="keywordInput" type="text" placeholder="关键字过滤..." style="width: 170px;" />
+      <input id="keywordInput" type="text" placeholder="关键字过滤..." style="width: min(170px, 40vw);" />
     </div>
     <div class="group">
       <label class="toggle-label"><input id="tsChk" type="checkbox" checked /> 主机时间戳</label>

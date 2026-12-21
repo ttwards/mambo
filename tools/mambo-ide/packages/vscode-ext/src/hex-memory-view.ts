@@ -655,6 +655,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
   <title>Mambo: Hex Memory Inspector</title>
   <style>
     * { box-sizing: border-box; }
+    html { width: 100%; height: 100%; margin: 0; padding: 0; }
     html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
     body {
       margin: 0;
@@ -703,7 +704,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       border-color: var(--vscode-focusBorder, #007acc);
     }
     #addrInput {
-      width: 220px;
+      width: min(220px, 42vw);
       font-family: var(--mambo-mono-font);
     }
     button {
@@ -772,10 +773,13 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
     .workspace {
       flex: 1;
       min-height: 0;
+      overflow: hidden;
       display: grid;
-      grid-template-columns: 1fr 315px;
+      grid-template-columns: minmax(0, 1fr) minmax(240px, 315px);
     }
     .hex-pane {
+      min-width: 0;
+      min-height: 0;
       overflow: auto;
       padding: 10px 14px;
       border-right: 1px solid var(--vscode-panel-border);
@@ -784,6 +788,16 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       line-height: 1.65;
       font-variant-numeric: tabular-nums;
       outline: none;
+    }
+    @media (max-width: 780px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(220px, 1fr) minmax(180px, 42%);
+      }
+      .hex-pane {
+        border-right: none;
+        border-bottom: 1px solid var(--vscode-panel-border);
+      }
     }
     .hex-header, .hex-row {
       display: grid;
@@ -871,6 +885,8 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       opacity: 1;
     }
     .inspector-pane {
+      min-width: 0;
+      min-height: 0;
       overflow-y: auto;
       padding: 10px 12px;
       background: var(--vscode-sideBar-background, var(--vscode-editor-background));
