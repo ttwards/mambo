@@ -30,8 +30,10 @@ python -m pip install -r scripts/urdf/requirements.txt
 | --- | --- | --- |
 | 已绑定电机 | `position`、`axis` | 各为 3 个 float，表示关节零位位置和轴向 |
 | `ares,steerwheel` | `position` | 舵轴平面位置，2 个 float |
+| 偏置舵轮 | `wheel_offset` | 从舵轴到轮心沿滚动方向、左向的偏移 `(a, b)`，单位 m |
 | `ares,chassis` | `offset_x`、`offset_y` | 逆解使用的右向、前向偏移数组，单位为米 |
-| `ares,chassis` | `fk`、`rolling_fk` | 分别接收车体系速度分量和舵轮局部速度分量，均为 3 × (2 × 轮数) |
+| 含偏置轮的底盘 | `offset_geometry` | 每轮一行 `(a, b, tx₀, ty₀, σ)`，含零位滚动方向及舵轴符号 |
+| 全同轴舵轮底盘 | `fk`、`rolling_fk` | 分别接收车体系速度分量和舵轮局部速度分量，均为 3 × (2 × 轮数) |
 
 ```c
 #include <mambo/urdf.h>
@@ -40,7 +42,9 @@ static const float axis[3] = MAMBO_URDF(DT_NODELABEL(motor_wheel2), axis);
 static const float xy[2] = MAMBO_URDF(DT_NODELABEL(steerwheel3), position);
 
 #define BASE DT_NODELABEL(chassis)
+#if MAMBO_URDF_HAS(BASE, fk)
 static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
+#endif
 ```
 
 生成头文件只包含宏。未引用的字段不会在固件中分配数组。启用的设备在构建阶段完成校验，
@@ -71,14 +75,18 @@ static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
 ```
 
 `URDF_WHEEL` 预留两个 `INT32_MIN` 作为占位。缺少模型时构建失败，真实的 `0 0` 仍表示原点。
-启用 URDF 后，部分绑定、未知关节和禁用的依赖都会报错。两种路径都拒绝无法求出偏航角速度的退化舵轮布局。
+启用 URDF 后，部分绑定、未知关节和禁用的依赖都会报错。同轴轮组的轮位全部重合时构建失败。
 
 `ares,chassis` 的 `wheels` 决定轮序。`ares,steerwheel` 依次解析 `steer-motor` 和 `wheel-motor`，
-检查转向轴竖直、轮轴水平、轮心位于舵轴上。走轮关节原点约定为轮心。从根到轮心仅允许这两个
-独立活动关节，可以有固定安装座。每轮的两行平面约束为 `[1, 0, -y]` 和 `[0, 1, x]`。
+检查转向轴竖直、轮轴水平。**走轮关节原点约定为轮心**，不要只在 `visual` 或 `collision` 中偏移网格。
+从根到轮心仅允许这两个独立活动关节，允许中间有固定安装座。两种模型都假设平面纯滚动，不适用于麦轮。
+
+### 同轴舵轮
+
+所有轮心与舵轴的平面距离均不超过 `1e-7 m` 时，直接使用固定矩阵。仅有高度差也属于这种情况。
+每轮的两行平面约束为 `[1, 0, -y]` 和 `[0, 1, x]`。
 生成器以轮位均值为中心求角速度，再将平移速度换回底盘原点。两种配置共用同一个等权伪逆闭式解，
 [测试](../tests/urdf/test_models.py)使用 NumPy 的 `pinv` 独立校验。
-此规则假设纯滚动，暂不支持麦轮与偏置舵轮。
 
 示例根坐标系 `base_link` 的 X 向前、Y 向左、Z 向上。两个矩阵都输出 `[vx, vy, ωz]`。
 
@@ -88,6 +96,26 @@ static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
 
 [底盘驱动](drivers/chassis.md)通过设备实例宏静态绑定两组偏移和 `rolling_fk`。逆解下发的舵角仍约定零位朝前、正向朝右。
 [三舵轮样例](samples/chassis.md)通过 `chassis_get_status()` 读取 CAN2 上六台 DJI 电机的正解结果。另见[四舵轮回归测试](../tests/native_sim/urdf)。
+
+### 偏置舵轮
+
+[混合轮组示例](../tests/native_sim/urdf_offset/robot.urdf)的左前轮在舵轴下经过一个旋转 90° 的固定安装座。
+构建器用零位变换求出轮心与舵轴之差，投影到滚动方向及其左向。该轮得到 `a = 0.04 m`、`b = 0.03 m`。
+不需要新 DTS 属性。只要一轮有偏置，整车就用 `offset_geometry` 替代固定正解矩阵。
+纯 DTS 模式保留同轴假设。两种求解器在编译期选择。
+
+以 +Z 逆时针为正，`J(x, y) = (-y, x)`。舵轴位置为 `p`，滚动单位向量为 `t`，
+轮心偏移为 `d = a t + b Jt`。由零位方向绕 +Z 旋转 `σδ` 得到 `t`，其中 `σ` 是 URDF 舵轴符号，
+`δ` 是经过方向和零偏校正的舵角。偏置舵轮必须提供舵轴输出端的实测转速，驱动将其转成相对底盘的角速度 `r`（rad/s，含 `σ`）。
+
+- **正解**用当帧轮心 `p + d` 和速度 `s t − r Jd` 等权拟合车体速度，`s` 为有符号轮速。
+  通过在线更新均值、离差平方和与叉积求解，无需逐帧做矩阵求逆。
+- **逆解**用目标偏航角速度 `ω` 和当帧舵速得到 `h = ω + r`。给定目标舵轴速度 `u = v + ω Jp`，
+  目标滚动方向满足 `u = q t − h a Jt`，走轮速度为 `q − h b`。
+  两个候选根 `q = ±√(|u|² − (h a)²)` 对应不同轮心，选择更接近当前舵向的解，走轮驱动不再二次翻转。
+- 当 `|h a| > |u|` 时当前舵速下没有精确纯滚动解。驱动取 `q = 0`，选择使横向误差最小的舵向。
+  舵轴目标速度接近零时保持当前舵向，并保留 `−h b` 的走轮补偿。显式静止锁轮仍执行锁轮命令。
+  这是按实测舵速计算的瞬时目标，未模拟舵电机跟踪延迟或轮胎打滑。
 
 ## 构建和扩展
 
@@ -117,5 +145,5 @@ def emit(ctx, node, model):
 
 ```sh
 python -B -m unittest discover -s tests/urdf
-west twister -T tests/native_sim/urdf --platform native_sim/native/64 --inline-logs
+west twister -T tests/native_sim/urdf -T tests/native_sim/urdf_offset --platform native_sim/native/64 --inline-logs
 ```

@@ -66,12 +66,14 @@
 
 返回值指向驱动维护的 `chassis_status_t`。底盘线程会更新它，指针不提供跨周期的原子快照。
 
-整套轮组均为舵轮时，`CHASSIS_INIT` 通过 `CHASSIS_CONFIG_INST`
-将逆解偏移数组和 `rolling_fk` 矩阵放进只读配置。启动时无需计算伪逆。每个使能周期，驱动按 `wheels` 顺序读取
-`wheel_get_speed()`，将有符号轮速与校准舵角换算为根坐标系的速度。约定 X 向前、Y 向左、Z 向上。
+所有舵轮同轴时，`CHASSIS_INIT` 静态绑定逆解偏移和 `rolling_fk`，每个使能周期使用 `wheel_get_speed()` 的有符号轮速和校准舵角。
+存在偏置舵轮时，驱动在下发指令前读取各轮状态，正逆解共用该周期的舵角和舵速。
+两种路径均输出机体速度，X 向前、Y 向左、Z 向上。
 
 - `speedX` 和 `speedY` 为 m/s，`gyro` 为绕 +Z 的角速度（rad/s）。`angle` 不由正解积分。
 - 首次反馈前、任一轮离线或读数无效时，这三个字段为 `NaN`，反馈恢复后自动重算。底盘禁用时停止更新。
+- 偏置模式下，轮子离线、读数无效或偏置轮的舵速非有限值时，本周期向全部走轮下发零速。
+  轮心重合导致偏航不可观测时，速度反馈为 `NaN`，仍允许转舵恢复可观测性。
 - 麦轮等没有舵轮正解模型的设备仍使用 DTS 偏移做逆解，三个速度字段保持为零。
 
 参见[三舵轮样例](../samples/chassis.md)和[坐标约定](../urdf.md)。
@@ -180,8 +182,8 @@ Kconfig：
 3. 按 `max_lin_accel` 进行平移设定值斜坡限制
 4. 直接计算或通过 `pid_calc_in()` 计算偏航速率设定值
 5. 将偏航速率限制到 `max_gyro`
-6. 使用 `cchassis_resolve()` 解析轮子命令
-7. 有正解矩阵时，读取实测轮速与舵角并更新机体速度
+6. 使用 `cchassis_resolve()` 解析轮子命令。含偏置轮的底盘在此步骤先用当前轮心和转舵速度计算实测速度
+7. 全同轴舵轮底盘通过固定矩阵更新机体速度
 
 ### 轮子解析
 
@@ -190,7 +192,7 @@ Kconfig：
 - 根据轮子偏移与底盘陀螺输入计算旋转速度分量
 - 当开启 `track_angle` 时，可选地将平移指令按当前偏航旋转
 - 计算速度幅值与转向角
-- 调用 `wheel_set_speed()`
+- 同轴模式调用 `wheel_set_speed()`。偏置模式由底盘选定物理解后直接下发对应舵角和有符号轮速，详见[偏置舵轮](../urdf.md#偏置舵轮)
 
 在开启 `static_angle` 且平移速度接近 0 时，先尝试 `wheel_set_static()`。若返回错误，则回退到 `wheel_set_speed(..., 0, angle_to_center)`。
 
@@ -228,4 +230,4 @@ Kconfig：
 - 使用 `chassis_set_enabled()` 显式使能/去使能
 - 使用 `chassis_get_status()` 读取三舵轮正解反馈
 
-`tests/native_sim/wheel_chassis` 覆盖命令和逆解，`tests/native_sim/urdf` 覆盖正解及离线恢复。
+`tests/native_sim/wheel_chassis` 覆盖命令和逆解，`tests/native_sim/urdf` 覆盖同轴正解及离线恢复，`tests/native_sim/urdf_offset` 覆盖混合轮组的正逆解与退化情况。
