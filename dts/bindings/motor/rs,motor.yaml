@@ -2,7 +2,7 @@ description: Robstride Motor
 
 compatible: "rs,motor"
 
-include: [base.yaml]
+include: [base.yaml, mambo-urdf-motor.yaml]
 
 properties:
   id:

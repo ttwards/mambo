@@ -83,6 +83,7 @@ static void test_motor_set_status(const struct device *dev, float angle, float r
 
 	data->status.angle = angle;
 	data->status.rpm = rpm;
+	data->status.online = true;
 }
 
 static void test_wheel_reset(const struct device *dev)
@@ -226,12 +227,153 @@ ZTEST(ares_native_sim_wheel_chassis, test_mecanum_projects_speed_and_latches_sta
 	assert_float_close(target->speed, 2.0f);
 	assert_float_close(motor->last_setpoint.rpm, EXPECTED_RPM_1MPS_R01 * 2.0f);
 	assert_float_close(status->speed, RPM2RADPS(60.0f) * 0.1f);
+	test_motor_set_status(MECANUM_MOTOR_DEV, 12.5f, -60.0f);
+	assert_float_close(wheel_get_speed(MECANUM_DEV)->speed, RPM2RADPS(-60.0f) * 0.1f);
 
 	int ret = wheel_set_static(MECANUM_DEV, 45.0f);
 
 	zassert_ok(ret);
 	zassert_equal(motor->last_setpoint.target, MOTOR_TARGET_POSITION);
 	assert_float_close(motor->last_setpoint.angle, 12.5f);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_signed_feedback_and_calibrated_steering)
+{
+	const struct device *wheel = DEVICE_DT_GET(DT_NODELABEL(calibrated));
+	const float rpms[] = {-60.0f, 60.0f, 0.0f};
+
+	test_motor_set_status(STEER_MOTOR_DEV, 20.0f, 0.0f);
+	for (size_t i = 0; i < ARRAY_SIZE(rpms); i++) {
+		test_motor_set_status(STEER_DRIVE_DEV, 0.0f, rpms[i]);
+		const wheel_status_t *status = wheel_get_speed(wheel);
+
+		zassert_not_null(status);
+		assert_float_close(status->angle, 325.0f);
+		assert_float_close(status->speed, RPM2RADPS(-rpms[i]) * 0.1f);
+	}
+
+	test_motor_data(STEER_MOTOR_DEV)->status.online = false;
+	zassert_is_null(wheel_get_speed(wheel));
+	test_motor_set_status(STEER_MOTOR_DEV, 20.0f, 0.0f);
+	test_motor_data(STEER_DRIVE_DEV)->status.online = false;
+	zassert_is_null(wheel_get_speed(wheel));
+}
+
+/* Simulate ideal tracking with the encoder wrapped to [0, 360). */
+static void check_front_feedback(const struct device *wheel, float angle, float speed)
+{
+	float raw = test_motor_data(STEER_MOTOR_DEV)->last_setpoint.angle;
+	float rpm = test_motor_data(STEER_DRIVE_DEV)->last_setpoint.rpm;
+
+	test_motor_set_status(STEER_MOTOR_DEV, fmodf(raw + 360.0f, 360.0f), 0);
+	test_motor_set_status(STEER_DRIVE_DEV, 0, rpm);
+	const wheel_status_t *status = wheel_get_speed(wheel);
+
+	zassert_not_null(status);
+	assert_float_close(status->angle, angle);
+	assert_float_close(status->speed, speed);
+}
+
+static void check_front_directions(const struct device *wheel, float steer_sign, float drive_sign)
+{
+	const float rpm = RADPS_TO_RPM / 0.0555f;
+	struct test_motor_data *steer = test_motor_data(STEER_MOTOR_DEV);
+	struct test_motor_data *drive = test_motor_data(STEER_DRIVE_DEV);
+
+	test_motor_set_status(STEER_MOTOR_DEV, steer_sign > 0 ? 185.0f : 175.0f, 0);
+	wheel_set_speed(wheel, 1, 30);
+	assert_float_close(steer->last_setpoint.angle, steer_sign * 215.0f);
+	assert_float_close(drive->last_setpoint.rpm, drive_sign * rpm);
+	assert_float_close(wheel_get_target(wheel)->speed, 1);
+	assert_float_close(wheel_get_target(wheel)->angle, 215);
+	check_front_feedback(wheel, 30, 1);
+
+	/* A 120 degree change takes the shorter path with reversed drive. */
+	wheel_set_speed(wheel, 1, 150);
+	assert_float_close(steer->last_setpoint.angle, steer_sign * 155.0f);
+	assert_float_close(drive->last_setpoint.rpm, -drive_sign * rpm);
+	check_front_feedback(wheel, 330, -1);
+
+	wheel_set_speed(wheel, -1, -30);
+	assert_float_close(steer->last_setpoint.angle, steer_sign * 155.0f);
+	assert_float_close(drive->last_setpoint.rpm, -drive_sign * rpm);
+	check_front_feedback(wheel, 330, -1);
+
+	zassert_ok(wheel_set_static(wheel, 10));
+	assert_float_close(steer->last_setpoint.angle, steer_sign * 195.0f);
+	assert_float_close(wheel_get_target(wheel)->speed, 0);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_front_no_inversion)
+{
+	check_front_directions(DEVICE_DT_GET(DT_NODELABEL(front_normal)), 1, 1);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_front_inverse_wheel)
+{
+	check_front_directions(DEVICE_DT_GET(DT_NODELABEL(front_drive)), 1, -1);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_front_inverse_steer)
+{
+	check_front_directions(DEVICE_DT_GET(DT_NODELABEL(front_steer)), -1, 1);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_front_inverse_both)
+{
+	check_front_directions(DEVICE_DT_GET(DT_NODELABEL(front_both)), -1, -1);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_continuous_inverted_history)
+{
+	const struct device *wheel = DEVICE_DT_GET(DT_NODELABEL(front_continuous));
+	struct test_motor_data *steer = test_motor_data(STEER_MOTOR_DEV);
+
+	/* The target history stays in the logical frame when crossing zero. */
+	wheel_set_speed(wheel, 1, 150);
+	assert_float_close(steer->last_setpoint.angle, 25);
+	check_front_feedback(wheel, 150, 1);
+	wheel_set_speed(wheel, 1, 210);
+	assert_float_close(steer->last_setpoint.angle, -35);
+	check_front_feedback(wheel, 210, 1);
+	zassert_ok(wheel_set_static(wheel, 270));
+	assert_float_close(steer->last_setpoint.angle, -95);
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_single_turn_reversal_boundaries)
+{
+	const float angles[] = {89, 90, 269, 270, -89, -90, -269, -270};
+	const bool reverse[] = {false, true, true, false, false, true, true, false};
+	struct test_motor_data *drive = test_motor_data(STEER_DRIVE_DEV);
+
+	for (size_t i = 0; i < ARRAY_SIZE(angles); i++) {
+		float expected = reverse[i] ? -180.0f : 0.0f;
+
+		test_motor_set_status(STEER_MOTOR_DEV, angles[i], 0);
+		wheel_set_speed(STEER_DEV, 1.0f, 0);
+		assert_float_close(wheel_get_target(STEER_DEV)->angle, expected);
+		assert_float_close(drive->last_setpoint.rpm,
+				   reverse[i] ? -EXPECTED_RPM_1MPS_R01 : EXPECTED_RPM_1MPS_R01);
+		wheel_set_static(STEER_DEV, 0);
+		assert_float_close(wheel_get_target(STEER_DEV)->angle, expected);
+	}
+}
+
+ZTEST(ares_native_sim_wheel_chassis, test_continuous_steering_ties_and_wrap)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_NODELABEL(continuous));
+	struct test_motor_data *drive = test_motor_data(STEER_DRIVE_DEV);
+
+	wheel_set_speed(dev, 1, 90);
+	assert_float_close(wheel_get_target(dev)->angle, 90);
+	assert_float_close(drive->last_setpoint.rpm, EXPECTED_RPM_1MPS_R01);
+	wheel_set_speed(dev, 1, 0);
+	assert_float_close(wheel_get_target(dev)->angle, 0);
+	wheel_set_speed(dev, 1, 170);
+	assert_float_close(wheel_get_target(dev)->angle, -10);
+	assert_float_close(drive->last_setpoint.rpm, -EXPECTED_RPM_1MPS_R01);
+	wheel_set_static(dev, 5);
+	assert_float_close(wheel_get_target(dev)->angle, 5);
 }
 
 ZTEST(ares_native_sim_wheel_chassis, test_steerwheel_short_path_stop_and_disable)
@@ -251,6 +393,9 @@ ZTEST(ares_native_sim_wheel_chassis, test_steerwheel_short_path_stop_and_disable
 	assert_float_close(target->angle, -180.0f);
 	assert_float_close(steer->last_setpoint.angle, -180.0f);
 	assert_float_close(drive->last_setpoint.rpm, -EXPECTED_RPM_1MPS_R01);
+
+	/* The short-path reversal changes the target only. */
+	assert_float_close(wheel_get_speed(STEER_DEV)->angle, 120.0f);
 
 	wheel_set_speed(STEER_DEV, 0.0f, 30.0f);
 
@@ -277,6 +422,11 @@ ZTEST(ares_native_sim_wheel_chassis, test_chassis_public_commands_and_resolve)
 		CHASSIS_WHEEL3_DEV,
 	};
 
+	const chassis_status_t *status = chassis_get_status(CHASSIS_DEV);
+
+	assert_float_close(status->speedX, 0.0f);
+	assert_float_close(status->speedY, 0.0f);
+	assert_float_close(status->gyro, 0.0f);
 	chassis_set_speed(CHASSIS_DEV, 1.25f, -0.5f);
 	assert_float_close(data->target_status.speedX, 0.5f);
 	assert_float_close(data->target_status.speedY, 1.25f);

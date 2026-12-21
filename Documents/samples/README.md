@@ -9,7 +9,7 @@
 - [imu.md](imu.md)
   IMU 姿态与加速度计标定样例
 - [chassis.md](chassis.md)
-  以 SBUS 控制为入口的底盘样例
+  RoboMaster Board C 三舵轮底盘，使用 SBUS 控制和 URDF 正解反馈
 - [vcan.md](vcan.md)
   双通道 SPI-CAN 桥接样例
 

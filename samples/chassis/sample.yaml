@@ -1,12 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
 sample:
-  name: Chassis Driver Sample
+  name: RoboMaster Board C three-wheel swerve chassis
 tests:
   sample.drivers.chassis:
-    tags: chassis motor
+    tags:
+      - chassis
+      - motor
+      - urdf
+    platform_allow:
+      - robomaster_board_c
     integration_platforms:
-      - native_sim
-    harness: console
-    harness_config:
-      type: one_line
-      regex:
-        - ".*"
+      - robomaster_board_c
+    build_only: true

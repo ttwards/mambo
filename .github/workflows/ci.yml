@@ -66,7 +66,11 @@ jobs:
           pip install \
             -r zephyr/scripts/requirements-base.txt \
             -r zephyr/scripts/requirements-build-test.txt \
+            -r mambo/scripts/urdf/requirements.txt \
             natsort
+
+      - name: 测试 URDF 模型生成
+        run: python -B -m unittest discover -s mambo/tests/urdf
 
       - name: 运行 native_sim 测试
         env:

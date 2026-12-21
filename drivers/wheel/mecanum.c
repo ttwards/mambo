@@ -61,11 +61,6 @@ static inline void mecanum_set_speed(const struct device *dev, float speed, floa
 	mecanum_data_t *data = dev->data;
 	const mecanum_cfg_t *cfg = dev->config;
 
-	float curr_speed = cfg->inverse_wheel ? -motor_get_speed(cfg->wheel_motor)
-					      : motor_get_speed(cfg->wheel_motor);
-	data->status.speed =
-		RPM2RADPS(curr_speed) * cfg->common.wheel_radius * cosf(cfg->free_angle);
-
 	if (cfg->inverse_wheel) {
 		angle = -angle;
 	}
@@ -88,10 +83,6 @@ static inline int mecanum_set_static(const struct device *dev, float angle)
 	data->set_rpm = 0;
 
 	data->target.speed = 0;
-	float curr_speed = cfg->inverse_wheel ? -motor_get_speed(cfg->wheel_motor)
-					      : motor_get_speed(cfg->wheel_motor);
-	data->status.speed =
-		RPM2RADPS(curr_speed) * cfg->common.wheel_radius * cosf(cfg->free_angle);
 
 	if (cfg->inverse_wheel) {
 		angle = -angle;
@@ -109,8 +100,13 @@ static inline wheel_status_t *mecanum_get_speed(const struct device *dev)
 	mecanum_data_t *data = dev->data;
 	const mecanum_cfg_t *cfg = dev->config;
 
-	float curr_speed = cfg->inverse_wheel ? -motor_get_speed(cfg->wheel_motor)
-					      : motor_get_speed(cfg->wheel_motor);
+	motor_status_t drive;
+
+	if (motor_get(cfg->wheel_motor, &drive) || !drive.online) {
+		return NULL;
+	}
+	float curr_speed = cfg->inverse_wheel ? -drive.rpm : drive.rpm;
+
 	data->status.speed =
 		RPM2RADPS(curr_speed) * cfg->common.wheel_radius * cosf(cfg->free_angle);
 

@@ -1,0 +1,47 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<robot name="robomaster_three_swerve">
+  <!-- X forward, Y left, Z up. Positive steering turns clockwise from forward. -->
+  <link name="base_link"/>
+
+  <link name="front_fork"/>
+  <link name="front_wheel"/>
+  <joint name="front_steer" type="continuous">
+    <parent link="base_link"/>
+    <child link="front_fork"/>
+    <origin xyz="0.2973 0 0"/>
+    <axis xyz="0 0 -1"/>
+  </joint>
+  <joint name="front_drive" type="continuous">
+    <parent link="front_fork"/>
+    <child link="front_wheel"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+
+  <link name="rear_right_fork"/>
+  <link name="rear_right_wheel"/>
+  <joint name="rear_right_steer" type="continuous">
+    <parent link="base_link"/>
+    <child link="rear_right_fork"/>
+    <origin xyz="-0.1487 -0.2575 0"/>
+    <axis xyz="0 0 -1"/>
+  </joint>
+  <joint name="rear_right_drive" type="continuous">
+    <parent link="rear_right_fork"/>
+    <child link="rear_right_wheel"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+
+  <link name="rear_left_fork"/>
+  <link name="rear_left_wheel"/>
+  <joint name="rear_left_steer" type="continuous">
+    <parent link="base_link"/>
+    <child link="rear_left_fork"/>
+    <origin xyz="-0.1487 0.2575 0"/>
+    <axis xyz="0 0 -1"/>
+  </joint>
+  <joint name="rear_left_drive" type="continuous">
+    <parent link="rear_left_fork"/>
+    <child link="rear_left_wheel"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+</robot>

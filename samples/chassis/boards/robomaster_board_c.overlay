@@ -1,12 +1,15 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <mambo/dt-bindings/chassis.h>
+
 / {
 	chassis: chassis {
 		compatible = "ares,chassis";
 		status = "okay";
-		wheels = <&steerwheel3  0 2973>,
-				<&steerwheel1 2575 (-1487)>,
-				<&steerwheel2 (-2575) (-1487)>;
+		wheels = URDF_WHEEL(steerwheel3), URDF_WHEEL(steerwheel1),
+			 URDF_WHEEL(steerwheel2);
 		angle-pid = <&chassis_roll_angle_pid>;
-		max_linear_accel = "6.4";
+		max_linear_accel = "6";
 		max_gyro = "20";
 		track_angle;
 	};
@@ -17,7 +20,7 @@
 			status = "okay";
 			steer-motor = <&motor_steer0>;
 			wheel-motor = <&motor_wheel0>;
-			wheel-radius = "5.55";
+			wheel-radius = "0.0555";
 			angle-offset = "100.31";
 		};
 
@@ -27,7 +30,7 @@
 			status = "okay";
 			steer-motor = <&motor_steer1>;
 			wheel-motor = <&motor_wheel1>;
-			wheel-radius = "5.55";
+			wheel-radius = "0.0555";
 			angle-offset = "259.69";
 		};
 
@@ -37,7 +40,7 @@
 			status = "okay";
 			steer-motor = <&motor_steer2>;
 			wheel-motor = <&motor_wheel2>;
-			wheel-radius = "5.55";
+			wheel-radius = "0.0555";
 			angle-offset = "180";
 		};
 	};
@@ -45,6 +48,7 @@
 	rm_motor {
 		motor_wheel0: motor_wheel0{
 			compatible = "dji,motor";
+			urdf-joint = "rear_right_drive";
             is_m3508;
 			id = <1>;
             rx_id = <0x201>;
@@ -57,6 +61,7 @@
 
 		motor_wheel1: motor_wheel1{
 			compatible = "dji,motor";
+			urdf-joint = "rear_left_drive";
             is_m3508;
 			id = <2>;
             rx_id = <0x202>;
@@ -69,6 +74,7 @@
 
 		motor_wheel2: motor_wheel2{
 			compatible = "dji,motor";
+			urdf-joint = "front_drive";
             is_m3508;
 			id = <3>;
             rx_id = <0x203>;
@@ -81,6 +87,7 @@
 
 		motor_steer0: motor_steer0{
 			compatible = "dji,motor";
+			urdf-joint = "rear_right_steer";
 			is_gm6020;
 			minor_arc; // 必须配置此选项使之走劣弧
 			id = <5>;
@@ -94,6 +101,7 @@
 
 		motor_steer1: motor_steer1{
 			compatible = "dji,motor";
+			urdf-joint = "rear_left_steer";
 			is_gm6020;
 			minor_arc; // 必须配置此选项使之走劣弧
 			id = <6>;
@@ -107,6 +115,7 @@
 
 		motor_steer2: motor_steer2{
 			compatible = "dji,motor";
+			urdf-joint = "front_steer";
 			is_gm6020;
 			minor_arc; // 必须配置此选项使之走劣弧
 			id = <7>;

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+
+properties:
+  urdf-joint:
+    type: string
+    description: Name of the actuated joint in the application's expanded URDF.

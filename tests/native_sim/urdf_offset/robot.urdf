@@ -1,0 +1,52 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<robot name="offset_test">
+  <link name="base_link"/>
+  <link name="fl_fork"/>
+  <link name="fl_mount"/>
+  <link name="fl_wheel"/>
+  <joint name="fl_steer" type="continuous">
+    <parent link="base_link"/><child link="fl_fork"/>
+    <origin xyz="0.25 0.2 0"/><axis xyz="0 0 1"/>
+  </joint>
+  <joint name="fl_mount_joint" type="fixed">
+    <parent link="fl_fork"/><child link="fl_mount"/>
+    <origin xyz="-0.03 0 -0.05" rpy="0 0 1.5707963267948966"/>
+  </joint>
+  <joint name="fl_drive" type="continuous">
+    <parent link="fl_mount"/><child link="fl_wheel"/>
+    <origin xyz="0.04 0 0"/><axis xyz="0 1 0"/>
+  </joint>
+
+  <link name="fr_fork"/>
+  <link name="fr_wheel"/>
+  <joint name="fr_steer" type="continuous">
+    <parent link="base_link"/><child link="fr_fork"/>
+    <origin xyz="0.25 -0.2 0"/><axis xyz="0 0 -1"/>
+  </joint>
+  <joint name="fr_drive" type="continuous">
+    <parent link="fr_fork"/><child link="fr_wheel"/>
+    <origin xyz="0 -0.05 0"/><axis xyz="0 1 0"/>
+  </joint>
+
+  <link name="rl_fork"/>
+  <link name="rl_wheel"/>
+  <joint name="rl_steer" type="continuous">
+    <parent link="base_link"/><child link="rl_fork"/>
+    <origin xyz="-0.25 0.2 0"/><axis xyz="0 0 1"/>
+  </joint>
+  <joint name="rl_drive" type="continuous">
+    <parent link="rl_fork"/><child link="rl_wheel"/>
+    <origin xyz="0 0 -0.05"/><axis xyz="0 1 0"/>
+  </joint>
+
+  <link name="rr_fork"/>
+  <link name="rr_wheel"/>
+  <joint name="rr_steer" type="continuous">
+    <parent link="base_link"/><child link="rr_fork"/>
+    <origin xyz="-0.25 -0.2 0"/><axis xyz="0 0 -1"/>
+  </joint>
+  <joint name="rr_drive" type="continuous">
+    <parent link="rr_fork"/><child link="rr_wheel"/>
+    <origin xyz="-0.02 0 0"/><axis xyz="0 1 0"/>
+  </joint>
+</robot>

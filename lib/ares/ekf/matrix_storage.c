@@ -12,7 +12,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/storage/flash_map.h>
-#include <zephyr/fs/zms.h>
+#include <zephyr/kvss/zms.h>
 #include <zephyr/sys/util.h> // For ARRAY_SIZE
 #include <string.h>          // For memcpy
 
@@ -31,9 +31,9 @@ LOG_MODULE_REGISTER(matrix_storage, LOG_LEVEL_INF);
 #define MATRIX_DATA_ID 0x4D415452
 
 // Derive flash parameters from the chosen partition
-#define ZMS_PARTITION_DEVICE FIXED_PARTITION_DEVICE(MATRIX_STORAGE_PARTITION)
-#define ZMS_PARTITION_OFFSET FIXED_PARTITION_OFFSET(MATRIX_STORAGE_PARTITION)
-#define ZMS_PARTITION_SIZE   FIXED_PARTITION_SIZE(MATRIX_STORAGE_PARTITION)
+#define ZMS_PARTITION_DEVICE PARTITION_DEVICE(MATRIX_STORAGE_PARTITION)
+#define ZMS_PARTITION_OFFSET PARTITION_OFFSET(MATRIX_STORAGE_PARTITION)
+#define ZMS_PARTITION_SIZE   PARTITION_SIZE(MATRIX_STORAGE_PARTITION)
 
 // --- ZMS Instance and State ---
 

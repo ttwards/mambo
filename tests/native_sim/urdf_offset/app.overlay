@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include "../urdf/app.overlay"
+#include "../urdf/bound.overlay"
+
+&fr {
+	angle-offset = "15";
+	inverse-steer;
+	inverse-wheel;
+};

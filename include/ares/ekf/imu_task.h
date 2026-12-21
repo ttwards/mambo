@@ -6,7 +6,7 @@
 #include "QuaternionEKF.h"
 #include <zephyr/drivers/pid.h>
 #include <zephyr/drivers/pwm.h>
-#include <zephyr/fs/nvs.h>
+#include <zephyr/kvss/nvs.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/storage/flash_map.h>
 #include <sys/types.h>

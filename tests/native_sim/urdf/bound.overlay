@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <mambo/dt-bindings/chassis.h>
+
+&chassis {
+	wheels = URDF_WHEEL(rr), URDF_WHEEL(fl), URDF_WHEEL(fr), URDF_WHEEL(rl);
+};

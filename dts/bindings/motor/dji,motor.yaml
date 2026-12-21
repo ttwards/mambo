@@ -6,7 +6,7 @@ description: DJI Motor
 
 compatible: "dji,motor"
 
-include: [base.yaml]
+include: [base.yaml, mambo-urdf-motor.yaml]
 
 properties:
   id:

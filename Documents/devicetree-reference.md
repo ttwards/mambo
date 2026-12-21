@@ -4,6 +4,12 @@
 与总线 binding 的通用属性不重复展开。
 ## 电机设备
 
+下列电机 binding 共享可选字符串属性 `urdf-joint`，用于指定 URDF 中的活动关节名。
+适用于 `dji,motor`、`dm,motor`、`gq,motor`、`lk,motor`、`mi,motor`、`rs,motor` 和
+`vesc,motor`。启用 `CONFIG_MAMBO_URDF` 时，已绑定的电机自动导出零位位置与轴向。
+同一舵轮底盘的转向电机和走轮电机需成套绑定。
+详见[编译期机器人模型](urdf.md)。
+
 ### `dji,motor`
 
 文件：`dts/bindings/motor/dji,motor.yaml`
@@ -183,7 +189,7 @@ MIT controller 参数节点。
 
 | 属性 | 类型 | 必需 | 说明 |
 | --- | --- | --- | --- |
-| `wheels` | phandle-array | 是 | 轮组（wheel）节点列表，`specifier` 为 `offset_x`、`offset_y`。 |
+| `wheels` | phandle-array | 是 | 轮组列表。填写向右、向前的偏移量（0.1 mm），或用 [`URDF_WHEEL(label)`](urdf.md) 从 URDF 取得轮位。 |
 | `angle-pid` | phandle | 是 | 底盘角度 PID。 |
 | `speed-limit` | string | 否 | 速度限制。 |
 | `track_angle` | boolean | 否 | 启用角度跟踪。 |
@@ -211,9 +217,9 @@ MIT controller 参数节点。
 | `steer-motor` | phandle | 是 | 转向电机。 |
 | `wheel-motor` | phandle | 是 | 驱动电机。 |
 | `wheel-radius` | string | 是 | 轮半径。 |
-| `angle-offset` | string | 是 | 安装角偏置。 |
-| `inverse-steer` | boolean | 否 | 反向转向输出。 |
-| `inverse-wheel` | boolean | 否 | 反向驱动输出。 |
+| `angle-offset` | string | 是 | 校正舵电机方向后的零位角（度）。 |
+| `inverse-steer` | boolean | 否 | 只反转舵电机的角度指令和反馈。 |
+| `inverse-wheel` | boolean | 否 | 只反转走轮电机的转速指令和反馈。 |
 | `multi_turn` | boolean | 否 | 使用多圈角度。 |
 
 ## 传输与通信

@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#define MOTOR(label, jnt, n) \
+	label: label { \
+		compatible = "dji,motor"; \
+		urdf-joint = jnt; \
+		id = <n>; tx_id = <0x200>; rx_id = <(0x200 + n)>; \
+		can_channel = <&stub>; gear_ratio = "1"; \
+	};
+
+#define WHEEL_CELLS #wheel-cells
+#define WHEEL(label, sm, dm) \
+	label: label { \
+		compatible = "ares,steerwheel"; \
+		WHEEL_CELLS = <2>; \
+		steer-motor = <&sm>; wheel-motor = <&dm>; \
+		wheel-radius = "0.05"; angle-offset = "0"; \
+	};
+
+/ {
+	stub: stub {};
+	test_pid: test_pid {
+		compatible = "pid,single";
+		k_p = "1.0";
+	};
+	MOTOR(sfl, "fl_steer", 1)
+	MOTOR(dfl, "fl_drive", 2)
+	MOTOR(sfr, "fr_steer", 3)
+	MOTOR(dfr, "fr_drive", 4)
+	MOTOR(srl, "rl_steer", 5)
+	MOTOR(drl, "rl_drive", 6)
+	MOTOR(srr, "rr_steer", 7)
+	MOTOR(drr, "rr_drive", 8)
+	WHEEL(fl, sfl, dfl)
+	WHEEL(fr, sfr, dfr)
+	WHEEL(rl, srl, drl)
+	WHEEL(rr, srr, drr)
+
+	chassis: chassis {
+		compatible = "ares,chassis";
+		angle-pid = <&test_pid>;
+		wheels = <&rr 2000 (-2500)>, <&fl (-2000) 2500>,
+			 <&fr 2000 2500>, <&rl (-2000) (-2500)>;
+	};
+};
