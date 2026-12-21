@@ -64,7 +64,17 @@
 
 - `chassis_get_status(dev)`
 
-返回的是设备持有的 `chassis_status_t` 指针。调用方应将其视为瞬时快照，而非持久存储。
+返回值指向驱动维护的 `chassis_status_t`。底盘线程会更新它，指针不提供跨周期的原子快照。
+
+启用 `CONFIG_MAMBO_URDF` 且整套舵轮已绑定时，`CHASSIS_INIT` 通过 `CHASSIS_CONFIG_INST`
+将 `rolling_fk` 矩阵放进只读配置。启动时无需计算伪逆。每个使能周期，驱动按 `wheels` 顺序读取
+`wheel_get_speed()`，将有符号轮速与校准舵角换算为根坐标系的速度。约定 X 向前、Y 向左、Z 向上。
+
+- `speedX` 和 `speedY` 为 m/s，`gyro` 为绕 +Z 的角速度（rad/s）。`angle` 不由正解积分。
+- 首次反馈前、任一轮离线或读数无效时，这三个字段为 `NaN`，反馈恢复后自动重算。底盘禁用时停止更新。
+- 未启用模型或舵轮均未绑定时，三个字段保持为零。逆解继续使用 DTS 的 offset cells。
+
+参见[四舵轮示例](../../samples/urdf/swerve_fk/README.md)和[坐标约定](../urdf.md)。
 
 ### 公共头文件中的辅助例程
 
@@ -169,6 +179,7 @@ Kconfig：
 4. 直接计算或通过 `pid_calc_in()` 计算偏航速率设定值
 5. 将偏航速率限制到 `max_gyro`
 6. 使用 `cchassis_resolve()` 解析轮子命令
+7. 有正解矩阵时，读取实测轮速与舵角并更新机体速度
 
 ### 轮子解析
 
@@ -215,4 +226,4 @@ Kconfig：
 - 使用 `chassis_set_enabled()` 显式使能/去使能
 - 使用 `chassis_set_angle()` 配置偏航目标
 
-当前仓内未提供底盘行为的独立原生测试。验证主要来自示例和硬件运行。
+`tests/native_sim/wheel_chassis` 覆盖命令和逆解，`tests/native_sim/urdf` 覆盖正解及离线恢复。

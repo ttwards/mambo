@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
 #include "zephyr/drivers/pid.h"
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
@@ -32,6 +34,17 @@
 #define GET_WHEEL_Y_OFFSET(node_id, prop, idx)                                                     \
 	(float)((int)DT_PHA_BY_IDX(node_id, prop, idx, offset_y)) / 10000.0f
 
+#ifdef CONFIG_MAMBO_URDF
+#include <mambo/urdf.h>
+
+#define CHASSIS_FK_CONFIG(inst)                                                                    \
+	COND_CODE_1(MAMBO_URDF_HAS(DT_DRV_INST(inst), rolling_fk), \
+		    (.rolling_fk = (const float [3][2 * CHASSIS_WHEEL_COUNT]) \
+			    MAMBO_URDF(DT_DRV_INST(inst), rolling_fk),), ())
+#else
+#define CHASSIS_FK_CONFIG(inst)
+#endif
+
 #define CHASSIS_CONFIG_INST(inst)                                                                  \
 	static const chassis_cfg_t chassis_cfg_##inst = {                                          \
 		.angle_pid = &PID_INS_NAME(DT_PROP(DT_DRV_INST(inst), angle_pid),                  \
@@ -41,7 +54,7 @@
 		.pos_Y_offset = WHEELS_FOREACH(inst, GET_WHEEL_Y_OFFSET),                          \
 		.max_gyro = DT_STRING_UNQUOTED_OR(DT_DRV_INST(inst), max_gyro, 10),                \
 		.max_lin_accel = DT_STRING_UNQUOTED_OR(DT_DRV_INST(inst), max_linear_accel, 10),   \
-	};
+		CHASSIS_FK_CONFIG(inst)};
 
 #define CHASSIS_DEFINE_INST(inst)                                                                  \
 	DEVICE_DT_DEFINE(DT_DRV_INST(inst), cchassis_init, NULL, &chassis_data_##inst,             \

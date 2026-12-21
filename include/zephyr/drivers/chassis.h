@@ -81,6 +81,9 @@ typedef struct {
 typedef struct {
 	struct pid_data *angle_pid;
 	const struct device *wheels[CHASSIS_WHEEL_COUNT];
+#ifdef CONFIG_MAMBO_URDF
+	const float (*rolling_fk)[2 * CHASSIS_WHEEL_COUNT];
+#endif
 	float pos_X_offset[CHASSIS_WHEEL_COUNT];
 	float pos_Y_offset[CHASSIS_WHEEL_COUNT];
 	float max_lin_accel;
@@ -144,6 +147,11 @@ static inline void z_impl_chassis_set_gyro(const struct device *dev, float gyro)
 	}
 }
 
+/**
+ * Read driver-owned status. With URDF swerve FK, speedX/speedY are root-frame
+ * velocities (m/s) and gyro is yaw rate (rad/s). All three are NaN before the
+ * first sample or when a wheel read fails. Without FK they remain zero.
+ */
 __syscall chassis_status_t *chassis_get_status(const struct device *dev);
 static inline chassis_status_t *z_impl_chassis_get_status(const struct device *dev)
 {

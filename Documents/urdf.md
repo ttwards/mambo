@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# 从 URDF 和设备树导出应用常量
+# 从 URDF 和设备树导出设备常量
 
 设备 binding 旁的 `.gen.py` 决定计算模型和导出字段。应用无需 Python 脚本或逐设备注册。
-`<mambo/urdf.h>` 只提供 `MAMBO_URDF(node_id, field)`，由应用声明 C 类型和存储位置。
+驱动或应用可用 `MAMBO_URDF_HAS(node_id, field)` 判断字段是否存在，再用 `MAMBO_URDF(node_id, field)` 取初始化器。
 
 ## 启用
 
@@ -29,7 +29,7 @@ python -m pip install -r scripts/urdf/requirements.txt
 | --- | --- | --- |
 | 已绑定电机 | `position`、`axis` | 各为 3 个 float，表示关节零位位置和轴向 |
 | `ares,steerwheel` | `position` | 舵轴平面位置，2 个 float |
-| `ares,chassis` | `fk` | 3 × (2 × 轮数) 的正解矩阵 |
+| `ares,chassis` | `fk`、`rolling_fk` | 分别接收车体系速度分量和舵轮局部速度分量，均为 3 × (2 × 轮数) |
 
 ```c
 #include <mambo/urdf.h>
@@ -53,12 +53,14 @@ static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
 [NumPy 伪逆](https://numpy.org/doc/stable/reference/generated/numpy.linalg.pinv.html) 计算等权正解。
 此规则假设纯滚动，暂不支持麦轮与偏置舵轮。
 
-示例根坐标系 `base_link` 的 X 向前、Y 向左、Z 向上。将各轮速度按
-`[s₀ cos θ₀, s₀ sin θ₀, …]` 排列，左乘 `fk` 得到 `[vx, vy, ωz]`。
-s 为带符号滚动线速度（m/s），θ 为相对 +X 的实测滚动方向，正偏航为逆时针（rad/s）。
-现有控制驱动仍使用 `wheels` 的两个 offset cell。测试中的零值只适用于未启动驱动的夹具。
-可运行的[四舵轮正解示例](../samples/urdf/swerve_fk/README.md)使用模拟的有符号轮速和舵角，
-演示左右轮轴方向相反时如何还原底盘速度。另见[回归测试](../tests/native_sim/urdf)。
+示例根坐标系 `base_link` 的 X 向前、Y 向左、Z 向上。两个矩阵都输出 `[vx, vy, ωz]`。
+
+- `fk` 直接左乘根坐标系下各轮的 `[vx₀, vy₀, …]`。
+- `rolling_fk` 将零位滚动方向（轮轴 × +Z）和舵轴正方向预先并入 `fk`。输入为各轮的
+  `[s₀ cos δ₀, s₀ sin δ₀, …]`，s 是有符号轮速（m/s），δ 是绕 URDF 舵轴的校准舵角，计算时换为弧度。
+
+[底盘驱动](drivers/chassis.md)通过设备实例宏静态绑定 `rolling_fk`，现有逆解仍使用 `wheels` 的两个 offset cell。
+[四舵轮示例](../samples/urdf/swerve_fk/README.md)只需调用 `chassis_get_status()`。另见[回归测试](../tests/native_sim/urdf)。
 
 ## 构建和扩展
 
@@ -67,11 +69,11 @@ Zephyr 负责合并 DTS、匹配 binding。Mambo 从本次构建的 `edt.pickle`
 匹配到多个共享规则时应提供具体 binding 的规则。设备规则可以定义两个函数。
 
 - `generate(ctx, node)` 返回 Python 模型。通过 `ctx.resolve(other_node)` 获取依赖，结果按节点缓存，
-  循环依赖会报告节点路径。返回 `None` 表示该设备未绑定模型。
+  循环依赖会报告节点路径。返回 `None` 表示该设备未绑定模型。传入 `optional=True` 可将没有生成规则的依赖视为未绑定，禁用设备和模型错误仍会报错。
 - 可选的 `emit(ctx, node, model)` 按需产出 `(字段名, 数值)`。没有 `emit` 的规则只供其他设备依赖。
   字段名须为 C 标识符，同一设备上不可重复。生成器统一将有限标量、向量和矩阵转换为单精度初始化器。
 
-例如 [底盘规则](../dts/bindings/chassis/ares,chassis.gen.py) 通过下列代码声明正解字段。
+例如 [底盘规则](../dts/bindings/chassis/ares,chassis.gen.py) 中的第一条 `yield` 导出车体系正解矩阵。
 
 ```python
 def emit(ctx, node, matrix):

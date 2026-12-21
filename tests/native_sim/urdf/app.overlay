@@ -14,11 +14,15 @@
 		compatible = "ares,steerwheel"; \
 		WHEEL_CELLS = <2>; \
 		steer-motor = <&sm>; wheel-motor = <&dm>; \
-		wheel-radius = "5"; angle-offset = "0"; \
+		wheel-radius = "0.05"; angle-offset = "0"; \
 	};
 
 / {
 	stub: stub {};
+	test_pid: test_pid {
+		compatible = "pid,single";
+		k_p = "1.0";
+	};
 	MOTOR(sfl, "fl_steer", 1)
 	MOTOR(dfl, "fl_drive", 2)
 	MOTOR(sfr, "fr_steer", 3)
@@ -34,7 +38,8 @@
 
 	chassis: chassis {
 		compatible = "ares,chassis";
-		angle-pid = <&stub>;
-		wheels = <&rr 0 0>, <&fl 0 0>, <&fr 0 0>, <&rl 0 0>;
+		angle-pid = <&test_pid>;
+		wheels = <&rr 2000 (-2500)>, <&fl (-2000) 2500>,
+			 <&fr 2000 2500>, <&rl (-2000) (-2500)>;
 	};
 };
