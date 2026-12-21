@@ -577,7 +577,7 @@ function normalizeManifest(raw: RawManifest, board: SupportedBoardId): PipelineB
 export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
   private readonly assetsBaseUrl: string;
   private readonly fs: MamboFsProvider;
-  private readonly objectCaches = new Map<SdkVariant, ObjectCache>();
+  private readonly objectCaches = new Map<SdkCacheKey, ObjectCache>();
   private readonly codegenByVariant = new Map<SdkVariant, PyodideConfigScheduler>();
   private wasmModulePromise?: Promise<WebAssembly.Module>;
   private clangResPromise?: Promise<{ resourceDir: string; files: Record<string, string> }>;
@@ -603,13 +603,14 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     this.fs = options.fs;
   }
 
-  private getObjectCache(variant: SdkVariant): ObjectCache {
-    let cache = this.objectCaches.get(variant);
+  // SDK prewarm keys contain only source paths. Never share those objects
+  // across boards, including concurrent SDK downloads in separate tabs.
+  private getObjectCache(board: SupportedBoardId, variant: SdkVariant): ObjectCache {
+    const key: SdkCacheKey = `${board}:${variant}`;
+    let cache = this.objectCaches.get(key);
     if (!cache) {
-      cache = new ObjectCache(
-        variant === 'tracing' ? { dbName: 'mambo-ide-object-cache-tracing' } : undefined
-      );
-      this.objectCaches.set(variant, cache);
+      cache = new ObjectCache({ dbName: 'mambo-ide-object-cache-' + key });
+      this.objectCaches.set(key, cache);
     }
     return cache;
   }
@@ -1226,7 +1227,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
           // Tier-3: prewarmed .o bundle (支持 MOB1 与 MSDK 容器，按 variant 独立导入避免互相污染)
           report('加载预热对象包 prewarmed-objs.bin.gz...');
-          const objectCache = this.getObjectCache(variant);
+          const objectCache = this.getObjectCache(board, variant);
           let prewarmedObjectCount = rawManifest.tiers?.prewarmedObjs?.objectCount ?? 0;
           let prewarmRawBytes: Uint8Array | undefined;
           try {
@@ -1622,7 +1623,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       ]);
 
       // 按 SDK 变体使用隔离的 ObjectCache 与 Codegen，防止 standard / tracing 构建产物互相污染
-      const objectCache = this.getObjectCache(sdkBundle.variant);
+      const objectCache = this.getObjectCache(options.board, sdkBundle.variant);
       const codegen = this.getCodegen(sdkBundle.variant);
 
       // 若跨会话或手动清理导致 IndexedDB 缺失预热基线，幂等重导 prewarmed-objs
@@ -1808,6 +1809,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
   async flashFirmware(options: {
     board: SupportedBoardId;
+    expectedSerial?: string;
     runner: FlashRunnerId;
     binBytes?: Uint8Array;
     elfBytes?: Uint8Array;
@@ -1885,6 +1887,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       const release = this.trackProbeCloser(() => dap.close());
       try {
         await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
+          expectedSerial: options.expectedSerial,
           swdSpeedKhz: explicitSpeedKhz,
           verify,
           reset,
@@ -1919,6 +1922,9 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
+    if (options.expectedSerial && options.expectedSerial !== driver.serialNumber) {
+      throw new Error('ST-Link 序列号发生变化，已取消烧录');
+    }
     const release = this.trackProbeCloser(() => driver.close());
     try {
       await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
@@ -2548,6 +2554,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
       return {
         probeName: dap.probeName,
+        serialNumber: dap.serialNumber,
         readMemory: (addr: number, length: number) =>
           enqueue(async () => {
             assertOpen();
@@ -2595,6 +2602,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
     return {
       probeName: driver.probeName,
+      serialNumber: driver.serialNumber,
       readMemory: (addr: number, length: number) =>
         enqueue(async () => {
           assertOpen();

@@ -76,7 +76,7 @@ tools/mambo-ide/
 │   │   │   ├── build-analyzer.ts # ELF32 / zephyr.map / .su 静态与运行时栈风险及增量体积分析引擎
 │   │   │   ├── dts-pinout-analyzer.ts # 递归下降 DTS 解析、物理引脚/DMA 分配反推与冲突检测引擎
 │   │   │   ├── kconfig-dts-browser.ts # 浏览器端 Kconfig Menuconfig 目录解析、prj.conf 无损写回与 Pyodide/确定性热重生成
-│   │   │   ├── live-watch.ts    # 1..20 Hz 非停核 SWD Live Watch 聚类块读与 Level 2 对齐写引擎
+│   │   │   ├── live-watch.ts    # 1..200 Hz / Max 非停核 SWD Live Watch 聚类块读与 Level 2 对齐写引擎
 │   │   │   ├── hex-memory.ts    # 4B 对齐分页内存查看、逐字节 Diff 解码与 FLASH_OPTCR/GPIOA 硬写保护引擎
 │   │   │   ├── crash-inspector.ts # Cortex-M4/M7 SCB 故障寄存器解码、异常栈帧还原与 Thumb BL/BLX Backtrace 引擎
 │   │   │   ├── target-console.ts # ANSI SGR 彩色日志解析、Zephyr Logging 过滤、5000 行环形缓冲与非停核 RTT 收发
@@ -113,7 +113,7 @@ tools/mambo-ide/
 │   │   │   ├── west-terminal.ts # Mambo West Pseudoterminal (完整 west 命令含 analyze/pinout/menuconfig/console/probe/repro/format/override)
 │   │   │   ├── hardware-arbiter.ts # 全局互斥锁 + Level 0/1/2 安全门禁
 │   │   │   ├── c-symbol-indexer.ts # 7 大标准 C LSP Provider、条件编译感知与 WASI .clang-format 文档格式化接入
-│   │   │   ├── live-watch-view.ts # mambo.liveWatch 侧边栏非停核实时变量监视表 (1..20 Hz + 趋势线 + Level 2 写门禁)
+│   │   │   ├── live-watch-view.ts # mambo.liveWatch 侧边栏非停核实时变量监视表 (1..200 Hz / Max + 趋势线 + Level 2 写门禁)
 │   │   │   ├── hex-memory-view.ts # 原生 Hex Memory 十六进制实时内存视图 (预设/符号跳转/多类型解码/危险区写保护)
 │   │   │   ├── build-analyzer-view.ts # 原生 Build Analyzer 视图 (Squarified Treemap + Δ 增量对比 + Top 符号与栈风险)
 │   │   │   ├── pinout-dts-view.ts # 原生 Pinout & DTS 视图 (外设卡片、物理引脚/DMA 冲突检测与源码跳转)

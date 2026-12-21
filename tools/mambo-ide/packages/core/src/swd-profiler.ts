@@ -27,6 +27,7 @@ export const MAMBO_TRACE_MAGIC = 0x4d425452;
 export type TraceCaptureMode = 'swd-kernel' | 'mambo-ring' | 'sysview-rtt';
 
 export interface SwdTraceTransport {
+  readonly serialNumber?: string;
   readonly probeName: string;
   readMemory(addr: number, length: number): Promise<Uint8Array>;
   readMem32(addr: number): Promise<number>;

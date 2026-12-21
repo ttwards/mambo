@@ -310,6 +310,7 @@ export class HardwareArbiter {
    */
   async flashAtomic(params: {
     board: SupportedBoardId;
+    expectedSerial?: string;
     runner: FlashRunnerId;
     binBytes?: Uint8Array;
     elfBytes?: Uint8Array;
@@ -399,6 +400,7 @@ export class HardwareArbiter {
       }
 
       const flashRes = await core.flashFirmware({
+        ...(params.expectedSerial ? { expectedSerial: params.expectedSerial } : {}),
         board: params.board,
         runner: params.runner,
         binBytes: params.binBytes,

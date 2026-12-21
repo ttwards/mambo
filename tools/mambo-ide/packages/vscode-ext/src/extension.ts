@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { benchApp, benchTargets, benchmark } from './motor-bench';
 import * as vscode from 'vscode';
 import {
+  BOARD_SPECS,
+  isAddressInSram,
   LiveWatchEngine,
   ProbeRegistry,
   TargetConsoleBuffer,
@@ -786,6 +789,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         break;
       case 'flash':
         await terminal.runCommand(buildFlashCommand(), true);
+        break;
+      case 'motorBench':
+        await runMotorBench();
         break;
       case 'buildAndFlash': {
         const buildRes = await terminal.runCommand(buildWestCommand(), true);
@@ -1775,6 +1781,107 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     }
   };
 
+  let benchBusy = false;
+  const runMotorBench = async () => {
+    if (benchBusy) return;
+    benchBusy = true;
+    const report = ['# Mambo 台架测试', new Date().toISOString()];
+    try {
+      const choice = await vscode.window.showQuickPick([
+        { label: '仅编译双板固件（不连接硬件）', targets: benchTargets, mode: 'build' },
+        { label: '双板只读复测（已烧录同版固件）', targets: benchTargets, mode: 'read' },
+        { label: '双板烧录联测 · DM-MC02 / CMSIS-DAP + C 板 / ST-Link', targets: benchTargets, mode: 'flash' },
+        ...benchTargets.map(t => ({ label: '单板烧录联测 · ' + t.board + ' / ' + t.runner, targets: [t], mode: 'flash' })),
+      ], { title: '台架自动化测试 · 烧录会覆盖原固件，台架样例不发电机控制帧' });
+      if (!choice) return;
+      const core = getCoreAdapter();
+      if (!core?.buildFirmware) throw new Error('缺少 Web 编译器');
+      const files = fs.getAllTextFiles();
+      const speed = state.swdSpeedKhz || undefined;
+      const checkIdle = async () => {
+        if (debugFactory.getActiveAdapter()?.isActive() || arbiter.isLocked() || await isPlotterHardwareConnected()) {
+          throw new Error('请先停止调试、烧录及 Plotter 硬件连接');
+        }
+      };
+      await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: '台架自动化测试', cancellable: true,
+      }, async (progress, token) => {
+        const checkCancel = () => {
+          if (token.isCancellationRequested) throw new Error('已取消，已完成的烧录保留');
+        };
+        const jobs = [];
+        for (const target of choice.targets) {
+          checkCancel();
+          const { board, runner } = target;
+          progress.report({ message: '编译 ' + board });
+          const image = await core.buildFirmware!({ board, app: benchApp, pristine: false }, files);
+          if (!image.success || !image.elfBytes || !image.binBytes || image.board !== board) {
+            throw new Error(board + ' 编译失败 ' + image.stdout.slice(-5000));
+          }
+          const symbol = parseElf32(image.elfBytes).symbols.find(s => s.name === 'mambo_bench_v1');
+          if (!symbol || symbol.size !== 60 || symbol.address % 64 ||
+              !isAddressInSram(symbol.address, 60, BOARD_SPECS[board].validSramRegions)) {
+            throw new Error(board + ' 缺少有效的台架 SRAM 快照区');
+          }
+          report.push(board + ' 编译通过，' + image.binBytes.length + ' B');
+          if (choice.mode === 'build') continue;
+          await checkIdle();
+          checkCancel();
+          const devices = (await core.listConnectedProbes?.() ?? []).filter(d => d.kind === runner);
+          const selected = probeRegistry.getActiveProbe(runner)?.serialNumber;
+          if (!devices.length || (devices.length > 1 && !selected)) {
+            throw new Error('请在切换探针中授权并锁定唯一的 ' + runner);
+          }
+          const serial = await withTemporarySwdTransport(runner, board, async probe => {
+            if (!probe.serialNumber) throw new Error(runner + ' 未提供序列号');
+            if (selected && selected !== probe.serialNumber) throw new Error(runner + ' 与所选探针不符');
+            const spec = BOARD_SPECS[board];
+            const chip = await probe.readMem32(spec.dbgmcuIdcodeAddr);
+            if ((chip & 4095) !== spec.expectedDevId) throw new Error(board + ' 芯片不匹配');
+            return probe.serialNumber;
+          });
+          jobs.push({ board, runner, serial, address: symbol.address, binBytes: image.binBytes, elfBytes: image.elfBytes });
+        }
+        if (choice.mode === 'build') return;
+        checkCancel();
+        if (choice.mode === 'flash') {
+          const names = jobs.map(j => j.board + ' / ' + j.runner + ' SN ' + j.serial).join('，');
+          const gate = await arbiter.enforceHardwareWriteGate('覆盖台架固件并复位 ' + names, 'user');
+          if (!gate.allowed) throw new Error(gate.reason || '未确认烧录');
+          for (const job of jobs) {
+            checkCancel();
+            await checkIdle();
+            checkCancel();
+            progress.report({ message: '烧录并校验 ' + job.board });
+            const result = await arbiter.flashAtomic({
+              board: job.board, runner: job.runner, expectedSerial: job.serial, swdSpeedKhz: speed,
+              binBytes: job.binBytes, elfBytes: job.elfBytes, verify: true, reset: true,
+              initiator: 'user', powerDisconnectedConfirmed: true,
+            });
+            if (!result.success || !result.verified || !result.resetIssued) throw new Error(result.message);
+            report.push(job.board + ' 烧录、回读及复位完成');
+          }
+        }
+        for (const job of jobs) {
+          checkCancel();
+          await checkIdle();
+          progress.report({ message: '测量 ' + job.runner });
+          report.push('## ' + job.board + ' / ' + job.runner + ' · SWD ' + (speed ? speed + ' kHz' : 'Auto'));
+          report.push(await withTemporarySwdTransport(job.runner, job.board, async probe => {
+            if (probe.serialNumber !== job.serial) throw new Error('探针序列号发生变化');
+            return benchmark(probe, job.address, job.board, () => token.isCancellationRequested);
+          }));
+        }
+      });
+    } catch (error) {
+      report.push('测试中止 ' + String(error));
+    } finally {
+      benchBusy = false;
+    }
+    const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content: report.join('\n\n') });
+    await vscode.window.showTextDocument(doc);
+  };
+
   // ==================== 4.9 PR #6：7 大原生视图面板总装接入 ====================
 
   // ---- 4.9.1 Live Watch Debug 视图 (`mambo.liveWatch`) + LiveWatchEngine（严格复用活动 Web GDB 会话） ----
@@ -1793,11 +1900,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       type: UiLiveWatchValueType;
     }>
   ): void => {
+    const existingById = new Map(liveWatchEngine.listEntries().map(e => [e.id, e]));
     const keepIds = new Set<string>();
     for (const entry of entries) {
       if (entry.address === undefined || !Number.isFinite(entry.address)) continue;
       keepIds.add(entry.id);
-      const existing = liveWatchEngine.listEntries().find((e) => e.id === entry.id);
+      const existing = existingById.get(entry.id);
       if (existing) {
         if (existing.address !== (entry.address >>> 0) || existing.type !== entry.type) {
           liveWatchEngine.updateEntry(entry.id, {
@@ -1861,8 +1969,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         .filter((s) => s.type === 'object' || s.section.includes('ram') || s.section.includes('bss') || s.section.includes('data') || s.address >= 0x10000000)
         .slice(0, 400);
     },
-    pollValues: async (entries) => {
-      syncUiEntriesToLiveWatchEngine(entries);
+    openPlot: async () => {
+      const api = await arbiter.ensurePlotterApi();
+      if (!api?.openWorkbench || !api.ingestExternalStream) throw new Error('Plotter 接口不可用');
+      if ((await api.getStatus?.())?.connected) throw new Error('请先断开 Plotter 的其他数据源');
+      await api.openWorkbench({ viewColumn: 'beside', autoConnectRtt: false });
+      const encoder = new TextEncoder();
+      return (values) => api.ingestExternalStream!(encoder.encode(values.join(',') + '\n'), performance.now());
+    },
+    pollValues: async (entries, all) => {
+      syncUiEntriesToLiveWatchEngine(all);
       if (liveWatchEngine.listEntries().length === 0) {
         return {
           values: entries.map((e) => ({
@@ -1873,36 +1989,42 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           timestamp: Date.now(),
         };
       }
-      try {
-        const gdbTransport = createActiveGdbMemoryTransport();
-        if (!gdbTransport) {
-          throw new Error('Live Watch 为 Debug 模式专用视图：请先按 F5 启动 Web GDB 调试会话，面板将自动复用调试探针，不再单独抢占 ST-Link / CMSIS-DAP。');
-        }
-        const samples = await liveWatchEngine.sampleOnce(gdbTransport);
-        const byId = new Map(samples.map((s) => [s.id, s]));
-        return {
-          values: entries.map((e) => {
-            const s = byId.get(e.id);
-            if (!s) {
-              return { id: e.id, error: '未解析地址' };
-            }
-            return {
-              id: s.id,
-              address: s.address,
-              value: s.value,
-              formattedValue: s.formatted,
-              numericValue: typeof s.value === 'boolean' ? (s.value ? 1 : 0) : Number(s.value),
-              rawHex: s.rawHex,
-            };
-          }),
-          probeName: gdbTransport.probeName,
-          timestamp: Date.now(),
-        };
-      } catch (err) {
-        liveWatchView.stopPolling();
-        await releaseLiveWatchTransport();
-        throw err;
+      const gdbTransport = createActiveGdbMemoryTransport();
+      if (!gdbTransport) {
+        throw new Error('Live Watch 为 Debug 模式专用视图：请先按 F5 启动 Web GDB 调试会话，面板将自动复用调试探针，不再单独抢占 ST-Link / CMSIS-DAP。');
       }
+      let blocks = 0;
+      const read = gdbTransport.readMemory;
+      gdbTransport.readMemory = (address, length) => {
+        blocks++;
+        return read(address, length);
+      };
+      const samples = await liveWatchEngine.sampleOnce(gdbTransport, {
+        entryIds: new Set(entries.map(e => e.id)),
+        // Avoid filling multiple HID reports with holes.
+        maxGapBytes: state.runner === 'cmsis-dap' ? 4 : undefined,
+        maxClusterBytes: state.runner === 'cmsis-dap' ? 60 : undefined,
+      });
+      const byId = new Map(samples.map((s) => [s.id, s]));
+      return {
+        values: entries.map((e) => {
+          const s = byId.get(e.id);
+          if (!s) {
+            return { id: e.id, error: '未解析地址' };
+          }
+          return {
+            id: s.id,
+            address: s.address,
+            value: s.value,
+            formattedValue: s.formatted,
+            numericValue: typeof s.value === 'boolean' ? (s.value ? 1 : 0) : Number(s.value),
+            rawHex: s.rawHex,
+          };
+        }),
+        blocks,
+        probeName: gdbTransport.probeName,
+        timestamp: Date.now(),
+      };
     },
     writeValue: async (req) => {
       const gate = await arbiter.enforceHardwareWriteGate(

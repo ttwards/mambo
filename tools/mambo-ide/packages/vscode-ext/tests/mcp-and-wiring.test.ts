@@ -626,7 +626,7 @@ test('2. package.json 声明的全部 38 个命令与 3 个视图均在 extensio
 
 // ==================== 测试 3：sidebar-view.ts 全部 SIDEBAR_ACTIONS 均被处理 ====================
 
-test('3. sidebar-view.ts 全部 25 个 SIDEBAR_ACTIONS 均在 extension.ts 的 runAction() 中完整处理', () => {
+test('3. sidebar-view.ts 全部 26 个 SIDEBAR_ACTIONS 均在 extension.ts 的 runAction() 中完整处理', () => {
   const harness = createVscodeHarness();
   const sidebarMod = loadBundledModule<typeof import('../src/sidebar-view.ts')>(
     'packages/vscode-ext/src/sidebar-view.ts',
@@ -634,7 +634,7 @@ test('3. sidebar-view.ts 全部 25 个 SIDEBAR_ACTIONS 均在 extension.ts 的 r
   );
   const src = fs.readFileSync(extensionSourcePath, 'utf8');
 
-  assert.equal(sidebarMod.SIDEBAR_ACTIONS.length, 25, 'SIDEBAR_ACTIONS 应为 14 legacy + 11 extra = 25 项');
+  assert.equal(sidebarMod.SIDEBAR_ACTIONS.length, 26, 'SIDEBAR_ACTIONS 应为 14 legacy + 12 extra = 26 项');
   for (const action of sidebarMod.SIDEBAR_ACTIONS) {
     const re = new RegExp(`case\\s+['"]${action}['"]\\s*:`);
     assert.ok(re.test(src), `extension.ts 的 runAction() 缺少对 SidebarAction "${action}" 的处理分支`);
