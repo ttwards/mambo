@@ -38,6 +38,8 @@ export const EXTRA_SIDEBAR_ACTIONS = [
   'importReproBundle',
   'precacheOfflinePwa',
   'exportSdkOverridePatch',
+  'githubAuth',
+  'createAppRepo',
 ] as const;
 
 export const SIDEBAR_ACTIONS = [
@@ -466,6 +468,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
   <details class="diag-box">
     <summary>工程、协作与赛场工具</summary>
     <div class="diag-grid">
+      <button class="mini-btn" id="githubAuthBtn" data-action="githubAuth" title="登录 GitHub（桌面端支持原生 OAuth，网页端一键打开预填权限的 PAT 创建页并加密存入本地 SecretStorage）">GitHub 登录 (PAT)</button>
+      <button class="mini-btn" data-action="createAppRepo" title="一键生成标准 Mambo App（带 SPDX 与 west.yml）并可选自动在 GitHub 新建对应独立仓库">新建 App / 创仓</button>
       <button class="mini-btn" data-action="precommit" title="运行仓库规范检查（SPDX、换行、尾随空白）">Pre-commit</button>
       <button class="mini-btn" data-action="createPr" title="一键提交改动并创建 GitHub PR">Commit &amp; PR</button>
       <button class="mini-btn" data-action="importRepo" title="挂载外部兵种/驱动 GitHub 仓库">导入外部仓库</button>
@@ -550,6 +554,7 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       probeHolderText: document.getElementById('probeHolderText'),
       probePwaText: document.getElementById('probePwaText'),
       sdkOverrideBadge: document.getElementById('sdkOverrideBadge'),
+      githubAuthBtn: document.getElementById('githubAuthBtn'),
     };
 
     function syncOptAllDisabled() {
@@ -684,6 +689,20 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       } else {
         els.sdkOverrideBadge.textContent = '';
         els.sdkOverrideBadge.hidden = true;
+      }
+      if (els.githubAuthBtn) {
+        const ghLogin = typeof st.githubLogin === 'string' ? st.githubLogin.trim() : '';
+        if (ghLogin) {
+          const srcHint = st.githubAuthSource === 'vscode-oauth' ? 'VS Code 账号' : '本地 PAT';
+          els.githubAuthBtn.textContent = '@' + ghLogin;
+          els.githubAuthBtn.title = '已登录 @' + ghLogin + '（' + srcHint + '）；点击校验权限、更换 Token 或退出登录';
+        } else if (st.githubAuthSource === 'pat') {
+          els.githubAuthBtn.textContent = 'GitHub: 已登录';
+          els.githubAuthBtn.title = '已在本地 SecretStorage 保存 GitHub PAT；点击校验账号或退出登录';
+        } else {
+          els.githubAuthBtn.textContent = 'GitHub 登录 (PAT)';
+          els.githubAuthBtn.title = '登录 GitHub（桌面端支持原生 OAuth，网页端一键打开预填权限的 PAT 创建页并加密存入本地 SecretStorage）';
+        }
       }
     });
 

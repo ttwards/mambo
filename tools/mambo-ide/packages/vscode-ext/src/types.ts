@@ -355,4 +355,6 @@ export interface SidebarBuildState {
   probeBusy?: boolean;
   offlineReady?: boolean;
   sdkOverrideCount?: number;
+  githubLogin?: string;
+  githubAuthSource?: 'pat' | 'vscode-oauth';
 }

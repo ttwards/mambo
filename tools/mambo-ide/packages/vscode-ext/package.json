@@ -56,7 +56,9 @@
     "onCommand:mambo.selectProbe",
     "onCommand:mambo.exportReproBundle",
     "onCommand:mambo.importReproBundle",
-    "onCommand:mambo.precacheOfflinePwa"
+    "onCommand:mambo.precacheOfflinePwa",
+    "onCommand:mambo.githubAuth",
+    "onCommand:mambo.createAppRepo"
   ],
   "contributes": {
     "viewsContainers": {
@@ -440,6 +442,16 @@
         "command": "mambo.precacheOfflinePwa",
         "title": "Mambo: 预缓存纯离线赛场模式 (PWA)",
         "icon": "$(cloud-offline)"
+      },
+      {
+        "command": "mambo.githubAuth",
+        "title": "Mambo: GitHub 登录与令牌管理",
+        "icon": "$(key)"
+      },
+      {
+        "command": "mambo.createAppRepo",
+        "title": "Mambo: 一键新建 App 并自动创建 GitHub 仓库",
+        "icon": "$(repo-create)"
       }
     ],
     "menus": {
