@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Publish Mambo Web Board SDK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_tracing_sdks:
+        description: 'Also build -tracing Board SDK variants with CONFIG_SEGGER_SYSTEMVIEW=y'
+        type: boolean
+        default: true
+  push:
+    branches: [master]
+    paths:
+      - 'west.yml'
+      - 'boards/**'
+      - 'drivers/**'
+      - 'dts/**'
+      - 'include/ares/trace/**'
+      - '.github/workflows/publish-web-sdk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mambo-web-board-sdk
+  cancel-in-progress: false
+
+jobs:
+  export-board-sdk:
+    uses: CaptainKAZ/hajimi/.github/workflows/export-board-sdk.yml@main
+    with:
+      build_tracing_sdks: ${{ inputs.build_tracing_sdks != false }}
+    permissions:
+      contents: write
