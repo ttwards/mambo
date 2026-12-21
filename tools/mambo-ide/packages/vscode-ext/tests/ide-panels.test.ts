@@ -271,7 +271,7 @@ test('1. Live Watch: CSP/XSS 安全、轮询频率、ELF 选符号、Sparkline �
   harness.reset();
 
   const writeCalls: Array<Record<string, unknown>> = [];
-  const pollStates: Array<{ running: boolean; rateHz: number }> = [];
+  const pollStates: Array<{ running: boolean; rateHz: number | "max" }> = [];
 
   const provider = new liveWatchMod.MamboLiveWatchViewProvider({
     getProbeName: () => 'ST-Link V3 (SWD)',
@@ -989,4 +989,49 @@ test('8. Debug 视图归位与零自动抢占回归: Hex Memory 打开不碰硬�
   assert.equal(conflicts.length, 1, 'disabled 的 TIM1 不得与 PA9 冲突，只有启用态 PH10 应报冲突');
   assert.equal(conflicts[0].pin, 'PH10');
   assert.equal(conflicts[0].packagePosition, 'L13');
+});
+
+test('Live Watch 200 Hz / Max serialize reads and reject stale completions', async () => {
+  let active = 0, peak = 0, count = 0;
+  const frames: number[][] = [];
+  const p = new liveWatchMod.MamboLiveWatchViewProvider({
+    initialEntries: [{ expression: 'rpm', address: 0x20000000 }, { expression: 'temp', address: 0x20000004 }],
+    openPlot: async () => values => frames.push(values),
+    pollValues: async entries => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 3));
+      active--;
+      count++;
+      return { values: entries.map(e => ({ id: e.id, value: count })), blocks: 1 };
+    },
+  });
+  const view = createMockWebviewView();
+  p.resolveWebviewView(view as never);
+  assert.match(view.webview.html, /200 Hz/);
+  await p.handleWebviewMessage({ type: 'speed', id: 'w2' });
+  await p.handleWebviewMessage({ type: 'plot' });
+  p.setSampleRate(200);
+  p.startPolling();
+  await p.handleWebviewMessage({ type: 'setRate', rateHz: 'max' });
+  assert.equal(p.getSampleRateHz(), 'max');
+  await new Promise(resolve => setTimeout(resolve, 115));
+  p.stopPolling();
+  const size = frames.length;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(frames.length, size);
+  assert.ok(size > 3 && frames.every(f => f.length === 1));
+  assert.ok(p.getEntries()[1].history.length < size);
+  assert.equal(peak, 1);
+  p.dispose();
+});
+
+test('Live Watch ring wraps chronologically and preserves spikes', async () => {
+  const { WatchCapture } = await import('../src/live-watch-capture.ts');
+  const capture = new WatchCapture();
+  for (let i = 0; i < 5000; i++) capture.append(i, i === 4900 ? 99 : 0);
+  const rows = [...capture.points()];
+  assert.equal(rows.length, 4096);
+  assert.deepEqual(rows[0], [904, 0]);
+  assert.ok(capture.trend().includes(99));
+  assert.ok(capture.trend().length <= 64);
 });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { WatchCapture } from './live-watch-capture.ts';
 import * as vscode from 'vscode';
 
 export type LiveWatchValueType =
@@ -12,7 +13,7 @@ export type LiveWatchValueType =
   | 'bool'
   | 'hex32';
 
-export type LiveWatchSampleRateHz = 1 | 5 | 10 | 20;
+export type LiveWatchSampleRateHz = 1 | 5 | 10 | 20 | 50 | 100 | 200 | 'max';
 
 export interface LiveWatchSymbolCandidate {
   name: string;
@@ -52,6 +53,7 @@ export interface LiveWatchPollResult {
   values: LiveWatchSampleItem[];
   probeName?: string;
   timestamp?: number;
+  blocks?: number;
 }
 
 export interface LiveWatchWriteRequest {
@@ -84,7 +86,8 @@ export interface LiveWatchViewDeps {
     | undefined
   >;
   listElfSymbols?: () => Promise<LiveWatchSymbolCandidate[]>;
-  pollValues?: (entries: readonly LiveWatchEntry[]) => Promise<LiveWatchPollResult>;
+  openPlot?: () => Promise<(values: number[]) => void>;
+  pollValues?: (entries: readonly LiveWatchEntry[], all: readonly LiveWatchEntry[]) => Promise<LiveWatchPollResult>;
   writeValue?: (req: LiveWatchWriteRequest) => Promise<LiveWatchWriteResult>;
   getProbeName?: () => string;
   onPollingStateChange?: (running: boolean, rateHz: LiveWatchSampleRateHz) => void;
@@ -109,7 +112,7 @@ const VALID_TYPES = new Set<LiveWatchValueType>([
   'hex32',
 ]);
 
-const VALID_RATES = new Set<LiveWatchSampleRateHz>([1, 5, 10, 20]);
+const VALID_RATES = new Set<LiveWatchSampleRateHz>([1, 5, 10, 20, 50, 100, 200, 'max']);
 const MAX_SPARKLINE_POINTS = 32;
 
 function makeNonce(): string {
@@ -180,7 +183,7 @@ export function inferWatchTypeFromName(expression: string, size?: number): LiveW
 
 /**
  * 左侧边栏 Live Watch 实时监视视图 (`mambo.liveWatch`)。
- * 支持非停核 SWD 实时轮询（1/5/10/20 Hz）、微型 Sparkline 趋势图与受 Level 2 确认保护的变量写入。
+ * 支持非停核 SWD 实时轮询（1–200 Hz / Max）、微型 Sparkline 趋势图与受 Level 2 确认保护的变量写入。
  */
 export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   static readonly viewType = 'mambo.liveWatch';
@@ -190,7 +193,15 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
   private nextId = 1;
   private polling = false;
   private rateHz: LiveWatchSampleRateHz = 10;
-  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private pollTimer?: ReturnType<typeof setTimeout>;
+  private generation = 0;
+  private writing = false;
+  private lastUi = 0;
+  private lastSlow = -Infinity;
+  private readonly slow = new Set<string>();
+  private readonly captures = new Map<string, WatchCapture>();
+  private plot?: (values: number[]) => void;
+  private stats = '';
   private pollInFlight = false;
   private probeName = '未连接探针';
   private statusMessage = '';
@@ -302,9 +313,6 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
     this.setStatus('ok', `已添加监视：${finalExpr}`);
     this.pushState();
 
-    if (this.polling) {
-      void this.pollOnce();
-    }
     return entry;
   }
 
@@ -312,6 +320,8 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
     const idx = this.entries.findIndex((e) => e.id === id);
     if (idx < 0) return false;
     this.entries.splice(idx, 1);
+    this.captures.delete(id);
+    this.slow.delete(id);
     if (this.entries.length === 0 && this.polling) {
       this.stopPolling();
     } else {
@@ -321,6 +331,8 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
   }
 
   clearEntries(): void {
+    this.captures.clear();
+    this.slow.clear();
     this.entries.length = 0;
     this.stopPolling();
     this.setStatus('info', '已清空监视列表');
@@ -331,6 +343,8 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
     if (!VALID_TYPES.has(nextType)) return false;
     const entry = this.entries.find((e) => e.id === id);
     if (!entry) return false;
+    this.captures.delete(id);
+    entry.history = [];
     entry.type = nextType;
     if (entry.value !== undefined) {
       entry.formattedValue = formatLiveWatchValue(entry.value, nextType);
@@ -342,6 +356,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
   setSampleRate(rateHz: LiveWatchSampleRateHz): void {
     if (!VALID_RATES.has(rateHz)) return;
     this.rateHz = rateHz;
+    this.stats = '';
     if (this.polling) {
       this.restartPollTimer();
       this.deps.onPollingStateChange?.(true, this.rateHz);
@@ -351,17 +366,18 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
 
   startPolling(): void {
     if (this.polling) return;
+    if (!this.entries.length || this.writing) return;
     this.polling = true;
-    this.setStatus('ok', `已启动非停核轮询 (${this.rateHz} Hz)`);
+    this.setStatus('ok', '已启动非停核轮询');
     this.restartPollTimer();
     this.deps.onPollingStateChange?.(true, this.rateHz);
     this.pushState();
-    void this.pollOnce();
   }
 
   stopPolling(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+    this.generation++;
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
     if (!this.polling) return;
@@ -371,15 +387,24 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
     this.pushState();
   }
 
-  async pollOnce(): Promise<void> {
-    if (!this.deps.pollValues || this.entries.length === 0 || this.pollInFlight) return;
+  async pollOnce(): Promise<number | undefined> {
+    if (!this.deps.pollValues || !this.entries.length || this.pollInFlight || this.writing) return;
+    const generation = this.generation;
+    const now = performance.now();
+    const full = now - this.lastSlow >= 50 || (this.rateHz !== 'max' && this.rateHz <= 20);
+    const entries = this.entries.filter(e => full || !this.slow.has(e.id));
+    if (!entries.length) return;
+    if (full) this.lastSlow = now;
     this.pollInFlight = true;
     try {
-      const result = await this.deps.pollValues(this.entries);
+      const result = await this.deps.pollValues(entries, this.entries);
+      if (generation !== this.generation) return;
       this.applyPollResult(result);
+      return result.blocks ?? 0;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setStatus('error', `轮询读取异常：${msg}`);
+      if (generation !== this.generation) return;
+      this.stopPolling();
+      this.setStatus('error', '轮询读取异常：' + String(err));
       this.pushState();
     } finally {
       this.pollInFlight = false;
@@ -393,6 +418,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
     const ts = result.timestamp ?? Date.now();
     this.lastPollAt = ts;
 
+    const frame: number[] = [];
     const byId = new Map<string, LiveWatchSampleItem>();
     for (const item of result.values) {
       byId.set(item.id, item);
@@ -433,6 +459,10 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
                 : 0
               : undefined;
       if (numeric !== undefined) {
+        const capture = this.captures.get(entry.id) ?? new WatchCapture();
+        capture.append(ts, numeric);
+        this.captures.set(entry.id, capture);
+        if (!this.slow.has(entry.id)) frame.push(numeric);
         entry.history.push(numeric);
         if (entry.history.length > MAX_SPARKLINE_POINTS) {
           entry.history.splice(0, entry.history.length - MAX_SPARKLINE_POINTS);
@@ -440,7 +470,23 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       }
     }
 
-    this.pushState();
+    if (frame.length && frame.length === this.entries.length - this.slow.size) this.plot?.(frame);
+    if (!this.polling || performance.now() - this.lastUi >= 50) this.pushState();
+  }
+
+  private async exportCsv(): Promise<void> {
+    const rows = ['timestamp_ms,id,expression,type,value'];
+    for (const entry of this.entries) {
+      const capture = this.captures.get(entry.id);
+      if (!capture) continue;
+      const name = entry.expression.replace(/^[=+@\t\r-]/, "'$&").replace(/"/g, '""');
+      for (const [ts, value] of capture.points()) {
+        rows.push([ts, entry.id, '"' + name + '"', entry.type, value].join(','));
+      }
+    }
+    if (rows.length === 1) throw new Error('没有可导出的样本');
+    const uri = await vscode.window.showSaveDialog({ filters: { CSV: ['csv'] } });
+    if (uri) await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(rows.join('\r\n')));
   }
 
   async pickElfSymbol(): Promise<LiveWatchEntry | undefined> {
@@ -488,9 +534,6 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
     this.entries.push(entry);
     this.setStatus('ok', `已从 ELF 添加符号：${sym.name}`);
     this.pushState();
-    if (this.polling) {
-      void this.pollOnce();
-    }
     return entry;
   }
 
@@ -509,6 +552,9 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       return res;
     }
 
+    if (this.writing) return { ok: false, message: '写入中' };
+    this.stopPolling();
+    this.writing = true;
     try {
       const res = await this.deps.writeValue({
         id: entry.id,
@@ -543,12 +589,35 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       this.setStatus('error', `写入异常：${msg}`);
       this.pushState();
       return { ok: false, message: msg };
+    } finally {
+      this.writing = false;
     }
   }
 
   async handleWebviewMessage(msg: Record<string, unknown>): Promise<void> {
     const type = typeof msg.type === 'string' ? msg.type : '';
     switch (type) {
+      case 'speed': {
+        const id = String(msg.id);
+        if (!this.entries.some(e => e.id === id)) return;
+        if (this.slow.has(id)) this.slow.delete(id);
+        else this.slow.add(id);
+        this.pushState();
+        return;
+      }
+      case 'plot':
+      case 'csv':
+        try {
+          if (type === 'csv') await this.exportCsv();
+          else {
+            this.plot = this.plot ? undefined : await this.deps.openPlot?.();
+            this.setStatus('info', this.plot ? '已转发高速通道，请在 Plotter 选择 Default' : '未转发');
+          }
+        } catch (err) {
+          this.setStatus('error', String(err));
+        }
+        this.pushState();
+        return;
       case 'ready':
         this.pushState();
         return;
@@ -560,7 +629,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
         }
         return;
       case 'setRate': {
-        const hz = Number(msg.rateHz) as LiveWatchSampleRateHz;
+        const hz = msg.rateHz === 'max' ? 'max' : Number(msg.rateHz) as LiveWatchSampleRateHz;
         this.setSampleRate(hz);
         return;
       }
@@ -601,6 +670,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
 
   pushState(): void {
     if (!this.view) return;
+    this.lastUi = performance.now();
     if (this.deps.getProbeName) {
       const liveProbe = this.deps.getProbeName();
       if (liveProbe) this.probeName = liveProbe;
@@ -609,6 +679,8 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       type: 'state',
       state: {
         polling: this.polling,
+        stats: this.stats,
+        plotting: !!this.plot,
         rateHz: this.rateHz,
         probeName: this.probeName,
         lastPollAt: this.lastPollAt,
@@ -622,7 +694,8 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
           type: e.type,
           formattedValue: e.formattedValue,
           rawHex: e.rawHex,
-          history: e.history,
+          slow: this.slow.has(e.id),
+          history: this.captures.get(e.id)?.trend() ?? e.history,
           changed: e.changed,
           error: e.error,
         })),
@@ -639,13 +712,45 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
   }
 
   private restartPollTimer(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-    }
-    const intervalMs = Math.max(50, Math.round(1000 / this.rateHz));
-    this.pollTimer = setInterval(() => {
-      void this.pollOnce();
-    }, intervalMs);
+    if (this.pollTimer !== undefined) clearTimeout(this.pollTimer);
+    const generation = ++this.generation;
+    const interval = this.rateHz === 'max' ? 0 : 1000 / this.rateHz;
+    this.lastSlow = -Infinity;
+    this.stats = '';
+    let since = performance.now();
+    let deadline = since;
+    let count = 0;
+    let duration = 0;
+    let lastYield = since;
+    const tick = async () => {
+      const start = performance.now();
+      const blocks = await this.pollOnce();
+      if (!this.polling || generation !== this.generation) return;
+      const now = performance.now();
+      if (blocks !== undefined) {
+        count++;
+        duration += now - start;
+        if (now - since >= 1000) {
+          const hz = 1000 * count / (now - since);
+          const deficit = Math.max(0, 100 - hz * interval / 10);
+          this.stats = hz.toFixed(1) + ' Hz · ' + (duration / count).toFixed(2) + ' ms · ' +
+            blocks + ' 块' + (interval ? ' · 欠采 ' + deficit.toFixed(1) + '%' : '');
+          count = duration = 0;
+          since = now;
+        }
+      }
+      // Compensate timer jitter, never queue missed periods or overlap reads.
+      const idle = !this.entries.some(e => e.address !== undefined && !this.slow.has(e.id));
+      deadline = Math.max(now, deadline + (idle ? Math.max(50, interval) : interval));
+      const delay = deadline - now;
+      if (blocks === undefined || delay > 0 || now - lastYield >= 50) {
+        lastYield = now;
+        this.pollTimer = setTimeout(tick, blocks === undefined ? 5 : delay);
+      } else {
+        void tick();
+      }
+    };
+    void tick();
   }
 
   private setStatus(level: 'info' | 'ok' | 'warn' | 'error', message: string): void {
@@ -774,6 +879,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       100% { box-shadow: 0 0 0 0 rgba(78, 201, 176, 0); }
     }
     .rate-pills {
+      flex-wrap: wrap;
       display: inline-flex;
       border: 1px solid var(--vscode-panel-border);
       border-radius: 3px;
@@ -951,6 +1057,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       color: var(--vscode-foreground);
     }
     .statusbar {
+      flex-wrap: wrap;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -964,6 +1071,7 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
       font-variant-numeric: tabular-nums;
     }
     .status-pill {
+      max-width: 100%;
       display: inline-flex;
       align-items: center;
       gap: 5px;
@@ -985,6 +1093,14 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
         <button class="rate-pill" data-rate="5">5 Hz</button>
         <button class="rate-pill active" data-rate="10">10 Hz</button>
         <button class="rate-pill" data-rate="20">20 Hz</button>
+        <button class="rate-pill" data-rate="50">50 Hz</button>
+        <button class="rate-pill" data-rate="100">100 Hz</button>
+        <button class="rate-pill" data-rate="200">200 Hz</button>
+        <button class="rate-pill" data-rate="max">Max</button>
+      </div>
+      <div class="row">
+        <button id="plot" title="高速变量按表格顺序转发至 Plotter 的 Default 协议">Plotter</button>
+        <button id="csv">导出 CSV</button>
       </div>
       <button id="clearBtn" title="清空所有监视项">清空</button>
     </div>
@@ -1067,13 +1183,16 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
         els.exprInput.value = '';
       }
 
+      for (const type of ['plot', 'csv']) {
+        document.getElementById(type).onclick = () => vscode.postMessage({ type });
+      }
       els.togglePollBtn.addEventListener('click', () => {
         vscode.postMessage({ type: 'togglePolling' });
       });
 
       els.ratePills.querySelectorAll('.rate-pill').forEach((btn) => {
         btn.addEventListener('click', () => {
-          vscode.postMessage({ type: 'setRate', rateHz: Number(btn.dataset.rate) });
+          vscode.postMessage({ type: 'setRate', rateHz: btn.dataset.rate });
         });
       });
 
@@ -1157,10 +1276,11 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
         latestState = st;
         els.togglePollBtn.className = st.polling ? 'running' : 'primary';
         els.pollDot.className = st.polling ? 'pulse-dot active' : 'pulse-dot';
+        document.getElementById('plot').textContent = st.plotting ? '停止转发' : 'Plotter';
         els.pollBtnLabel.textContent = st.polling ? '停止轮询' : '启动轮询';
 
         els.ratePills.querySelectorAll('.rate-pill').forEach((btn) => {
-          btn.classList.toggle('active', Number(btn.dataset.rate) === st.rateHz);
+          btn.classList.toggle('active', btn.dataset.rate === String(st.rateHz));
         });
 
         if (st.statusMessage) {
@@ -1172,13 +1292,15 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
         }
 
         els.rateStatus.textContent =
-          '采样频率: ' + st.rateHz + ' Hz · ' + (st.polling ? '非停核采集中' : '已暂停');
+          (st.rateHz === 'max' ? 'Max' : st.rateHz + ' Hz') + ' · ' + (st.stats || (st.polling ? '采集中' : '已暂停'));
+        els.rateStatus.title = els.rateStatus.textContent;
         els.probeStatus.textContent = '探针: ' + (st.probeName || '未连接探针');
 
         const entries = Array.isArray(st.entries) ? st.entries : [];
         els.watchTable.style.display = entries.length > 0 ? 'table' : 'none';
         els.emptyState.style.display = entries.length > 0 ? 'none' : 'block';
 
+        if (editingId && entries.some(e => e.id === editingId) && els.watchBody.querySelector('input')) return;
         els.watchBody.textContent = '';
         for (const item of entries) {
           const tr = document.createElement('tr');
@@ -1232,6 +1354,11 @@ export class MamboLiveWatchViewProvider implements vscode.WebviewViewProvider, v
           // 4. Sparkline 趋势线
           const tdSpark = document.createElement('td');
           tdSpark.appendChild(createSparklineSvg(item.history));
+          const speed = document.createElement('button');
+          speed.textContent = item.slow ? '慢' : '快';
+          speed.title = '快：跟随采样率并转发到 Plotter，慢：最高 20 Hz';
+          speed.onclick = () => vscode.postMessage({ type: 'speed', id: item.id });
+          tdSpark.appendChild(speed);
           tr.appendChild(tdSpark);
 
           // 5. 操作（编辑写入 / 删除）

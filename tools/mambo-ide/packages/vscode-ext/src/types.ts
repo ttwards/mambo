@@ -121,6 +121,8 @@ export interface TargetFaultSnapshot {
 }
 
 export interface SerialPlotterExtensionApi {
+  openWorkbench?(opts: { viewColumn: 'beside'; autoConnectRtt: boolean }): Promise<void>;
+  ingestExternalStream?(chunk: Uint8Array, timestampMs: number): void;
   suspendHardwareProbe(): Promise<void>;
   resumeHardwareProbe(): Promise<void>;
   loadElf(elfBytes: Uint8Array, fileName?: string): Promise<void>;
