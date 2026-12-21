@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ttwards/mambo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ttwards/mambo/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI"></a>
-  <a href="https://ttwards.github.io/Mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
+  <a href="https://ttwards.github.io/mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
   <a href="https://opensource.org/license/mit/"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/ttwards/mambo/stargazers"><img src="https://img.shields.io/github/stars/ttwards/mambo?style=for-the-badge&logo=github&label=Stars" alt="Stars"></a>
   <a href="https://github.com/ttwards/mambo/forks"><img src="https://img.shields.io/github/forks/ttwards/mambo?style=for-the-badge&logo=github&label=Forks" alt="Forks"></a>
@@ -33,7 +33,7 @@ Mambo 是一个面向机器人下位机开发的 Zephyr RTOS 模块。项目通�
 
 ### 方式一：零安装浏览器端 Web IDE（快速上手）
 
-直接打开 **[Mambo Web IDE](https://captainkaz.github.io/mambo/)**（合入主仓后对应 `https://ttwards.github.io/Mambo/`），无需在本地安装 Zephyr SDK、`west` 或交叉编译工具链，即可在浏览器中完成代码编辑、Wasm 增量编译（支持 `robomaster_board_c`、`robomaster_board_a`、`dm_mc02`）、WebUSB/WebHID 烧录与 ARES Plotter 实时波形/FFT 调试。
+直接打开 **[Mambo Web IDE](https://ttwards.github.io/mambo/)**，无需在本地安装 Zephyr SDK、`west` 或交叉编译工具链，即可在浏览器中完成代码编辑、Wasm 增量编译（支持 `robomaster_board_c`、`robomaster_board_a`、`dm_mc02`）、WebUSB/WebHID 烧录与 ARES Plotter 实时波形/FFT 调试。
 
 <p align="center">
   <img src="assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE 实机工作台截图">
@@ -141,7 +141,7 @@ west build -b robomaster_board_c samples/vcan/vcan_host_demo
 pre-commit run --all-files
 ```
 
-VS Code 示例配置位于 `VSC_sample_configs/`（含推荐扩展 `extensions.json`），零安装浏览器端环境见 [Mambo Web IDE](https://ttwards.github.io/Mambo/) 与 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。贡献流程和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+VS Code 示例配置位于 `VSC_sample_configs/`（含推荐扩展 `extensions.json`），零安装浏览器端环境见 [Mambo Web IDE](https://ttwards.github.io/mambo/) 与 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。贡献流程和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## Codex Skill
 

@@ -27,7 +27,7 @@ flowchart LR
 ### 1.1 打开工作台与浏览器要求
 
 1. 使用桌面端 **Chrome** 或 **Edge**（推荐 Chromium 137+，完整支持 WebUSB、WebHID、File System Access 与 Web GDB 所需 JSPI）。
-2. 直接访问 **[Mambo Web IDE](https://captainkaz.github.io/mambo/)**（合入主仓后对应 `https://ttwards.github.io/Mambo/`）。站点采用无 COI 首屏直开架构，无需反复刷新即可进入标准 VS Code Web 工作台。
+2. 直接访问 **[Mambo Web IDE](https://ttwards.github.io/mambo/)**。站点采用无 COI 首屏直开架构，无需反复刷新即可进入标准 VS Code Web 工作台。
 
 <p align="center">
   <img src="../../assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE 开箱工作台总览实拍">
@@ -129,7 +129,7 @@ west build -b robomaster_board_c apps/my_first_motor
    ```
    也可以直接把带深链参数的网址发给队友，点开即自动挂载对应仓库与板卡：
    ```text
-   https://captainkaz.github.io/mambo/?repo=<owner>/<robot-repo>&ref=main&board=robomaster_board_c
+   https://ttwards.github.io/mambo/?repo=<owner>/<robot-repo>&ref=main&board=robomaster_board_c
    ```
 3. 导入的仓库会自动挂载到 `/apps/<robot-repo>/`，并保留底层 Mambo 与 Zephyr 源码树供随时跳转查阅。执行 `west status` 可按仓库分组查看每个仓的改动；后续提 PR 时会自动路由回对应的兵种仓库。
 4. 如果你的独立仓带有 `west.yml` 声明了外部驱动模块，还可以运行 `west update` 拉取依赖并自动核对与预编译 SDK 的版本差异。

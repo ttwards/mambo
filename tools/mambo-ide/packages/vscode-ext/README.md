@@ -12,4 +12,4 @@ Universal VS Code extension (`ttwards.mambo-vscode`) for Mambo Zephyr robotics d
 
 ## Documentation
 
-See [Documents/platform/web-ide.md](https://github.com/ttwards/mambo/blob/master/Documents/platform/web-ide.md) and the online Web IDE at [https://captainkaz.github.io/mambo/](https://captainkaz.github.io/mambo/).
+See [Documents/platform/web-ide.md](https://github.com/ttwards/mambo/blob/master/Documents/platform/web-ide.md) and the online Web IDE at [https://ttwards.github.io/mambo/](https://ttwards.github.io/mambo/).

@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ttwards/mambo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ttwards/mambo/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI"></a>
-  <a href="https://ttwards.github.io/Mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
+  <a href="https://ttwards.github.io/mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
   <a href="https://opensource.org/license/mit/"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/ttwards/mambo/stargazers"><img src="https://img.shields.io/github/stars/ttwards/mambo?style=for-the-badge&logo=github&label=Stars" alt="Stars"></a>
   <a href="https://github.com/ttwards/mambo/forks"><img src="https://img.shields.io/github/forks/ttwards/mambo?style=for-the-badge&logo=github&label=Forks" alt="Forks"></a>
@@ -33,7 +33,7 @@ See `structure.png` for an overview and `example.dts` for an example robot descr
 
 ### Option 1: Zero-Install Browser Web IDE (Quick Start)
 
-Open **[Mambo Web IDE](https://captainkaz.github.io/mambo/)** (maps to `https://ttwards.github.io/Mambo/` once merged upstream) directly in your browser—no local Zephyr SDK, `west`, or cross-compiler installation required—for editing, Wasm incremental builds (`robomaster_board_c`, `robomaster_board_a`, `dm_mc02`), WebUSB/WebHID flashing, and ARES Plotter real-time waveform/FFT debugging.
+Open **[Mambo Web IDE](https://ttwards.github.io/mambo/)** directly in your browser—no local Zephyr SDK, `west`, or cross-compiler installation required—for editing, Wasm incremental builds (`robomaster_board_c`, `robomaster_board_a`, `dm_mc02`), WebUSB/WebHID flashing, and ARES Plotter real-time waveform/FFT debugging.
 
 <p align="center">
   <img src="assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE Live Workbench Screenshot">
@@ -139,7 +139,7 @@ Run checks manually:
 pre-commit run --all-files
 ```
 
-VS Code example settings are available in `VSC_sample_configs/` (including recommended extensions in `extensions.json`). For the zero-install browser environment, see [Mambo Web IDE](https://ttwards.github.io/Mambo/) and [Documents/platform/web-ide.md](Documents/platform/web-ide.md). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+VS Code example settings are available in `VSC_sample_configs/` (including recommended extensions in `extensions.json`). For the zero-install browser environment, see [Mambo Web IDE](https://ttwards.github.io/mambo/) and [Documents/platform/web-ide.md](Documents/platform/web-ide.md). See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## Codex Skill
 
