@@ -1,6 +1,6 @@
 # Mambo Web IDE & MCP 工具参考
 
-本参考面向希望协同操作 [Mambo Web IDE](https://ttwards.github.io/mambo/) 或本地 VS Code `ttwards.mambo-vscode` 扩展的 AI Agent。所有工具名、参数与安全门禁等级均严格对齐 `tools/mambo-ide/packages/vscode-ext/src/agent-bridge.ts` 与 `tools/mambo-ide/packages/cli/src/tool-catalog.ts`。
+本参考面向希望协同操作 [Mambo Web IDE](https://captainkaz.github.io/hajimi/) 或本地 VS Code `ttwards.mambo-vscode` 扩展的 AI Agent。所有工具名、参数与安全门禁等级均严格对齐 `tools/mambo-ide/packages/vscode-ext/src/agent-bridge.ts` 与 `tools/mambo-ide/packages/cli/src/tool-catalog.ts`。
 
 ## 1. 三端接入方式
 

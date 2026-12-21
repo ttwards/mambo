@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ttwards/mambo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ttwards/mambo/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI"></a>
-  <a href="https://ttwards.github.io/mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
+  <a href="https://captainkaz.github.io/hajimi/"><img src="https://img.shields.io/badge/HAJIMI_Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="HAJIMI Web IDE"></a>
   <a href="https://opensource.org/license/mit/"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/ttwards/mambo/stargazers"><img src="https://img.shields.io/github/stars/ttwards/mambo?style=for-the-badge&logo=github&label=Stars" alt="Stars"></a>
   <a href="https://github.com/ttwards/mambo/forks"><img src="https://img.shields.io/github/forks/ttwards/mambo?style=for-the-badge&logo=github&label=Forks" alt="Forks"></a>
@@ -24,29 +24,30 @@ Mambo 是一个面向机器人下位机开发的 Zephyr RTOS 模块。项目通�
 - `lib/ares/`: ARES 通信、协议、IMU 算法和板级辅助库。
 - `samples/`: 可直接构建的示例应用。
 - `template/`: 新应用模板。
-- `tools/mambo-ide/`: 零安装 Mambo Web IDE（Wasm 编译引擎、通用 VS Code 扩展与 `@mambo/cli` MCP 桥接）。
 - `Documents/`: 设计说明和专项文档。
+- **独立 Web IDE 仓库**：[CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi)（**HAJIMI** — *Hostless AI-native JTAG & Inspection Mambo IDE*）。
 
 整体结构可参考 `structure.png`，设备树描述示例可参考 `example.dts`。
 
 ## 环境准备
 
-### 方式一：零安装浏览器端 Web IDE（快速上手）
+### 方式一：零安装浏览器端 Web IDE — HAJIMI（快速上手）
 
-直接打开 **[Mambo Web IDE](https://ttwards.github.io/mambo/)**，无需在本地安装 Zephyr SDK、`west` 或交叉编译工具链，即可在浏览器中完成代码编辑、Wasm 增量编译（支持 `robomaster_board_c`、`robomaster_board_a`、`dm_mc02`）、WebUSB/WebHID 烧录与 ARES Plotter 实时波形/FFT 调试。
+Mambo 的零安装浏览器端开发环境已独立维护于 **[CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi)**（**HAJIMI** — **`H`ostless `A`I-native `J`TAG & `I`nspection `M`ambo `I`DE**）。
+
+直接打开 **[HAJIMI Web IDE](https://captainkaz.github.io/hajimi/)**，无需在本地安装 Zephyr SDK、`west` 或交叉编译工具链，即可在浏览器中完成代码编辑、Wasm 增量编译（支持 `robomaster_board_c`、`robomaster_board_a`、`dm_mc02`）、WebUSB/WebHID 烧录、Web GDB 真机调试、Perfetto 追踪与 ARES Plotter 实时波形/FFT 调试。
 
 <p align="center">
-  <img src="assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE 实机工作台截图">
+  <img src="assets/web-ide/workbench-overview.png" width="920" alt="HAJIMI Web IDE 实机工作台截图">
 </p>
-<p align="center"><sub>Mambo Web IDE 实机运行截图（16:9）：左侧快捷面板（所有按钮自动回显真实命令行）、右侧标准 Zephyr 源码编辑器、底部 Mambo West 交互终端与 ARES 欢迎语</sub></p>
+<p align="center"><sub>HAJIMI Web IDE 实机运行截图（16:9）：左侧一键新建 App / 导入 GitHub / 本地目录 / 构建烧录面板、右侧标准 Zephyr 源码编辑器、底部 Mambo West 交互终端</sub></p>
 
+- **独立源码与 Issue 仓库**：[https://github.com/CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi)
 - **推荐浏览器**：桌面端 Chrome / Edge（HTTPS 或 `http://localhost`）。
 - **探针驱动**：Windows 使用 ST-Link 需用 Zadig 将调试接口绑定为 WinUSB，CMSIS-DAP（WebHID）免驱；macOS 免驱；Linux 按需配置 ST-Link/CMSIS-DAP `udev` 规则。
-- **挂载本地目录**：在支持的桌面浏览器中点击侧边栏挂载本地目录按钮，通过 File System Access API 直接读写本地 Mambo 仓库并即时增量编译。
-
-- **新手零基础实战教程**：沿着「开箱 → 新建 App / 挂载兵种仓 → 读底层与写代码 → 编译烧录 → 全栈调试 → 提 PR」完整演练，见 [Documents/platform/web-ide-tutorial.md](Documents/platform/web-ide-tutorial.md)。
-- **AI Agent 纯文本直连与排障手册**：可直接投喂给本地/浏览器 AI Agent 直连 IDE 与 35 个 MCP 工具，见 [Documents/platform/web-ide-ai-connect.txt](Documents/platform/web-ide-ai-connect.txt)。
-- **完整架构与使用参考**：见 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。
+- **新手零基础实战教程**：见 [HAJIMI Tutorial](https://github.com/CaptainKAZ/hajimi/blob/main/docs/web-ide-tutorial.md)（本仓存档：[Documents/platform/web-ide-tutorial.md](Documents/platform/web-ide-tutorial.md)）。
+- **AI Agent 纯文本直连手册**：见 [HAJIMI AI Connect](https://github.com/CaptainKAZ/hajimi/blob/main/docs/web-ide-ai-connect.txt)。
+- **完整架构与使用参考**：见 [HAJIMI Docs](https://github.com/CaptainKAZ/hajimi/blob/main/docs/web-ide.md)。
 
 ### 方式二：本地原生 Linux / WSL 开发环境（完整 Zephyr/West 工作流）
 

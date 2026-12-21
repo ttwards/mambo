@@ -11,7 +11,7 @@ Zephyr RTOS robotics firmware.
 
 TARGET WEB IDE URLS
 -------------------
-- Upstream (after merge): https://ttwards.github.io/Mambo/
+- Upstream (after merge): https://captainkaz.github.io/hajimi/
 - Preview / Fork Pages:   https://captainkaz.github.io/mambo/
 - Local static preview:   http://localhost:<port>/ or http://127.0.0.1:<port>/
 

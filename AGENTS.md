@@ -53,7 +53,7 @@
   `west twister`。
 - 电机公共行为改动：可行时运行 motor 的 `native_sim` 用例。
 - 板级/样例改动：执行对应的 `west build -b <board> <sample>`。
-- Web IDE / LSP / Web GDB / 诊断面板 / Perfetto & SystemView 改动（`tools/mambo-ide/**`）：在 `tools/mambo-ide` 下执行 `npm run build`、Core 与 Extension 全量单元测试以及供应链洁净度校验（`npm run verify:provenance`）；禁止提交 `.wasm`、`.a`、`.o`、`.elf`、`.bin`、`.flm`、`.gz`、`.vsix` 等二进制构建产物或超 1024 KB 的未授权文件。
+- Web IDE / LSP / Web GDB / 诊断面板 / Perfetto & SystemView 相关开发已独立迁至 [CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi)（**HAJIMI** — *Hostless AI-native JTAG & Inspection Mambo IDE*，在线地址 `https://captainkaz.github.io/hajimi/`）；本仓库仅保留嵌入式固件、驱动、板级定义与原生测试。
 - 与格式相关的改动：执行 `git diff --check`。
 - CI 流程变更：说明每个受影响 job 的本地复现方式。
 
@@ -63,10 +63,6 @@
 west twister -T tests/native_sim/<case> --platform native_sim/native/64 --inline-logs
 west twister -T tests/native_sim --platform native_sim/native/64 --inline-logs
 west build -b <board> <sample-or-app> --pristine
-npm --prefix tools/mambo-ide run build
-npm --prefix tools/mambo-ide test
-node --test tools/mambo-ide/packages/vscode-ext/tests/*.test.ts
-npm --prefix tools/mambo-ide run verify:provenance
 git diff --check
 ```
 

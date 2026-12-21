@@ -165,7 +165,7 @@ flowchart LR
 
 ### 2.1 在线入口与 URL 深链接
 
-- **GitHub Pages 静态入口**：`https://ttwards.github.io/mambo/`。
+- **GitHub Pages 静态入口**：`https://captainkaz.github.io/hajimi/`。
 - **资产流式下载与基于 `assets-manifest.json` SHA-256 的浏览器持久化本地缓存**：首次执行 `west build`（或拉起 Web GDB / SVD）时，浏览器按需从同源静态资产流式拉取 Wasm 工具链（`llvm-arm.wasm.gz` ~20 MB + `clang-res-bundle.json.gz` ~1 MB）、当前板卡三层 SDK 包（合计 ~13 MB，单文件严格 `< 25 MB`）及 GDB / SVD 资源，并在终端实时显示下载进度；加载器（`gzip-loader.ts`）依据站点 `assets/assets-manifest.json` 中的 `fileHashes` SHA-256 摘要，以带哈希键的方式写入浏览器持久化本地缓存（**Cache API `mambo-assets-v1` 优先，异常或不可用时自动回退 IndexedDB `mambo-assets-cache-v1`**）。同哈希资源跨会话/刷新零网络直出（命中仍执行魔数硬校验）；新版本发布后自动按新 SHA-256 回源拉取并顺手淘汰同 URL 的旧哈希条目防止磁盘膨胀；也可随时在侧边栏折叠区点击 **「清理本地工具链缓存」** 一键清空。
 - 完全同源静态托管，零后端编译服务器依赖；同时兼容 GitHub Pages 子路径与 Cloudflare Pages 根路径部署（单静态资产 `< 25 MB`）。
 - 支持通过 URL 查询参数直达特定工程与板卡（对应扩展层 `DeepLinkParams`）：
