@@ -1249,3 +1249,161 @@ test('9. 下边栏 Hex Memory / RTOS Threads、侧边栏 Registers 单步高亮�
   assert.equal(insns[2].line, 43);
   assert.equal(insns[2].location?.path, 'mambo-fs:/apps/template/src/main.c');
 });
+
+test('10. Pinout BGA 回归护栏: 内联脚本绝不含被模板字符串吞掉的 (d+) 正则且 201 颗焊球全部真实渲染 + 画布拖拽/滚轮缩放接线', async () => {
+  harness.reset();
+  const { STM32_UFBGA176_PACKAGE } = await import('../../core/src/stm32-packages.ts');
+  const panelCtrl = new pinoutMod.MamboPinoutInspectorPanel({
+    getBoard: () => 'robomaster_board_c',
+    analyze: async () => ({
+      board: 'robomaster_board_c',
+      mcu: 'STM32F407IGH6',
+      packageType: 'UFBGA176+25',
+      packageKind: 'BGA',
+      packageSpec: STM32_UFBGA176_PACKAGE,
+      pins: [
+        { pin: 'PA9', port: 'A', pinNumber: 9, packagePosition: 'E15', peripheral: 'USART1', signal: 'TX', category: 'UART', status: 'okay' },
+      ],
+      peripherals: [],
+      dmaAllocations: [],
+    }),
+  });
+  await panelCtrl.openPanel({ autoParse: false });
+  const html = harness.panels[0].webview.html;
+  assertStrictWebviewHtmlSecurity(html, 'pinout-dts-bga-regression');
+  assert.ok(!html.includes('(d+)'), '模板字符串不得吞掉 \\d 导致出现无效 (d+) 正则');
+  assert.ok(html.includes('([0-9]+)'), 'BGA 球位解析应使用安全的 [0-9]+ 匹配列号');
+  assert.match(html, /addEventListener\(\s*'mousedown'/, 'Pinout 画布应支持鼠标拖拽平移');
+  assert.match(html, /addEventListener\(\s*'wheel'/, 'Pinout 画布应支持滚轮缩放');
+
+  // 在轻量 DOM 沙盒中真实执行内联脚本并喂入 201 球 UFBGA176+25 数据，验证全部 201 颗球体真实挂载到 SVG
+  const scriptMatch = /<script nonce="[A-Za-z0-9]+">([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(scriptMatch);
+
+  type FakeNode = {
+    tag: string;
+    attrs: Record<string, string>;
+    style: Record<string, string>;
+    dataset: Record<string, string>;
+    children: FakeNode[];
+    className: string;
+    classList: { add(c: string): void; remove(c: string): void; toggle(c: string, force?: boolean): void };
+    textContent: string;
+    value: string;
+    disabled: boolean;
+    scrollLeft: number;
+    scrollTop: number;
+    clientWidth: number;
+    clientHeight: number;
+    setAttribute(k: string, v: string): void;
+    appendChild(child: FakeNode): FakeNode;
+    addEventListener(evt: string, fn: (...a: unknown[]) => void): void;
+    querySelector(sel: string): FakeNode | null;
+    querySelectorAll(sel: string): FakeNode[];
+  };
+  const makeNode = (tag: string): FakeNode => {
+    const classes = new Set<string>();
+    const node: FakeNode = {
+      tag,
+      attrs: {},
+      style: {},
+      dataset: {},
+      children: [],
+      className: '',
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : f ? classes.add(c) : classes.delete(c)),
+      },
+      textContent: '',
+      value: '',
+      disabled: false,
+      scrollLeft: 0,
+      scrollTop: 0,
+      clientWidth: 800,
+      clientHeight: 700,
+      setAttribute(k, v) {
+        this.attrs[k] = v;
+        if (k === 'class') this.className = v;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.includes('svg')) return this.children.find((c) => c.tag === 'svg') ?? null;
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+    return node;
+  };
+
+  const byId = new Map<string, FakeNode>();
+  const getEl = (id: string) => {
+    let el = byId.get(id);
+    if (!el) {
+      el = makeNode('div');
+      byId.set(id, el);
+    }
+    return el;
+  };
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  const sandbox = {
+    acquireVsCodeApi: () => ({ postMessage() {} }),
+    document: {
+      getElementById: getEl,
+      createElement: makeNode,
+      createElementNS: (_ns: string, tag: string) => makeNode(tag),
+      querySelectorAll: () => [],
+    },
+    window: {
+      addEventListener: (evt: string, fn: (ev: unknown) => void) => {
+        const list = listeners.get(evt) ?? [];
+        list.push(fn);
+        listeners.set(evt, list);
+      },
+    },
+    Math,
+    Map,
+    Set,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Object,
+  };
+  vm.runInNewContext(scriptMatch[1], sandbox);
+  const msgHandlers = listeners.get('message') ?? [];
+  assert.ok(msgHandlers.length > 0);
+  msgHandlers[0]({
+    data: {
+      type: 'state',
+      state: {
+        report: {
+          board: 'robomaster_board_c',
+          mcu: 'STM32F407IGH6',
+          packageType: 'UFBGA176+25',
+          packageKind: 'BGA',
+          packageSpec: STM32_UFBGA176_PACKAGE,
+          pins: [
+            { pin: 'PA9', port: 'A', pinNumber: 9, packagePosition: 'E15', peripheral: 'USART1', signal: 'TX', category: 'UART', status: 'okay' },
+          ],
+          peripherals: [],
+          dmaAllocations: [],
+        },
+        conflicts: [],
+      },
+    },
+  });
+
+  const stage = getEl('diagramStage');
+  const svg = stage.children.find((c) => c.tag === 'svg');
+  assert.ok(svg, '应成功渲染 BGA SVG');
+  const pinGroups = svg.children.filter((c) => c.tag === 'g' && c.attrs.class === 'pin-node');
+  assert.equal(pinGroups.length, 201, 'UFBGA176+25 必须精确渲染出全部 201 颗焊球！');
+  panelCtrl.dispose();
+});

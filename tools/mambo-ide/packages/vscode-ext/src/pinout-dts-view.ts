@@ -493,6 +493,13 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       align-items: flex-start;
       justify-content: flex-start;
       padding: 12px;
+      user-select: none;
+    }
+    .svg-stage.pannable {
+      cursor: grab;
+    }
+    .svg-stage.dragging {
+      cursor: grabbing;
     }
     .chip-svg {
       display: block;
@@ -781,7 +788,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           <span class="legend-item"><span class="legend-swatch" style="background:rgba(148,163,184,0.22);"></span>空闲 GPIO</span>
           <span class="legend-item"><span class="legend-swatch" style="background:rgba(100,116,139,0.55);"></span>电源 / GND / 控制</span>
         </div>
-        <span style="opacity:0.78;">点击任意球位/引脚定位右侧外设与 DTS 行</span>
+        <span style="opacity:0.78;">滚轮缩放 · 拖拽平移 · 点击球位定位 DTS</span>
       </div>
       <div class="svg-stage" id="diagramStage"></div>
       <div class="pin-selection-bar" id="pinSelectionBar">
@@ -886,14 +893,98 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           svg.style.height = Math.round(baseH * zoomScale) + 'px';
         }
       }
-      function updateZoom(next) {
-        zoomScale = Math.max(0.6, Math.min(2.4, Math.round(next * 10) / 10));
+      function updateZoom(next, anchorEvent) {
+        const prevScale = zoomScale;
+        zoomScale = Math.max(0.6, Math.min(3.2, Math.round(next * 100) / 100));
         if (els.zoomLabel) els.zoomLabel.textContent = Math.round(zoomScale * 100) + '%';
-        applySvgZoom(els.diagramStage.querySelector('svg'));
+        const svg = els.diagramStage.querySelector('svg');
+        if (!svg) return;
+        const stage = els.diagramStage;
+        const rect = stage.getBoundingClientRect ? stage.getBoundingClientRect() : null;
+        const prevW = svg.clientWidth || Number(svg.dataset.baseW) || 640;
+        const prevH = svg.clientHeight || Number(svg.dataset.baseH) || 640;
+        const anchorX = anchorEvent && rect ? anchorEvent.clientX - rect.left : stage.clientWidth / 2;
+        const anchorY = anchorEvent && rect ? anchorEvent.clientY - rect.top : stage.clientHeight / 2;
+        const ratioX = prevW > 0 ? (stage.scrollLeft + anchorX) / prevW : 0.5;
+        const ratioY = prevH > 0 ? (stage.scrollTop + anchorY) / prevH : 0.5;
+
+        applySvgZoom(svg);
+
+        if (zoomScale !== 1 && prevScale !== zoomScale) {
+          const nextW = svg.clientWidth || (Number(svg.dataset.baseW) || 640) * zoomScale;
+          const nextH = svg.clientHeight || (Number(svg.dataset.baseH) || 640) * zoomScale;
+          stage.scrollLeft = Math.max(0, Math.round(ratioX * nextW - anchorX));
+          stage.scrollTop = Math.max(0, Math.round(ratioY * nextH - anchorY));
+        }
       }
       els.zoomOutBtn.addEventListener('click', () => updateZoom(zoomScale - 0.2));
       els.zoomInBtn.addEventListener('click', () => updateZoom(zoomScale + 0.2));
       els.zoomResetBtn.addEventListener('click', () => updateZoom(1));
+
+      // 画布左键/中键拖拽平移 + 滚轮缩放（物理封装图模式下激活，不干扰端口列表滚动与引脚点击）
+      let dragActive = false;
+      let dragMoved = false;
+      let dragStartX = 0;
+      let dragStartY = 0;
+      let dragStartScrollLeft = 0;
+      let dragStartScrollTop = 0;
+
+      els.diagramStage.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0 && ev.button !== 1) return;
+        if (!els.diagramStage.querySelector('svg.chip-svg')) return;
+        dragActive = true;
+        dragMoved = false;
+        dragStartX = ev.clientX;
+        dragStartY = ev.clientY;
+        dragStartScrollLeft = els.diagramStage.scrollLeft;
+        dragStartScrollTop = els.diagramStage.scrollTop;
+        els.diagramStage.classList.add('dragging');
+        if (ev.button === 1) ev.preventDefault();
+      });
+      window.addEventListener('mousemove', (ev) => {
+        if (!dragActive) return;
+        const dx = ev.clientX - dragStartX;
+        const dy = ev.clientY - dragStartY;
+        if (!dragMoved && Math.hypot(dx, dy) >= 4) {
+          dragMoved = true;
+        }
+        if (dragMoved) {
+          els.diagramStage.scrollLeft = dragStartScrollLeft - dx;
+          els.diagramStage.scrollTop = dragStartScrollTop - dy;
+        }
+      });
+      window.addEventListener('mouseup', () => {
+        if (!dragActive) return;
+        dragActive = false;
+        els.diagramStage.classList.remove('dragging');
+      });
+      els.diagramStage.addEventListener(
+        'click',
+        (ev) => {
+          if (dragMoved) {
+            ev.stopPropagation();
+            ev.preventDefault();
+            dragMoved = false;
+          }
+        },
+        true
+      );
+      els.diagramStage.addEventListener(
+        'wheel',
+        (ev) => {
+          const svg = els.diagramStage.querySelector('svg.chip-svg');
+          if (!svg) return;
+          ev.preventDefault();
+          const delta = ev.deltaY < 0 ? 0.15 : -0.15;
+          updateZoom(zoomScale + delta, ev);
+        },
+        { passive: false }
+      );
+      els.diagramStage.addEventListener('dblclick', (ev) => {
+        if (!els.diagramStage.querySelector('svg.chip-svg')) return;
+        if (ev.target && ev.target.closest && ev.target.closest('.pin-node')) return;
+        updateZoom(1);
+      });
       els.jumpPinDtsBtn.addEventListener('click', () => {
         if (!selectedPin) return;
         vscode.postMessage({
@@ -1004,7 +1095,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
 
         const rows = Array.isArray(pkgSpec.rows) && pkgSpec.rows.length > 0
           ? pkgSpec.rows
-          : Array.from(new Set(pkgSpec.pins.map((p) => p.pos.replace(/\d+$/, '')))).sort();
+          : Array.from(new Set(pkgSpec.pins.map((p) => p.pos.replace(/[0-9]+$/, '')))).sort();
         const cols = pkgSpec.cols || Math.max(...pkgSpec.pins.map((p) => Number(p.pos.replace(/^[A-Z]+/, '')) || 1));
 
         const cell = 38;
@@ -1085,7 +1176,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         });
 
         for (const ball of pkgSpec.pins) {
-          const m = ball.pos.match(/^([A-Z]+)(\d+)$/i);
+          const m = ball.pos.match(/^([A-Z]+)([0-9]+)$/i);
           if (!m) continue;
           const rIdx = rowIndexMap.get(m[1].toUpperCase());
           const cIdx = Number(m[2]) - 1;
@@ -1506,9 +1597,12 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
             ? renderBgaSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter)
             : renderLqfpSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter);
           applySvgZoom(svg);
+          els.diagramStage.classList.add('pannable');
           els.diagramStage.appendChild(svg);
           return;
         }
+
+        els.diagramStage.classList.remove('pannable');
 
         els.diagramTitle.textContent =
           'PA..PK 端口引脚矩阵 (' + filtered.length + ' / ' + report.pins.length + ' 条启用分配)' +
