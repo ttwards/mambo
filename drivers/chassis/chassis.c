@@ -94,6 +94,11 @@ static void chassis_note_target_update(chassis_data_t *data)
 
 K_TIMER_DEFINE(chassis_timer, chassis_timer_cb, NULL);
 
+/* The control thread is bound to instance 0. Compile only its solver. */
+#define CHASSIS_OFFSET MAMBO_URDF_HAS(DT_DRV_INST(0), offset_geometry)
+#if CHASSIS_OFFSET
+#include "offset.h"
+#else
 static void chassis_update_feedback(chassis_data_t *data, const chassis_cfg_t *cfg)
 {
 	float twist[3] = {0};
@@ -120,6 +125,7 @@ static void chassis_update_feedback(chassis_data_t *data, const chassis_cfg_t *c
 	data->chassis_status.speedY = twist[1];
 	data->chassis_status.gyro = twist[2];
 }
+#endif
 
 int cchassis_init(const struct device *dev)
 {
@@ -130,11 +136,17 @@ int cchassis_init(const struct device *dev)
 		arm_atan2_f32(cfg->pos_Y_offset[idx], cfg->pos_X_offset[idx], &arc);
 
 		data->angle_to_center[idx] = -RAD2DEG(arc) + 90.0f;
+#if CHASSIS_OFFSET
+		const struct offset_geometry *g = &geometry[idx];
+
+		data->angle_to_center[idx] =
+			g->axis * (-data->angle_to_center[idx] - RAD2DEG(atan2f(g->ty0, g->tx0)));
+#endif
 		arm_sqrt_f32(cfg->pos_X_offset[idx] * cfg->pos_X_offset[idx] +
 				     cfg->pos_Y_offset[idx] * cfg->pos_Y_offset[idx],
 			     &data->distance_to_center[idx]);
 	}
-	if (cfg->rolling_fk) {
+	if (CHASSIS_OFFSET || cfg->rolling_fk) {
 		data->chassis_status.speedX = NAN;
 		data->chassis_status.speedY = NAN;
 		data->chassis_status.gyro = NAN;
@@ -200,7 +212,18 @@ chassis_status_t *cchassis_get_status(const struct device *dev)
 
 void cchassis_resolve(chassis_data_t *data, const chassis_cfg_t *cfg)
 {
-	// data->targetRollSpeed = 0;
+#if CHASSIS_OFFSET
+	struct offset_sample samples[CHASSIS_WHEEL_COUNT];
+
+	if (!offset_feedback(cfg, &data->chassis_status, samples)) {
+		data->chassis_status.speedX = data->chassis_status.speedY =
+			data->chassis_status.gyro = NAN;
+		for (int i = 0; i < CHASSIS_WHEEL_COUNT; i++) {
+			wheel_set_speed(cfg->wheels[i], 0, 0);
+		}
+		return;
+	}
+#endif
 
 	for (int idx = 0; idx < CHASSIS_WHEEL_COUNT; idx++) {
 
@@ -228,6 +251,11 @@ void cchassis_resolve(chassis_data_t *data, const chassis_cfg_t *cfg)
 			speedY = data->set_status.speedX * sinf(radians) +
 				 data->set_status.speedY * cosf(radians) + rollSpeedY;
 		}
+#if CHASSIS_OFFSET
+		/* Convert right/forward pivot velocity to the URDF body frame. */
+		offset_command(cfg->wheels[idx], &geometry[idx], &samples[idx], speedY, -speedX,
+			       data->set_status.gyro);
+#else
 		float steerwheel_speed;
 		arm_sqrt_f32(speedX * speedX + speedY * speedY, &steerwheel_speed);
 		float steerwheel_angle = 0;
@@ -236,6 +264,7 @@ void cchassis_resolve(chassis_data_t *data, const chassis_cfg_t *cfg)
 		steerwheel_angle = -RAD2DEG(steerwheel_angle) + 90.0f;
 
 		wheel_set_speed(cfg->wheels[idx], steerwheel_speed, steerwheel_angle);
+#endif
 	}
 }
 
@@ -397,9 +426,11 @@ void chassis_thread_entry(void *arg1, void *arg2, void *arg3)
 #else
 		cchassis_resolve(data, cfg);
 #endif
+#if !CHASSIS_OFFSET
 		if (cfg->rolling_fk) {
 			chassis_update_feedback(data, cfg);
 		}
+#endif
 	}
 }
 

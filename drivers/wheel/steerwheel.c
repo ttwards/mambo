@@ -14,6 +14,15 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/wheel.h>
 #include <zephyr/drivers/motor.h>
+#include "steerwheel.h"
+
+#ifdef CONFIG_MAMBO_URDF
+#include <mambo/urdf.h>
+#define HAS_OFFSET(node) || MAMBO_URDF_HAS(node, wheel_offset)
+#if 0 DT_FOREACH_STATUS_OKAY(ares_steerwheel, HAS_OFFSET)
+#define STEERWHEEL_OFFSET 1
+#endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -107,28 +116,65 @@ static inline int steerwheel_set_static(const struct device *dev, float angle)
 	return motor_set_angle(cfg->wheel_motor, 0);
 }
 
-static inline wheel_status_t *steerwheel_get_speed(const struct device *dev)
+static __always_inline bool read_feedback(const struct device *dev, wheel_status_t *status,
+					  float *rate)
 {
-	steerwheel_data_t *data = dev->data;
 	const steerwheel_cfg_t *cfg = dev->config;
 
 	motor_status_t drive, steer;
 
 	if (motor_get(cfg->wheel_motor, &drive) || motor_get(cfg->steer_motor, &steer) ||
 	    !drive.online || !steer.online) {
-		return NULL;
+		return false;
 	}
 
+	if (rate) {
+		*rate = cfg->steer_sign * RPM2RADPS(steer.rpm);
+	}
 	float rpm = cfg->wheel_sign * drive.rpm;
 	float angle = cfg->steer_sign * steer.angle;
 
 	/* A short-path command may reverse the drive. Never fold that into feedback. */
 	angle = fmodf(angle - cfg->common.angle_offset, 360.0f);
-	data->status.angle = angle < 0.0f ? angle + 360.0f : angle;
-	data->status.speed = RPM2RADPS(rpm) * cfg->common.wheel_radius;
-
-	return &data->status;
+	status->angle = angle < 0.0f ? angle + 360.0f : angle;
+	status->speed = RPM2RADPS(rpm) * cfg->common.wheel_radius;
+	return true;
 }
+
+static inline wheel_status_t *steerwheel_get_speed(const struct device *dev)
+{
+	steerwheel_data_t *data = dev->data;
+
+	return read_feedback(dev, &data->status, NULL) ? &data->status : NULL;
+}
+
+#ifdef STEERWHEEL_OFFSET
+bool steerwheel_read_motion(const struct device *dev, wheel_status_t *status, float *rate_rad_s)
+{
+	return read_feedback(dev, status, rate_rad_s);
+}
+
+/* Flipping the fork by 180 degrees moves an offset wheel. The chassis has
+ * already selected the physical branch and the matching signed speed.
+ */
+void steerwheel_set_resolved(const struct device *dev, float speed, float angle_deg)
+{
+	const steerwheel_cfg_t *cfg = dev->config;
+	steerwheel_data_t *data = dev->data;
+	float desired = fmodf(angle_deg + cfg->common.angle_offset, 360.0f);
+
+	if (cfg->multi_turn) {
+		float prev = data->target.angle;
+
+		desired = prev + remainderf(desired - prev, 360.0f);
+	}
+	data->target.angle = desired;
+	data->target.speed = speed;
+	motor_set_angle(cfg->steer_motor, cfg->steer_sign * desired);
+	motor_set_speed(cfg->wheel_motor,
+			cfg->wheel_sign * speed * RADPS_TO_RPM / cfg->common.wheel_radius);
+}
+#endif
 
 static inline wheel_status_t *steerwheel_get_target(const struct device *dev)
 {

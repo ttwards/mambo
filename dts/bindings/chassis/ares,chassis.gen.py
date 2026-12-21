@@ -8,6 +8,7 @@ class Chassis(NamedTuple):
     positions: list
     fk: list
     rolling_fk: list
+    offset_geometry: tuple = ()
 
 
 def dts_position(spec):
@@ -61,6 +62,18 @@ def generate(ctx, node):
         if len({s.controller.path for s in specs}) != len(specs):
             raise ValueError("repeated wheel reference")
 
+    if any(w.wheel_offset != (0.0, 0.0) for w in wheels):
+        if len(wheels) < 2:
+            raise ValueError("degenerate wheel geometry")
+        # Each row is (rolling, left, zero heading X/Y, steering axis sign).
+        # The effective wheel positions now depend on live steering angles.
+        geometry = []
+        for wheel in wheels:
+            (tx, ux), (ty, uy) = wheel.rolling_basis
+            sign = 1 if tx * uy - ty * ux > 0 else -1
+            geometry.append((*wheel.wheel_offset, tx, ty, sign))
+        return Chassis(positions, [], [], tuple(geometry))
+
     fk = planar_fk(positions)
     rolling = [[], [], []]
     for i, wheel in enumerate(wheels):
@@ -74,6 +87,8 @@ def emit(ctx, node, model):
     # The existing inverse solver uses right, forward (in metres).
     yield "offset_x", [-y for x, y in model.positions]
     yield "offset_y", [x for x, y in model.positions]
+    if model.offset_geometry:
+        yield "offset_geometry", model.offset_geometry
     if model.fk:
         yield "fk", model.fk
         yield "rolling_fk", model.rolling_fk
