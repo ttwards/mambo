@@ -7,7 +7,7 @@ Use this route by default. Say what is being checked, why it matters, and what r
 1. Ask for the goal in one sentence: for example, "blink the status LED", "read the IMU", or "drive one motor only after a dry-run." Define **board** as the physical controller and **application** as the source directory that becomes its firmware.
 2. Identify the board with the user among the supported targets: `dm_mc02` (STM32H723VG), `robomaster_board_c` (STM32F407IG), or `robomaster_board_a` (STM32F427II). Recommend `dm_mc02` for a new Mambo robot unless a different board is already in use. Confirm its printed label, supply arrangement, and whether motors or controlled XT30 outputs are disconnected.
 3. Choose the environment path in `environment.md`:
-   - **Zero-install browser path**: open [Mambo Web IDE](https://ttwards.github.io/Mambo/) in Chrome/Edge to edit, compile with Wasm, flash via WebUSB/WebHID, and inspect waveforms in ARES Plotter without installing Zephyr locally.
+   - **Zero-install browser path**: open [Mambo Web IDE](https://ttwards.github.io/mambo/) in Chrome/Edge to edit, compile with Wasm, flash via WebUSB/WebHID, and inspect waveforms in ARES Plotter without installing Zephyr locally.
    - **Native local path**: set up `west` on Linux/WSL/macOS/Windows when modifying Kconfig/DTS outside the exported SDK or running full Zephyr tests.
    Explain that `west build` (or Web IDE build) creates firmware files; it does not put them on the board.
 4. Choose an existing sample or the repository template. Read its `CMakeLists.txt`, `prj.conf`, source, board overlay, and the target board DTS before changing anything. Explain **devicetree** as the hardware map and **Kconfig** as the feature switch list.
