@@ -1,0 +1,219 @@
+MAMBO WEB IDE - AI AGENT DIRECT CONNECTION & DEBUGGING GUIDE (PLAIN TEXT)
+=========================================================================
+
+PURPOSE
+-------
+This plain-text document gives any AI coding agent (Claude Code, Cursor, Codex,
+Antigravity, VS Code Copilot, or browser WebMCP agent) the exact commands,
+transport settings, 35-tool contract, safety gates, and bug-triage workflow
+needed to connect directly to a live Mambo Web IDE instance and debug STM32 /
+Zephyr RTOS robotics firmware.
+
+TARGET WEB IDE URLS
+-------------------
+- Upstream (after merge): https://ttwards.github.io/Mambo/
+- Preview / Fork Pages:   https://captainkaz.github.io/mambo/
+- Local static preview:   http://localhost:<port>/ or http://127.0.0.1:<port>/
+
+Allowed WebSocket bridge Origins (enforced by @mambo/cli):
+  https://ttwards.github.io
+  https://*.github.io
+  http://localhost:*
+  http://127.0.0.1:*
+
+=========================================================================
+1. THREE WAYS TO CONNECT TO MAMBO WEB IDE
+=========================================================================
+
+[METHOD A] Local AI Agent via stdio MCP + Loopback WebSocket Bridge (Recommended)
+---------------------------------------------------------------------------------
+Architecture:
+  Local AI Agent <--(JSON-RPC 2.0 over stdio)--> @mambo/cli mcp
+                                                     ^
+                                                     | ws://127.0.0.1:17890
+                                                     v
+                                          Browser Mambo Web IDE Tab
+
+Option A1 - From published package:
+  npx @mambo/cli mcp --host 127.0.0.1 --port 17890
+
+Option A2 - Directly from this Mambo repository checkout (no npm publish needed):
+  npm --prefix tools/mambo-ide install --no-audit --no-fund
+  npm --prefix tools/mambo-ide run build:cli
+  node tools/mambo-ide/packages/cli/dist/cli.js mcp --host 127.0.0.1 --port 17890
+
+Standard MCP Client JSON Config (Claude Code / Cursor / Codex / Antigravity):
+  {
+    "mcpServers": {
+      "mambo-web-ide": {
+        "command": "node",
+        "args": [
+          "<ABS_PATH_TO_MAMBO>/tools/mambo-ide/packages/cli/dist/cli.js",
+          "mcp",
+          "--host", "127.0.0.1",
+          "--port", "17890"
+        ]
+      }
+    }
+  }
+(Replace "command"/"args" with "npx", ["-y", "@mambo/cli", "mcp"] if installed.)
+
+Connection notes:
+- Bind host MUST be loopback only: 127.0.0.1 | localhost | ::1.
+- Open the Mambo Web IDE tab in Chrome/Edge; its extension worker automatically
+  reconnects to ws://127.0.0.1:17890 (configurable via VS Code setting
+  `mambo.bridge.wsUrl`).
+- If multiple IDE tabs are open, the bridge routes to the focused / USB-authorized
+  session automatically.
+- Static skill resource URI exposed by MCP server:
+    mambo://skills/mambo
+
+[METHOD B] In-Browser Agent via WebMCP (Zero Local Process)
+-----------------------------------------------------------
+Inside the top-level Mambo Web IDE browser page, `webmcp-host-shim.js` exposes:
+  const tools = navigator.modelContext.listTools();   // returns all 35 tools
+  const res = await navigator.modelContext.callTool(toolName, argsObject);
+Calls are forwarded to the VS Code Extension Worker via BroadcastChannel('mambo-mcp').
+
+[METHOD C] Desktop VS Code Built-in Agent via vscode.lm
+-------------------------------------------------------
+Install `mambo-vscode.vsix` + `serial-plotter-vscode.vsix` from the
+`vscode-ext-latest` GitHub Release. All 35 tools are automatically registered
+via `vscode.lm.registerTool(...)` using the exact names below.
+
+=========================================================================
+2. FIRST-CONTACT HANDSHAKE CHECKLIST (ALWAYS RUN READ-ONLY FIRST)
+=========================================================================
+1. Call `mambo_hw_status` {}
+   -> Verify IDE bridge is online, check active probe lock, authMode, and Plotter state.
+2. Call `mambo_list_targets` {}
+   -> List valid boards (robomaster_board_c, dm_mc02, robomaster_board_a), runners,
+      and app directories. NEVER guess `app` silently; confirm or ask user if ambiguous.
+3. Call `mambo_editor_get_context` {}
+   -> See currently active file, cursor position, selection, and open tabs.
+4. Call `mambo_editor_get_diagnostics` {}
+   -> Retrieve current Clang `-fsyntax-only` and last build diagnostics.
+
+=========================================================================
+3. COMPLETE 35-TOOL CATALOG (6 DOMAINS)
+=========================================================================
+Safety levels:
+  L0 = Read-only / workspace / compile / non-halting trace (auto-allowed)
+  L1 = Flash / reset (browser modal confirmation, or session_trust if user opted in)
+  L2 = Hardware write / halt / resume / Live Watch write / target IO write
+       (ALWAYS requires explicit user physical safety modal: 24V motor power off)
+
+[Domain 1: Workspace Filesystem - 8 tools, all L0]
+ 1. mambo_fs_tree            (L0) { path?, maxDepth? }
+ 2. mambo_fs_read_file       (L0) { path, startLine?, endLine? }
+ 3. mambo_fs_write_file      (L0) { path, content }
+ 4. mambo_fs_edit_file       (L0) { path, oldText, newText, replaceAll? }
+ 5. mambo_fs_move_or_delete  (L0) { action: "move"|"delete", path, targetPath?, recursive? }
+ 6. mambo_fs_search          (L0) { query, path?, regex?, maxResults? }
+ 7. mambo_fs_export_patch    (L0) {}
+ 8. mambo_fs_apply_patch     (L0) { patch }
+
+[Domain 2: Editor, Diagnostics & C/Zephyr LSP - 4 tools, all L0]
+ 9. mambo_editor_get_context     (L0) {}
+10. mambo_editor_open_location   (L0) { path, line?, column? }
+11. mambo_editor_get_diagnostics (L0) { path? }
+12. mambo_lsp_query              (L0) { action: "definition"|"declaration"|"implementation"|"hover"|"completion"|"signatureHelp"|"documentSymbols"|"workspaceSymbols"|"references", path?, line?, column?, query?, limit? }
+
+[Domain 3: Build, Memory Analysis, Kconfig & Terminal - 5 tools, all L0]
+13. mambo_list_targets   (L0) {}
+14. mambo_west_build     (L0) { board?, app, pristine?, debug?, tracing?, opt?, optAll?, verbose?, dryRun?, extraOverlay?, extraConf? }
+15. mambo_terminal_run   (L0) { command }
+    -> Runs in Mambo West Pseudoterminal (west / ARM binutils / 60+ POSIX / python3 / git / gh).
+16. mambo_build_analyze  (L0) { board?, topN? }
+    -> FLASH/SRAM/CCM/DTCM usage, module Treemap summary, top symbols, +delta/-delta vs previous build.
+17. mambo_kconfig_edit   (L0) { action: "list"|"search"|"apply", app?, query?, edits?, regenerate? }
+    -> Inspect or update prj.conf and trigger browser Kconfig/DTS hot regeneration.
+
+[Domain 4: Hardware Probe, Pinout, Live Watch & Symbols - 9 tools]
+18. mambo_hw_status         (L0) {}
+19. mambo_west_flash        (L1) { board?, runner?, speed?, verify?, reset? }
+20. mambo_hw_control        (L2) { action: "reset"|"halt"|"resume", runner?, powerDisconnectedConfirmed? }
+21. mambo_elf_query_symbols (L0) { query?, limit? }
+22. mambo_swd_access_symbol (L0 read / L2 write) { action: "read"|"write", symbol, type?, value?, runner?, board?, powerDisconnectedConfirmed? }
+23. mambo_target_io         (L0 read / L2 write) { action: "read"|"write", data?, maxLines?, powerDisconnectedConfirmed? }
+24. mambo_dts_pinout        (L0) { board?, category?, conflictsOnly? }
+    -> Parse zephyr.dts peripherals, pin map, DMA channels, and pin/DMA conflicts.
+25. mambo_live_watch        (L0 read / L2 write) { action: "list"|"add"|"remove"|"sample"|"write", expression?, type?, value?, runner?, board?, powerDisconnectedConfirmed? }
+26. mambo_probe_manage      (L0) { action: "list"|"select"|"alias", kind?: "stlink"|"cmsis-dap", probeId?, alias? }
+
+[Domain 5: ARES Plotter Oscilloscope Proxy - 4 tools, all L0]
+27. mambo_plotter_session              (L0) { action: "status"|"open"|"start"|"stop", transport? }
+28. mambo_plotter_configure_math_views (L0) { expressions?, views? }
+29. mambo_plotter_get_channel_stats    (L0) { channels?, windowSamples? }
+30. mambo_plotter_get_fft_report       (L0) { channel, window?, removeDc?, topPeaks? }
+
+[Domain 6: Diagnostics, Tracing, Repro & Collaboration - 5 tools, all L0]
+31. mambo_diagnose_fault (L0) { runner?, swdSpeedKhz? }
+    -> Reads CFSR/HFSR/DFSR/MMFAR/BFAR/SHCSR + Cortex-M stacked frame + ELF Backtrace + diagnosis.
+32. mambo_trace_capture  (L0) { app, mode?: "swd-kernel"|"mambo-ring"|"sysview-rtt", durationMs?, board?, runner?, swdSpeedKhz?, watchSymbols? }
+    -> Non-halting Perfetto/SystemView capture; returns CPU%, 0xAA stack watermarks, IRQs, hotspots, wakeup latency.
+33. mambo_run_precommit  (L0) { allFiles? }
+34. mambo_git_create_pr  (L0) { title, body?, repo?, base? }
+35. mambo_repro_bundle   (L0) { action: "export"|"inspect", title?, notes?, includeTrace?, bundleJson? }
+
+=========================================================================
+4. STANDARD AI BUG-TRIAGE PLAYBOOKS
+=========================================================================
+
+Playbook 1: Compile / Linker / Header Error
+  1. `mambo_editor_get_diagnostics` -> inspect exact file, line, column, note chain.
+  2. `mambo_lsp_query` (action="definition" or "hover") -> trace macros, CONFIG_*,
+     DT_NODELABEL(...), and headers across Mambo + zephyr/ + modules/.
+  3. `mambo_terminal_run` ("west build --dry-run <app>") or ("west inspect cmake").
+  4. Apply minimal fix via `mambo_fs_edit_file` -> verify with `mambo_west_build`.
+
+Playbook 2: Flash / RAM Overflow or Unexpected Binary Bloat
+  1. `mambo_west_build` -> `mambo_build_analyze` { topN: 25 }.
+  2. Inspect largest modules and deltaBytes; use `mambo_terminal_run`
+     ("nm -S --size-sort build/zephyr/zephyr.elf | tail -n 20").
+  3. Check unused Kconfig features via `mambo_kconfig_edit` { action: "search" }.
+
+Playbook 3: Peripheral Not Working (SPI / CAN / UART / PWM / DMA)
+  1. `mambo_dts_pinout` { conflictsOnly: true } -> immediately catch pin mux or
+     DMA Stream/Channel conflicts (e.g. shared DMA1 Stream3 or LED/PWM pin clash).
+  2. `mambo_dts_pinout` { category: "SPI" } (or CAN/UART/TIM) -> verify clock, IRQ, pins.
+  3. Inspect `app.overlay` / `sdk/generated/zephyr.dts` via `mambo_fs_read_file`.
+
+Playbook 4: Board HardFault / Crash
+  1. Do NOT reset first. Call `mambo_diagnose_fault` {} (non-halting SCB + stacked frame).
+  2. Resolve PC/LR with `mambo_terminal_run` ("addr2line -e build/zephyr/zephyr.elf -f -C <addr>").
+  3. Open exact fault source line with `mambo_editor_open_location`.
+
+Playbook 5: Control Loop Jitter, Stack Overflow Risk, or Missed Interrupts
+  1. Zero-code check: `mambo_trace_capture` { app, mode: "swd-kernel", durationMs: 3000 }
+     -> check thread CPU%, 0xAA stack watermark (>=80% danger), DWT hotspots.
+  2. Sub-microsecond algorithm timing: instrument with `<ares/trace/mambo_trace.h>`
+     and run `mambo_trace_capture` { app, mode: "mambo-ring", durationMs: 3000 }.
+  3. IRQ-to-thread wakeup causality: build with `tracing: true`, flash (L1), and run
+     `mambo_trace_capture` { app, mode: "sysview-rtt", durationMs: 3000 }.
+  4. Live numeric inspection without halting: `mambo_elf_query_symbols` ->
+     `mambo_live_watch` { action: "add" } -> `mambo_live_watch` { action: "sample" }.
+
+Playbook 6: Suspected Upstream Zephyr / HAL Bug
+  - `zephyr/` and `modules/` are read-only overlays and NEVER included in Mambo PRs.
+  - Instruct the user (or use `west override`) to unlock a specific file for local
+    SDK Override testing, rebuild in <1s, and export a standalone `.patch`.
+
+Playbook 7: Before Concluding Any Fix
+  1. Format C/H files: `mambo_terminal_run` ("west format <path>").
+  2. Run static hygiene gate: `mambo_run_precommit` {}.
+  3. Verify build passes: `mambo_west_build` { board, app }.
+  4. Optionally package evidence via `mambo_repro_bundle` { action: "export" }.
+
+=========================================================================
+5. HARD SAFETY & SCOPE RULES
+=========================================================================
+- NEVER silently guess `app` when multiple apps exist; confirm with the user.
+- NEVER bypass Level 1 (flash/reset) or Level 2 (memory/register/Live Watch write,
+  halt/resume, target IO write) physical safety confirmations.
+- When multiple probes are attached, call `mambo_probe_manage` { action: "list" }
+  first to verify target serial number / alias before flashing or writing.
+- NEVER write to STM32 FLASH_OPTCR, Option Bytes, or GPIOA SWD pins (PA13/PA14).
+- Scope boundary: Changes to `west.yml`, new board definitions, custom DTS bindings,
+  or full `west twister` native_sim CI still require native Linux/WSL `west` or
+  GitHub Actions CI.

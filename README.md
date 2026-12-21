@@ -44,7 +44,9 @@ Mambo 是一个面向机器人下位机开发的 Zephyr RTOS 模块。项目通�
 - **探针驱动**：Windows 使用 ST-Link 需用 Zadig 将调试接口绑定为 WinUSB，CMSIS-DAP（WebHID）免驱；macOS 免驱；Linux 按需配置 ST-Link/CMSIS-DAP `udev` 规则。
 - **挂载本地目录**：在支持的桌面浏览器中点击侧边栏挂载本地目录按钮，通过 File System Access API 直接读写本地 Mambo 仓库并即时增量编译。
 
-完整使用手册、MCP 桥接配置与实现原理见 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。
+- **新手零基础实战教程**：沿着「开箱 → 新建 App / 挂载兵种仓 → 读底层与写代码 → 编译烧录 → 全栈调试 → 提 PR」完整演练，见 [Documents/platform/web-ide-tutorial.md](Documents/platform/web-ide-tutorial.md)。
+- **AI Agent 纯文本直连与排障手册**：可直接投喂给本地/浏览器 AI Agent 直连 IDE 与 35 个 MCP 工具，见 [Documents/platform/web-ide-ai-connect.txt](Documents/platform/web-ide-ai-connect.txt)。
+- **完整架构与使用参考**：见 [Documents/platform/web-ide.md](Documents/platform/web-ide.md)。
 
 ### 方式二：本地原生 Linux / WSL 开发环境（完整 Zephyr/West 工作流）
 

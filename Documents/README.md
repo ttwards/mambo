@@ -17,7 +17,8 @@
 - [通信协议](communication/README.md): ARES 接口、协议、上下位机链路、板间通信与 VOFA。
 - [VCAN](vcan/readme.md): SPI 虚拟 CAN 桥的使用和实现说明。
 - [平台](platform/README.md): 板级定义、应用结构、构建和烧录边界。
-- [Web IDE](platform/web-ide.md): 零安装浏览器端开发环境、Wasm 编译、硬件探针仲裁、ARES Plotter 与 27 工具 MCP 规范。
+- [Web IDE](platform/web-ide.md): 零安装浏览器端开发环境、Wasm 编译、硬件探针仲裁、Web GDB/Perfetto、诊断工作台、ARES Plotter 与 35 工具 MCP 规范。
+- [Web IDE 新手实战教程](platform/web-ide-tutorial.md): 从打开网页、新建 App 与导入仓库、全栈真机调试到提交第一个 PR 的端到端图文教程（附 AI 直连纯文本手册 [web-ide-ai-connect.txt](platform/web-ide-ai-connect.txt)）。
 - [样例](samples/README.md): 样例分类、硬件依赖和维护规则。
 - [测试与 CI](tests/README.md): CI、native_sim 与新增测试规范。
 - [Zephyr](zephyr/README.md): Mambo 作为 Zephyr 模块的集成方式。
