@@ -23,6 +23,7 @@ export * from './zephyr-tree-overlay.ts';
 export * from './c-ast-lsp.ts';
 export * from './clang-format-wasm.ts';
 export * from './build-analyzer.ts';
+export * from './stm32-packages.ts';
 export * from './dts-pinout-analyzer.ts';
 export * from './crash-inspector.ts';
 export * from './kconfig-dts-browser.ts';

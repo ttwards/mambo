@@ -11,6 +11,13 @@
  */
 
 import { BOARD_SPECS, type SupportedBoardId } from './types.ts';
+import {
+  buildGpioToPackagePosMap,
+  inferMcuFromDtsText,
+  resolveMcuPackage,
+  type McuPackageSpec,
+  type Stm32PackageIndex,
+} from './stm32-packages.ts';
 
 // ==================== 公共类型定义 ====================
 
@@ -47,6 +54,7 @@ export interface DtsNode {
   line: number;
   endLine: number;
   properties: Map<string, DtsProperty>;
+  deletedProperties?: Set<string>;
   children: DtsNode[];
 }
 
@@ -77,6 +85,10 @@ export interface PinAssignment {
   line: number;
   /** 若来自 pinctrl 定义节点，附带定义行号 */
   pinctrlDefLine?: number;
+  /** 所属外设的有效状态（显式 status="okay" 或未禁用隐式 okay） */
+  status?: 'okay' | 'implicit-okay';
+  /** 芯片物理封装焊球位/脚号（如 UFBGA176 的 M14，LQFP100 的 53） */
+  packagePosition?: string;
 }
 
 export interface DmaAssignment {
@@ -136,6 +148,7 @@ export interface PinoutConflict {
     path: string;
     signal: string;
     line: number;
+    status?: 'okay' | 'implicit-okay';
   }>;
   message: string;
   suggestion: string;
@@ -144,8 +157,13 @@ export interface PinoutConflict {
 export interface BoardPinoutSummary {
   board: string;
   mcu: string;
+  packageType?: string;
+  packageKind?: 'BGA' | 'LQFP';
+  totalPackagePins?: number;
+  gpioPackagePins?: number;
   typicalInterfaces: string[];
   enabledPeripheralCount: number;
+  disabledPeripheralCount?: number;
   categoryCounts: Record<PeripheralCategory, number>;
   usedPinCount: number;
   usedDmaCount: number;
@@ -155,6 +173,7 @@ export interface BoardPinoutSummary {
 
 export interface PinoutAnalysisReport {
   board: string;
+  packageSpec?: McuPackageSpec;
   peripherals: PeripheralInfo[];
   pins: PinAssignment[];
   dmas: DmaAssignment[];
@@ -163,6 +182,13 @@ export interface PinoutAnalysisReport {
   healthScore: number;
   healthGrade: 'excellent' | 'good' | 'warning' | 'critical';
   warnings: string[];
+}
+
+export interface AnalyzePinoutOptions {
+  /** 可选：来自同源 assets/toolchain/stm32-packages.json.gz 的全系列 ST 官方封装索引 */
+  packageIndex?: Stm32PackageIndex | null;
+  /** 可选：显式指定目标 MCU 型号（用于非内置开发板） */
+  mcuHint?: string;
 }
 
 // ==================== 词法器 (Tokenizer) ====================
@@ -469,6 +495,11 @@ class DtsParser {
         this.labelToNode.set(lbl, target);
       }
     }
+    if (src.deletedProperties) {
+      for (const delKey of src.deletedProperties) {
+        target.properties.delete(delKey);
+      }
+    }
     for (const [k, prop] of src.properties.entries()) {
       target.properties.set(k, prop);
     }
@@ -528,6 +559,8 @@ class DtsParser {
         if (dir === '/delete-property/') {
           const propName = this.next().value;
           node.properties.delete(propName);
+          if (!node.deletedProperties) node.deletedProperties = new Set();
+          node.deletedProperties.add(propName);
           this.matchSymbol(';');
           continue;
         }
@@ -693,9 +726,19 @@ class DtsParser {
             continue;
           }
           if (cur.kind === 'ident') {
-            let val = this.next().value;
-            // 函数式宏如 DT_FREQ_M(8) 或 STM32_PINMUX('A', 5, AF5)
-            if (this.peek().kind === 'symbol' && this.peek().value === '(') {
+            const identTok = this.next();
+            let val = identTok.value;
+            // 仅当为合法标识符宏名（非纯数字）且与 '(' 同行紧邻时才按函数式宏拼接，
+            // 避免把 `<&gpioa 0 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>` 中的引脚号 0 误拼成 `0(...)`
+            const isMacroName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(val);
+            const nextTok = this.peek();
+            if (
+              isMacroName &&
+              nextTok.kind === 'symbol' &&
+              nextTok.value === '(' &&
+              nextTok.line === identTok.line &&
+              nextTok.column === identTok.column + val.length
+            ) {
               val += this.readParenExpression();
             }
             cells.push(val);
@@ -1272,23 +1315,37 @@ function resolveBoardMeta(board: string): { mcu: string; typicalInterfaces: stri
 /**
  * 分析 Zephyr 展平设备树 (`zephyr.dts`) 中的启用外设、物理引脚占用、DMA 分配及硬件冲突
  */
-export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutAnalysisReport {
+export function analyzeDeviceTreePinout(
+  dtsText: string,
+  board: string,
+  options?: AnalyzePinoutOptions
+): PinoutAnalysisReport {
   const parsed = parseDeviceTree(dtsText);
   const warnings = [...parsed.warnings];
+
+  const boardMeta = resolveBoardMeta(board);
+  const inferredMcu = options?.mcuHint || (BOARD_SPECS[board as SupportedBoardId]?.mcu) || inferMcuFromDtsText(dtsText);
+  const mcuName = inferredMcu || boardMeta.mcu;
+  const packageSpec = resolveMcuPackage(board, mcuName, options?.packageIndex);
+  const gpioToPackagePos = buildGpioToPackagePosMap(packageSpec);
 
   const peripherals: PeripheralInfo[] = [];
   const allPins: PinAssignment[] = [];
   const allDmas: DmaAssignment[] = [];
+  let disabledPeripheralCount = 0;
 
-  // 递归遍历节点树，提取所有启用外设及其子节点
+  // 递归遍历节点树，严格按有效状态（祖先 disabled 则整棵子树禁用）提取启用外设及其子节点
   const visitNode = (node: DtsNode, parentBus?: PeripheralInfo): void => {
     const status = getNodeStatus(node);
     if (status === 'disabled') {
-      // 显式 disabled 的外设及其子树均跳过
+      if (!isInfrastructureNode(node) && node.fullPath !== '/' && node.name !== 'soc') {
+        disabledPeripheralCount++;
+      }
+      // 显式 disabled 的外设及其子树均跳过，不计入引脚占用与冲突
       return;
     }
 
-    // 根节点或容器节点（soc / pwmleds / leds / buttons / power_en）继续向下遍历
+    // 根节点或容器节点（soc）继续向下遍历
     if (node.fullPath === '/' || node.name === 'soc') {
       for (const child of node.children) {
         visitNode(child, undefined);
@@ -1307,13 +1364,23 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
     const hasDma = node.properties.has('dmas');
     const hasChildren = node.children.length > 0;
 
-    // 若当前已位于启用总线（SPI/I2C/USB/TIM）下，作为总线子设备汇总并记录其引脚
+    // 若当前已位于启用总线（SPI/I2C/USB/TIM/GPIO组）下，作为总线子设备汇总并记录其引脚
     if (parentBus) {
+      const effectiveStatus: 'okay' | 'implicit-okay' =
+        status === 'okay'
+          ? 'okay'
+          : parentBus.status === 'okay'
+            ? 'okay'
+            : 'implicit-okay';
       const childLabel = node.labels[0] || node.name;
       const childPins = [
         ...extractPinctrlPinsFromNode(node, parsed.labelToNode, childLabel, parentBus.category, parentBus.displayName),
         ...extractGpioAssignmentsFromNode(node, childLabel, parentBus.category, parentBus.displayName),
-      ];
+      ].map((p) => ({
+        ...p,
+        status: effectiveStatus,
+        packagePosition: gpioToPackagePos.get(p.pin.toUpperCase())?.pos,
+      }));
       const childDmas = extractDmasFromNode(node, childLabel, parentBus.category);
 
       // 例如 timers5 下的 pwm5：将 pinctrl/dma 直接并入父外设视图，并保留自身子节点标识
@@ -1365,6 +1432,7 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
       return;
     }
 
+    const effectiveStatus: 'okay' | 'implicit-okay' = status === 'okay' ? 'okay' : 'implicit-okay';
     const category = classifyPeripheral(node);
     const displayName = getPreferredDisplayName(node);
     const freqHz =
@@ -1376,7 +1444,11 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
     const pins = [
       ...extractPinctrlPinsFromNode(node, parsed.labelToNode, displayName, category),
       ...extractGpioAssignmentsFromNode(node, displayName, category),
-    ];
+    ].map((p) => ({
+      ...p,
+      status: effectiveStatus,
+      packagePosition: gpioToPackagePos.get(p.pin.toUpperCase())?.pos,
+    }));
     const dmas = extractDmasFromNode(node, displayName, category);
 
     // 若既无 pinctrl、无 gpio、无 dma、无子节点且不属于重要外设，但显式 status="okay"（如 rng/rtc/iwdg），仍纳入启用外设清单
@@ -1391,7 +1463,7 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
       path: node.fullPath,
       category,
       compatible: compats,
-      status: status === 'okay' ? 'okay' : 'implicit-okay',
+      status: effectiveStatus,
       line: node.line,
       frequencyHz: freqHz,
       interrupts: extractInterruptNumbers(node),
@@ -1416,10 +1488,24 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
 
   visitNode(parsed.root);
 
-  // ==================== 冲突检测 ====================
+  // 校验启用引脚是否存在于当前物理封装中
+  if (packageSpec && gpioToPackagePos.size > 0) {
+    const warnedMissing = new Set<string>();
+    for (const pa of allPins) {
+      const upper = pa.pin.toUpperCase();
+      if (!gpioToPackagePos.has(upper) && !warnedMissing.has(upper)) {
+        warnedMissing.add(upper);
+        warnings.push(
+          `启用外设 ${pa.peripheral} 引用了物理引脚 ${upper} (L${pa.line})，但 ${mcuName} (${packageSpec.displayName}) 封装不存在该 GPIO 引脚！`
+        );
+      }
+    }
+  }
+
+  // ==================== 冲突检测（仅针对有效启用 status="okay" / 隐式 okay 节点） ====================
   const conflicts: PinoutConflict[] = [];
 
-  // 1. 物理引脚冲突检测：同一物理引脚被 >=2 个不同逻辑所有者占用
+  // 1. 物理引脚冲突检测：同一物理引脚被 >=2 个不同启用逻辑所有者占用
   const pinsByPhysical = new Map<string, PinAssignment[]>();
   for (const pa of allPins) {
     const arr = pinsByPhysical.get(pa.pin) ?? [];
@@ -1429,7 +1515,7 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
 
   for (const [pin, usages] of pinsByPhysical.entries()) {
     if (usages.length < 2) continue;
-    // 去重完全相同的外设+信号重复声明
+    // 去重完全相同的外设重复声明
     const uniqueOwners = new Map<string, PinAssignment>();
     for (const u of usages) {
       const ownerKey = `${u.peripheralPath}::${u.peripheral}`;
@@ -1449,7 +1535,14 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
       participants.every((p) => p.peripheral === Array.from(distinctRoots)[0] || p.parentPeripheral === Array.from(distinctRoots)[0]);
     if (isParentChildOnly) continue;
 
-    const ownerDesc = participants.map((p) => `${p.peripheral}(${p.signal}, L${p.line})`).join(' 与 ');
+    const pkgPos = gpioToPackagePos.get(pin.toUpperCase())?.pos;
+    const pinLabel = pkgPos ? `${pin} (${packageSpec?.kind === 'BGA' ? '球位 ' : '脚 '}${pkgPos})` : pin;
+    const ownerDesc = participants
+      .map((p) => {
+        const stTag = p.status === 'implicit-okay' ? '默认 okay' : 'status="okay"';
+        return `${p.peripheral}[${stTag}](${p.signal}, L${p.line})`;
+      })
+      .join(' 与 ');
     conflicts.push({
       kind: 'pin-conflict',
       severity: 'error',
@@ -1459,9 +1552,10 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
         path: p.peripheralPath,
         signal: p.signal,
         line: p.line,
+        status: p.status ?? 'okay',
       })),
-      message: `物理引脚 ${pin} 发生复用冲突：被 ${ownerDesc} 同时占用`,
-      suggestion: `请检查设备树 overlay，将其中一个外设的 ${pin} 映射改至其他可用复用引脚，或将未使用的外设设为 status = "disabled"。`,
+      message: `启用引脚冲突：${pinLabel} 被 ${ownerDesc} 同时占用`,
+      suggestion: `请检查设备树 overlay，将其中一个启用外设的 ${pin} 映射改至空闲引脚，或将未使用的外设/LED 节点显式设为 status = "disabled"。`,
     });
   }
 
@@ -1527,12 +1621,16 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
           ? 'warning'
           : 'critical';
 
-  const boardMeta = resolveBoardMeta(board);
   const boardSummary: BoardPinoutSummary = {
     board,
-    mcu: boardMeta.mcu,
+    mcu: mcuName,
+    packageType: packageSpec?.displayName,
+    packageKind: packageSpec?.kind,
+    totalPackagePins: packageSpec?.nominalPinCount,
+    gpioPackagePins: packageSpec?.gpioCount,
     typicalInterfaces: boardMeta.typicalInterfaces,
     enabledPeripheralCount: peripherals.length,
+    disabledPeripheralCount,
     categoryCounts,
     usedPinCount: pinsByPhysical.size,
     usedDmaCount: allDmas.length,
@@ -1546,6 +1644,7 @@ export function analyzeDeviceTreePinout(dtsText: string, board: string): PinoutA
 
   return {
     board,
+    packageSpec,
     peripherals,
     pins: allPins,
     dmas: allDmas,

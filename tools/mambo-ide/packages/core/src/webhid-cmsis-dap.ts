@@ -357,10 +357,36 @@ class BridgedHidDevice implements HidDeviceLike {
 
   async close(): Promise<void> {
     if (this.opened) {
-      this.channel.postMessage({ type: 'hid.close', sessionId: this.sessionId });
       this.opened = false;
+      const id = `hid-close-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.channel.removeEventListener('message', onMsg);
+          resolve();
+        };
+        const timer = setTimeout(finish, 1000);
+        const onMsg = (ev: MessageEvent<Record<string, unknown>>) => {
+          const msg = ev.data;
+          if (!msg || msg.id !== id || msg.type !== 'hid.closed') return;
+          finish();
+        };
+        this.channel.addEventListener('message', onMsg);
+        try {
+          this.channel.postMessage({ type: 'hid.close', id, sessionId: this.sessionId });
+        } catch {
+          finish();
+        }
+      });
     }
-    this.channel.close();
+    try {
+      this.channel.close();
+    } catch {
+      // ignore
+    }
   }
 
   async sendReport(reportId: number, data: BufferSource): Promise<void> {
@@ -536,15 +562,20 @@ export class WebHidCmsisDapDriver {
 
   public async open(): Promise<void> {
     this.closed = false;
-    if (!this.device.opened) {
-      await this.device.open();
+    try {
+      if (!this.device.opened) {
+        await this.device.open();
+      }
+      this.device.addEventListener('inputreport', this.onInputReport);
+    } catch (err) {
+      await this.close().catch(() => {});
+      throw err;
     }
-    this.device.addEventListener('inputreport', this.onInputReport);
   }
 
   public async close(): Promise<void> {
     if (this.connected) {
-      await this.dapCommand(new Uint8Array([DAP_DISCONNECT])).catch(() => {});
+      await this.dapCommand(new Uint8Array([DAP_DISCONNECT]), 300).catch(() => {});
       this.connected = false;
     }
     this.closed = true;
@@ -554,7 +585,10 @@ export class WebHidCmsisDapDriver {
     }
     this.rxQueue.length = 0;
     if (this.device.opened) {
-      await this.device.close().catch(() => {});
+      await Promise.race([
+        this.device.close().catch(() => {}),
+        sleep(800),
+      ]);
     }
   }
 

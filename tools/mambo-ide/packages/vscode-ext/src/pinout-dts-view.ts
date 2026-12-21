@@ -13,16 +13,39 @@ export type PinPeripheralCategory =
   | 'GPIO'
   | 'OTHER';
 
+export interface PinoutPackagePinSpec {
+  pos: string;
+  name: string;
+  gpio?: string;
+  kind: 'gpio' | 'power' | 'control';
+}
+
+export interface PinoutPackageSpec {
+  id: string;
+  displayName: string;
+  kind: 'BGA' | 'LQFP';
+  nominalPinCount: number;
+  totalPositions: number;
+  gpioCount: number;
+  rows?: string[];
+  cols?: number;
+  pinsPerSide?: number;
+  pins: PinoutPackagePinSpec[];
+}
+
 export interface PinoutPinEntry {
   pin: string;
   port: string;
   pinNumber: number;
   packagePin?: number;
+  /** 物理封装焊球位（如 M14）或 LQFP 脚号（如 53） */
+  packagePosition?: string;
   peripheral: string;
   signal?: string;
   category: PinPeripheralCategory;
   altFunction?: string;
   deviceLabel?: string;
+  status?: 'okay' | 'implicit-okay' | 'disabled';
   conflict?: boolean;
   conflictWith?: string[];
   dtsFile?: string;
@@ -38,7 +61,7 @@ export interface PinoutPeripheralCard {
   params: Array<{ key: string; value: string }>;
   pins: string[];
   dmaSummary?: string;
-  status?: 'okay' | 'disabled' | 'conflict';
+  status?: 'okay' | 'implicit-okay' | 'disabled' | 'conflict';
   dtsFile?: string;
   dtsLine?: number;
 }
@@ -56,8 +79,16 @@ export interface PinoutDmaAllocation {
 }
 
 export interface PinoutConflictItem {
+  kind?: 'pin-conflict' | 'dma-conflict';
   pin: string;
+  packagePosition?: string;
   peripherals: string[];
+  participants?: Array<{
+    peripheral: string;
+    signal?: string;
+    line?: number;
+    status?: 'okay' | 'implicit-okay';
+  }>;
   reason?: string;
   dtsFile?: string;
   dtsLine?: number;
@@ -68,6 +99,9 @@ export interface PinoutDtsReport {
   boardDisplayName?: string;
   mcu: string;
   packageType?: string;
+  packageKind?: 'BGA' | 'LQFP';
+  packageSpec?: PinoutPackageSpec;
+  overlayApplied?: string[];
   dtsPath?: string;
   pins: PinoutPinEntry[];
   peripherals: PinoutPeripheralCard[];
@@ -105,6 +139,8 @@ export function detectPinConflicts(report: PinoutDtsReport): PinoutConflictItem[
   }
   const byPin = new Map<string, PinoutPinEntry[]>();
   for (const p of report.pins) {
+    // 显式 disabled 的外设不占用物理引脚，不参与冲突检测
+    if (p.status === 'disabled') continue;
     const key = p.pin.toUpperCase();
     const arr = byPin.get(key) ?? [];
     arr.push(p);
@@ -120,9 +156,17 @@ export function detectPinConflicts(report: PinoutDtsReport): PinoutConflictItem[
     );
     if (flagged || uniquePeriphs.length > 1) {
       out.push({
+        kind: 'pin-conflict',
         pin,
+        packagePosition: entries[0]?.packagePosition,
         peripherals: uniquePeriphs,
-        reason: `引脚 ${pin} 被多个外设同时占用 (${uniquePeriphs.join(' vs ')})`,
+        participants: entries.map((e) => ({
+          peripheral: e.peripheral,
+          signal: e.signal,
+          line: e.dtsLine,
+          status: e.status === 'implicit-okay' ? 'implicit-okay' : 'okay',
+        })),
+        reason: `启用引脚 ${pin}${entries[0]?.packagePosition ? ` (${entries[0].packagePosition})` : ''} 被多个外设同时占用 (${uniquePeriphs.join(' vs ')})`,
         dtsFile: entries[0]?.dtsFile ?? report.dtsPath,
         dtsLine: entries[0]?.dtsLine,
       });
@@ -201,12 +245,23 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       if (next) {
         this.report = next;
         const conflicts = detectPinConflicts(next);
+        const pinConflicts = conflicts.filter((c) => c.kind !== 'dma-conflict').length;
+        const dmaConflicts = conflicts.filter((c) => c.kind === 'dma-conflict').length;
+        const uniquePins = new Set(next.pins.filter((p) => p.status !== 'disabled').map((p) => p.pin.toUpperCase())).size;
+        const pkgLabel = next.packageType ? ` (${next.packageType})` : '';
+        const overlaySuffix =
+          next.overlayApplied && next.overlayApplied.length > 0
+            ? ` · 已实时叠加 ${next.overlayApplied.join(', ')}`
+            : '';
         this.notice =
           conflicts.length > 0
-            ? { level: 'error', text: `检测到 ${conflicts.length} 处引脚/外设复用冲突，请检查高亮引脚！` }
+            ? {
+                level: 'error',
+                text: `检测到 ${pinConflicts} 处启用引脚冲突${dmaConflicts > 0 ? ` + ${dmaConflicts} 处 DMA 冲突` : ''}，请检查红色高亮球位/引脚！${overlaySuffix}`,
+              }
             : {
                 level: 'ok',
-                text: `已解析 ${next.mcu}：${next.pins.length} 个已分配引脚，${next.peripherals.length} 个活跃外设，0 冲突`,
+                text: `已解析 ${next.mcu}${pkgLabel}：${uniquePins} 个启用引脚，${next.peripherals.length} 个活跃外设，0 冲突${overlaySuffix}`,
               };
       } else {
         this.notice = { level: 'warn', text: '未找到可用的 zephyr.dts，请先执行构建或加载板卡基线。' };
@@ -435,13 +490,65 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
     }
     .chip-svg {
       width: 100%;
-      max-width: 680px;
       height: auto;
-      max-height: 100%;
       display: block;
+      transform-origin: center top;
+      transition: transform 0.12s ease;
+    }
+    .legend-bar {
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--vscode-panel-border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 10.5px;
+      color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+      flex-shrink: 0;
+    }
+    .legend-items {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .legend-swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      border: 1px solid rgba(128,128,128,0.45);
+    }
+    .status-pill {
+      padding: 1px 6px;
+      border-radius: 9px;
+      font-size: 10px;
+      font-family: var(--mambo-mono-font);
+      border: 1px solid transparent;
+    }
+    .status-pill.okay {
+      background: rgba(56, 161, 105, 0.16);
+      color: var(--vscode-charts-green, #4ec9b0);
+      border-color: rgba(56, 161, 105, 0.45);
+    }
+    .status-pill.implicit {
+      background: rgba(55, 148, 255, 0.14);
+      color: var(--vscode-charts-blue, #3794ff);
+      border-color: rgba(55, 148, 255, 0.4);
+    }
+    .status-pill.conflict {
+      background: rgba(241, 76, 76, 0.2);
+      color: var(--vscode-errorForeground, #f14c4c);
+      border-color: var(--vscode-errorForeground, #f14c4c);
     }
     .pin-node { cursor: pointer; }
-    .pin-node:hover .pin-pill { opacity: 0.9; stroke-width: 2; }
+    .pin-node:hover .pin-pill { opacity: 0.92; stroke-width: 2; }
     @keyframes conflictRing {
       0% { stroke-opacity: 0.95; stroke-width: 2; }
       50% { stroke-opacity: 0.25; stroke-width: 5; }
@@ -631,7 +738,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         <button class="cat-chip" data-cat="GPIO">GPIO</button>
       </div>
       <div class="group">
-        <button id="modeLqfpBtn" class="primary">LQFP 封装图</button>
+        <button id="modePkgBtn" class="primary">物理封装图</button>
         <button id="modePortBtn">PA..PI 端口图</button>
       </div>
     </div>
@@ -642,8 +749,22 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
   <div class="main-split">
     <div class="left-pane">
       <div class="pane-subbar">
-        <span id="diagramTitle">交互式芯片引脚封装分布图</span>
-        <span style="opacity:0.75;">点击任意引脚定位右侧外设与 DTS 行</span>
+        <span id="diagramTitle">交互式真实物理芯片封装图</span>
+        <div class="group">
+          <button id="zoomOutBtn" title="缩小封装图">-</button>
+          <span id="zoomLabel" class="mono" style="min-width:38px;text-align:center;">100%</span>
+          <button id="zoomInBtn" title="放大封装图">+</button>
+          <button id="zoomResetBtn" title="重置缩放">适配</button>
+        </div>
+      </div>
+      <div class="legend-bar">
+        <div class="legend-items">
+          <span class="legend-item"><span class="legend-swatch" style="background:#3b82f6;"></span>已启用外设 (okay)</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#ef4444;"></span>启用引脚冲突</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:rgba(148,163,184,0.22);"></span>空闲 GPIO</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:rgba(100,116,139,0.55);"></span>电源 / GND / 控制</span>
+        </div>
+        <span style="opacity:0.78;">点击任意球位/引脚定位右侧外设与 DTS 行</span>
       </div>
       <div class="svg-stage" id="diagramStage"></div>
       <div class="pin-selection-bar" id="pinSelectionBar">
@@ -681,8 +802,12 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         searchInput: document.getElementById('searchInput'),
         refreshBtn: document.getElementById('refreshBtn'),
         categoryChips: document.getElementById('categoryChips'),
-        modeLqfpBtn: document.getElementById('modeLqfpBtn'),
+        modePkgBtn: document.getElementById('modePkgBtn'),
         modePortBtn: document.getElementById('modePortBtn'),
+        zoomOutBtn: document.getElementById('zoomOutBtn'),
+        zoomInBtn: document.getElementById('zoomInBtn'),
+        zoomResetBtn: document.getElementById('zoomResetBtn'),
+        zoomLabel: document.getElementById('zoomLabel'),
         noticeBar: document.getElementById('noticeBar'),
         diagramTitle: document.getElementById('diagramTitle'),
         diagramStage: document.getElementById('diagramStage'),
@@ -696,8 +821,10 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       let currentState = null;
       let activeCategory = 'ALL';
       let searchText = '';
-      let layoutMode = 'lqfp';
+      let layoutMode = 'package';
+      let zoomScale = 1;
       let selectedPin = null;
+      let selectedPinName = '';
       let selectedPeripheral = '';
 
       els.refreshBtn.addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
@@ -714,18 +841,27 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           renderAll();
         });
       });
-      els.modeLqfpBtn.addEventListener('click', () => {
-        layoutMode = 'lqfp';
-        els.modeLqfpBtn.classList.add('primary');
+      els.modePkgBtn.addEventListener('click', () => {
+        layoutMode = 'package';
+        els.modePkgBtn.classList.add('primary');
         els.modePortBtn.classList.remove('primary');
         renderDiagram();
       });
       els.modePortBtn.addEventListener('click', () => {
         layoutMode = 'ports';
         els.modePortBtn.classList.add('primary');
-        els.modeLqfpBtn.classList.remove('primary');
+        els.modePkgBtn.classList.remove('primary');
         renderDiagram();
       });
+      function updateZoom(next) {
+        zoomScale = Math.max(0.6, Math.min(2.4, Math.round(next * 10) / 10));
+        if (els.zoomLabel) els.zoomLabel.textContent = Math.round(zoomScale * 100) + '%';
+        const svg = els.diagramStage.querySelector('svg');
+        if (svg) svg.style.transform = zoomScale === 1 ? '' : 'scale(' + zoomScale + ')';
+      }
+      els.zoomOutBtn.addEventListener('click', () => updateZoom(zoomScale - 0.2));
+      els.zoomInBtn.addEventListener('click', () => updateZoom(zoomScale + 0.2));
+      els.zoomResetBtn.addEventListener('click', () => updateZoom(1));
       els.jumpPinDtsBtn.addEventListener('click', () => {
         if (!selectedPin) return;
         vscode.postMessage({
@@ -740,60 +876,325 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         if (!searchText) return true;
         return (
           p.pin.toLowerCase().includes(searchText) ||
+          (p.packagePosition && p.packagePosition.toLowerCase().includes(searchText)) ||
           p.peripheral.toLowerCase().includes(searchText) ||
           (p.signal && p.signal.toLowerCase().includes(searchText)) ||
           (p.deviceLabel && p.deviceLabel.toLowerCase().includes(searchText))
         );
       }
 
-      function selectPinEntry(pinObj) {
-        selectedPin = pinObj;
-        selectedPeripheral = pinObj ? pinObj.peripheral : '';
-        renderSelectionBar();
+      function selectPinEntries(pinName, entries, pkgPos, rawLabel) {
+        selectedPinName = pinName ? pinName.toUpperCase() : '';
+        selectedPin = entries && entries.length > 0 ? entries[0] : {
+          pin: pinName || rawLabel || '',
+          packagePosition: pkgPos,
+          peripheral: '空闲 / 非外设引脚',
+          signal: rawLabel && rawLabel !== pinName ? rawLabel : '',
+          category: 'OTHER',
+        };
+        selectedPeripheral = entries && entries.length > 0 ? entries[0].peripheral : '';
+        renderSelectionBar(entries || []);
         renderDiagram();
         renderPeripherals();
       }
 
-      function renderSelectionBar() {
+      function selectPinEntry(pinObj) {
+        if (!pinObj) {
+          selectPinEntries('', [], undefined, '');
+          return;
+        }
+        const allForPin =
+          currentState && currentState.report && Array.isArray(currentState.report.pins)
+            ? currentState.report.pins.filter((x) => x.pin.toUpperCase() === pinObj.pin.toUpperCase())
+            : [pinObj];
+        selectPinEntries(pinObj.pin, allForPin.length > 0 ? allForPin : [pinObj], pinObj.packagePosition, pinObj.pin);
+      }
+
+      function renderSelectionBar(entriesOverride) {
         if (!selectedPin) {
-          els.selectedPinInfo.textContent = '点击芯片引脚查看复用功能与设备树定位';
+          els.selectedPinInfo.textContent = '点击芯片球位/引脚查看复用功能、启用状态与设备树定位';
           els.jumpPinDtsBtn.style.display = 'none';
           return;
         }
-        const desc = [
-          selectedPin.pin,
-          selectedPin.peripheral + (selectedPin.signal ? '.' + selectedPin.signal : ''),
-          selectedPin.altFunction || '',
-          selectedPin.deviceLabel ? '→ ' + selectedPin.deviceLabel : '',
-          selectedPin.conflict ? '⚠ 引脚冲突' : '',
-        ]
-          .filter(Boolean)
-          .join(' · ');
-        els.selectedPinInfo.textContent = desc;
-        els.jumpPinDtsBtn.style.display = selectedPin.dtsLine ? 'inline-block' : 'none';
-        if (selectedPin.dtsLine) {
-          els.jumpPinDtsBtn.textContent = '跳转 zephyr.dts:' + selectedPin.dtsLine;
+        const entries = Array.isArray(entriesOverride)
+          ? entriesOverride
+          : currentState && currentState.report && selectedPinName
+            ? currentState.report.pins.filter((x) => x.pin.toUpperCase() === selectedPinName)
+            : [selectedPin];
+
+        const posTag = selectedPin.packagePosition ? ' [' + selectedPin.packagePosition + ']' : '';
+        if (entries.length === 0) {
+          els.selectedPinInfo.textContent = selectedPin.pin + posTag + ' · 空闲可用 GPIO / 芯片控制电源引脚';
+          els.jumpPinDtsBtn.style.display = 'none';
+          return;
+        }
+        if (entries.length > 1) {
+          const owners = entries
+            .map((e) => e.peripheral + (e.signal ? '.' + e.signal : '') + (e.status === 'implicit-okay' ? ' [默认okay]' : ' [okay]'))
+            .join(' vs ');
+          els.selectedPinInfo.textContent = '⚠ 冲突 ' + selectedPin.pin + posTag + ' · ' + owners;
+        } else {
+          const e = entries[0];
+          const stTag = e.status === 'implicit-okay' ? '[默认 okay]' : e.status === 'disabled' ? '[disabled]' : '[status="okay"]';
+          const desc = [
+            e.pin + posTag,
+            e.peripheral + (e.signal ? '.' + e.signal : ''),
+            stTag,
+            e.altFunction || '',
+            e.deviceLabel ? '→ ' + e.deviceLabel : '',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          els.selectedPinInfo.textContent = desc;
+        }
+        const line = entries[0] && entries[0].dtsLine;
+        els.jumpPinDtsBtn.style.display = line ? 'inline-block' : 'none';
+        if (line) {
+          els.jumpPinDtsBtn.textContent = '跳转 zephyr.dts:' + line;
         }
       }
 
-      function renderLqfpSvg(report, pins) {
+      function buildPinLookupMap(pins) {
+        const byPin = new Map();
+        for (const p of pins) {
+          if (p.status === 'disabled') continue;
+          const k = p.pin.toUpperCase();
+          if (!byPin.has(k)) byPin.set(k, []);
+          byPin.get(k).push(p);
+        }
+        return byPin;
+      }
+
+      function renderBgaSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter) {
         const svgNS = 'http://www.w3.org/2000/svg';
         const svg = document.createElementNS(svgNS, 'svg');
         svg.setAttribute('class', 'chip-svg');
 
-        const perSide = Math.max(4, Math.ceil(pins.length / 4));
-        const pitch = 28;
-        const bodySide = Math.max(180, perSide * pitch + 24);
+        const rows = Array.isArray(pkgSpec.rows) && pkgSpec.rows.length > 0
+          ? pkgSpec.rows
+          : Array.from(new Set(pkgSpec.pins.map((p) => p.pos.replace(/\d+$/, '')))).sort();
+        const cols = pkgSpec.cols || Math.max(...pkgSpec.pins.map((p) => Number(p.pos.replace(/^[A-Z]+/, '')) || 1));
+
+        const cell = 38;
+        const marginLeft = 36;
+        const marginTop = 58;
+        const marginRight = 20;
+        const marginBottom = 26;
+        const gridW = cols * cell;
+        const gridH = rows.length * cell;
+        const totalW = marginLeft + gridW + marginRight;
+        const totalH = marginTop + gridH + marginBottom;
+        svg.setAttribute('viewBox', '0 0 ' + totalW + ' ' + totalH);
+        svg.style.maxWidth = Math.max(560, totalW) + 'px';
+
+        // 顶部芯片丝印信息
+        const titleTxt = document.createElementNS(svgNS, 'text');
+        titleTxt.setAttribute('x', String(marginLeft + gridW / 2));
+        titleTxt.setAttribute('y', '20');
+        titleTxt.setAttribute('text-anchor', 'middle');
+        titleTxt.setAttribute('fill', 'currentColor');
+        titleTxt.setAttribute('font-size', '14');
+        titleTxt.setAttribute('font-weight', '700');
+        titleTxt.textContent = (report.mcu || 'STM32') + ' · ' + pkgSpec.displayName + ' (' + pkgSpec.totalPositions + ' 球 / ' + pkgSpec.gpioCount + ' GPIO)';
+        svg.appendChild(titleTxt);
+
+        // BGA 封装底板
+        const boardRect = document.createElementNS(svgNS, 'rect');
+        boardRect.setAttribute('x', String(marginLeft - 8));
+        boardRect.setAttribute('y', String(marginTop - 8));
+        boardRect.setAttribute('width', String(gridW + 16));
+        boardRect.setAttribute('height', String(gridH + 16));
+        boardRect.setAttribute('rx', '12');
+        boardRect.setAttribute('fill', 'var(--vscode-editorWidget-background, #1a202c)');
+        boardRect.setAttribute('stroke', 'var(--vscode-panel-border, #555)');
+        boardRect.setAttribute('stroke-width', '2');
+        svg.appendChild(boardRect);
+
+        // A1 角定位金三角
+        const a1Tri = document.createElementNS(svgNS, 'polygon');
+        const ax = marginLeft - 6;
+        const ay = marginTop - 6;
+        a1Tri.setAttribute('points', ax + ',' + ay + ' ' + (ax + 16) + ',' + ay + ' ' + ax + ',' + (ay + 16));
+        a1Tri.setAttribute('fill', '#f59e0b');
+        svg.appendChild(a1Tri);
+
+        // 列号 1..cols
+        for (let c = 1; c <= cols; c++) {
+          const cx = marginLeft + (c - 0.5) * cell;
+          const lbl = document.createElementNS(svgNS, 'text');
+          lbl.setAttribute('x', String(cx));
+          lbl.setAttribute('y', String(marginTop - 14));
+          lbl.setAttribute('text-anchor', 'middle');
+          lbl.setAttribute('fill', 'currentColor');
+          lbl.setAttribute('opacity', '0.68');
+          lbl.setAttribute('font-size', '10.5');
+          lbl.setAttribute('font-weight', '600');
+          lbl.textContent = String(c);
+          svg.appendChild(lbl);
+        }
+
+        // 行号 A..R
+        const rowIndexMap = new Map();
+        rows.forEach((r, idx) => {
+          rowIndexMap.set(r, idx);
+          const cy = marginTop + (idx + 0.5) * cell + 3.5;
+          const lbl = document.createElementNS(svgNS, 'text');
+          lbl.setAttribute('x', String(marginLeft - 16));
+          lbl.setAttribute('y', String(cy));
+          lbl.setAttribute('text-anchor', 'middle');
+          lbl.setAttribute('fill', 'currentColor');
+          lbl.setAttribute('opacity', '0.68');
+          lbl.setAttribute('font-size', '10.5');
+          lbl.setAttribute('font-weight', '600');
+          lbl.textContent = r;
+          svg.appendChild(lbl);
+        });
+
+        for (const ball of pkgSpec.pins) {
+          const m = ball.pos.match(/^([A-Z]+)(\d+)$/i);
+          if (!m) continue;
+          const rIdx = rowIndexMap.get(m[1].toUpperCase());
+          const cIdx = Number(m[2]) - 1;
+          if (rIdx === undefined || cIdx < 0) continue;
+
+          const cx = marginLeft + (cIdx + 0.5) * cell;
+          const cy = marginTop + (rIdx + 0.5) * cell;
+          const gpioKey = ball.gpio ? ball.gpio.toUpperCase() : '';
+          const assigned = gpioKey ? byPin.get(gpioKey) || [] : [];
+          const isAssigned = assigned.length > 0;
+          const isConflict = Boolean(gpioKey && (conflictPinSet.has(gpioKey) || assigned.some((a) => a.conflict) || assigned.length > 1));
+          const isSelected = Boolean(selectedPinName && gpioKey && selectedPinName === gpioKey) ||
+            Boolean(selectedPin && selectedPin.packagePosition === ball.pos && !gpioKey);
+
+          let matchedFilter = true;
+          if (hasActiveFilter) {
+            if (isAssigned) {
+              matchedFilter = assigned.some(matchesPin);
+            } else if (searchText) {
+              matchedFilter =
+                ball.name.toLowerCase().includes(searchText) ||
+                ball.pos.toLowerCase().includes(searchText);
+            } else {
+              matchedFilter = false;
+            }
+          }
+
+          const g = document.createElementNS(svgNS, 'g');
+          g.setAttribute('class', 'pin-node');
+          if (hasActiveFilter && !matchedFilter) {
+            g.setAttribute('opacity', '0.22');
+          }
+
+          const r = ball.kind === 'gpio' ? 15.5 : 12;
+          let fill = 'rgba(100, 116, 139, 0.28)';
+          let stroke = 'rgba(148, 163, 184, 0.42)';
+          let textFill = 'currentColor';
+
+          if (isConflict) {
+            fill = '#ef4444';
+            stroke = '#fecaca';
+            textFill = '#ffffff';
+          } else if (isAssigned) {
+            fill = CAT_COLORS[assigned[0].category] || CAT_COLORS.OTHER;
+            stroke = 'rgba(255,255,255,0.45)';
+            textFill = '#ffffff';
+          } else if (ball.kind === 'gpio') {
+            fill = 'rgba(148, 163, 184, 0.14)';
+            stroke = 'rgba(148, 163, 184, 0.48)';
+          } else if (ball.kind === 'power') {
+            fill = ball.name.startsWith('VSS') ? 'rgba(51, 65, 85, 0.55)' : 'rgba(234, 179, 8, 0.22)';
+            stroke = ball.name.startsWith('VSS') ? 'rgba(100, 116, 139, 0.4)' : 'rgba(234, 179, 8, 0.55)';
+          } else {
+            fill = 'rgba(168, 85, 247, 0.2)';
+            stroke = 'rgba(168, 85, 247, 0.5)';
+          }
+
+          if (isConflict) {
+            const ring = document.createElementNS(svgNS, 'circle');
+            ring.setAttribute('cx', String(cx));
+            ring.setAttribute('cy', String(cy));
+            ring.setAttribute('r', String(r + 3.5));
+            ring.setAttribute('fill', 'none');
+            ring.setAttribute('stroke', '#ef4444');
+            ring.setAttribute('class', 'pin-conflict-ring');
+            g.appendChild(ring);
+          }
+
+          const circle = document.createElementNS(svgNS, 'circle');
+          circle.setAttribute('class', 'pin-pill');
+          circle.setAttribute('cx', String(cx));
+          circle.setAttribute('cy', String(cy));
+          circle.setAttribute('r', String(r));
+          circle.setAttribute('fill', fill);
+          circle.setAttribute('stroke', isSelected ? '#ffffff' : stroke);
+          circle.setAttribute('stroke-width', isSelected ? '2.5' : '1.1');
+          g.appendChild(circle);
+
+          const label = document.createElementNS(svgNS, 'text');
+          label.setAttribute('x', String(cx));
+          label.setAttribute('y', String(isAssigned ? cy - 1 : cy + 3));
+          label.setAttribute('text-anchor', 'middle');
+          label.setAttribute('fill', textFill);
+          label.setAttribute('font-size', ball.kind === 'gpio' ? '8.5' : '7');
+          label.setAttribute('font-weight', isAssigned || isConflict ? '700' : '500');
+          label.setAttribute('opacity', isAssigned || isConflict ? '1' : ball.kind === 'gpio' ? '0.72' : '0.6');
+          const shortName = ball.kind === 'gpio'
+            ? ball.name
+            : ball.name.replace(/^VSS.*/, 'GND').replace(/^VDDA/, 'VDDA').replace(/^VDD.*/, 'VDD').slice(0, 5);
+          label.textContent = shortName;
+          g.appendChild(label);
+
+          if (isAssigned) {
+            const sub = document.createElementNS(svgNS, 'text');
+            sub.setAttribute('x', String(cx));
+            sub.setAttribute('y', String(cy + 8.5));
+            sub.setAttribute('text-anchor', 'middle');
+            sub.setAttribute('fill', '#ffffff');
+            sub.setAttribute('font-size', '6.5');
+            sub.setAttribute('font-weight', '600');
+            sub.textContent = isConflict ? '⚠冲突' : assigned[0].peripheral.slice(0, 6);
+            g.appendChild(sub);
+          }
+
+          const title = document.createElementNS(svgNS, 'title');
+          if (isAssigned) {
+            const owners = assigned
+              .map((a) => a.peripheral + (a.signal ? '.' + a.signal : '') + (a.status === 'implicit-okay' ? ' [默认okay]' : ' [okay]'))
+              .join(' vs ');
+            title.textContent = '球位 ' + ball.pos + ' · ' + ball.name + ' -> ' + owners + (isConflict ? ' [冲突]' : '');
+          } else {
+            title.textContent = '球位 ' + ball.pos + ' · ' + ball.name + (ball.kind === 'gpio' ? ' (空闲 GPIO)' : ' (' + ball.kind + ')');
+          }
+          g.appendChild(title);
+
+          g.addEventListener('click', () => {
+            selectPinEntries(ball.gpio || ball.name, assigned, ball.pos, ball.name);
+          });
+          svg.appendChild(g);
+        }
+
+        return svg;
+      }
+
+      function renderLqfpSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter) {
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('class', 'chip-svg');
+
+        const allPins = pkgSpec.pins;
+        const perSide = pkgSpec.pinsPerSide || Math.max(4, Math.ceil(allPins.length / 4));
+        const pitch = perSide >= 30 ? 15 : 20;
+        const bodySide = Math.max(240, perSide * pitch + 28);
         const padX = 165;
-        const padY = 95;
+        const padY = 120;
         const totalW = bodySide + padX * 2;
         const totalH = bodySide + padY * 2;
         svg.setAttribute('viewBox', '0 0 ' + totalW + ' ' + totalH);
+        svg.style.maxWidth = Math.max(660, totalW) + 'px';
 
         const bodyX = padX;
         const bodyY = padY;
 
-        // 芯片本体
         const body = document.createElementNS(svgNS, 'rect');
         body.setAttribute('x', String(bodyX));
         body.setAttribute('y', String(bodyY));
@@ -805,22 +1206,21 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         body.setAttribute('stroke-width', '2');
         svg.appendChild(body);
 
-        // Pin 1 凹点标记
+        // Pin 1 凹点标记（左上角，逆时针 1..N）
         const notch = document.createElementNS(svgNS, 'circle');
-        notch.setAttribute('cx', String(bodyX + 20));
-        notch.setAttribute('cy', String(bodyY + 20));
-        notch.setAttribute('r', '5');
-        notch.setAttribute('fill', 'var(--vscode-charts-blue, #3794ff)');
-        notch.setAttribute('opacity', '0.75');
+        notch.setAttribute('cx', String(bodyX + 22));
+        notch.setAttribute('cy', String(bodyY + 22));
+        notch.setAttribute('r', '6');
+        notch.setAttribute('fill', '#f59e0b');
+        notch.setAttribute('opacity', '0.85');
         svg.appendChild(notch);
 
-        // 丝印型号
         const mcuText = document.createElementNS(svgNS, 'text');
         mcuText.setAttribute('x', String(bodyX + bodySide / 2));
-        mcuText.setAttribute('y', String(bodyY + bodySide / 2 - 8));
+        mcuText.setAttribute('y', String(bodyY + bodySide / 2 - 12));
         mcuText.setAttribute('text-anchor', 'middle');
         mcuText.setAttribute('fill', 'currentColor');
-        mcuText.setAttribute('font-size', '15');
+        mcuText.setAttribute('font-size', '18');
         mcuText.setAttribute('font-weight', '700');
         mcuText.textContent = report.mcu || 'STM32';
         svg.appendChild(mcuText);
@@ -830,71 +1230,110 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         pkgText.setAttribute('y', String(bodyY + bodySide / 2 + 12));
         pkgText.setAttribute('text-anchor', 'middle');
         pkgText.setAttribute('fill', 'currentColor');
-        pkgText.setAttribute('opacity', '0.7');
-        pkgText.setAttribute('font-size', '11');
-        pkgText.textContent = (report.packageType || 'LQFP') + ' · ' + pins.length + ' pins';
+        pkgText.setAttribute('opacity', '0.78');
+        pkgText.setAttribute('font-size', '12.5');
+        pkgText.textContent = pkgSpec.displayName + ' · ' + pkgSpec.totalPositions + ' pins (' + pkgSpec.gpioCount + ' GPIO)';
         svg.appendChild(pkgText);
 
-        const conflictSet = new Set(
-          (currentState && currentState.conflicts ? currentState.conflicts : []).map((c) => c.pin.toUpperCase())
-        );
+        const usedText = document.createElementNS(svgNS, 'text');
+        usedText.setAttribute('x', String(bodyX + bodySide / 2));
+        usedText.setAttribute('y', String(bodyY + bodySide / 2 + 32));
+        usedText.setAttribute('text-anchor', 'middle');
+        usedText.setAttribute('fill', 'currentColor');
+        usedText.setAttribute('opacity', '0.62');
+        usedText.setAttribute('font-size', '11');
+        usedText.textContent = '已启用 ' + byPin.size + ' GPIO · 空闲 ' + Math.max(0, pkgSpec.gpioCount - byPin.size) + ' GPIO';
+        svg.appendChild(usedText);
 
-        pins.forEach((p, i) => {
-          const side = Math.floor(i / perSide) % 4; // 0:left, 1:bottom, 2:right, 3:top
+        allPins.forEach((pinSpec, i) => {
+          // 标准 JEDEC LQFP 逆时针顺序：
+          // 0=左侧(从上到下), 1=底侧(从左到右), 2=右侧(从下到上), 3=顶侧(从右到左)
+          const side = Math.floor(i / perSide) % 4;
           const idxInSide = i % perSide;
-          const offset = 18 + idxInSide * pitch;
-          const isConflict = Boolean(p.conflict || conflictSet.has(p.pin.toUpperCase()));
-          const color = isConflict ? '#ef4444' : CAT_COLORS[p.category] || CAT_COLORS.OTHER;
-          const isSelected = selectedPin && selectedPin.pin === p.pin;
+          const offset =
+            side === 0 || side === 1
+              ? 16 + idxInSide * pitch
+              : 16 + (perSide - 1 - idxInSide) * pitch;
+
+          const gpioKey = pinSpec.gpio ? pinSpec.gpio.toUpperCase() : '';
+          const assigned = gpioKey ? byPin.get(gpioKey) || [] : [];
+          const isAssigned = assigned.length > 0;
+          const isConflict = Boolean(gpioKey && (conflictPinSet.has(gpioKey) || assigned.some((a) => a.conflict) || assigned.length > 1));
+          const isSelected = Boolean(selectedPinName && gpioKey && selectedPinName === gpioKey) ||
+            Boolean(selectedPin && selectedPin.packagePosition === pinSpec.pos && !gpioKey);
+
+          let matchedFilter = true;
+          if (hasActiveFilter) {
+            if (isAssigned) matchedFilter = assigned.some(matchesPin);
+            else if (searchText) {
+              matchedFilter =
+                pinSpec.name.toLowerCase().includes(searchText) ||
+                pinSpec.pos.toLowerCase().includes(searchText);
+            } else {
+              matchedFilter = false;
+            }
+          }
+
+          let color = 'rgba(148, 163, 184, 0.28)';
+          if (isConflict) color = '#ef4444';
+          else if (isAssigned) color = CAT_COLORS[assigned[0].category] || CAT_COLORS.OTHER;
+          else if (pinSpec.kind === 'power') color = pinSpec.name.startsWith('VSS') ? '#475569' : '#ca8a04';
+          else if (pinSpec.kind === 'control') color = '#7c3aed';
 
           const g = document.createElementNS(svgNS, 'g');
           g.setAttribute('class', 'pin-node');
+          if (hasActiveFilter && !matchedFilter) {
+            g.setAttribute('opacity', '0.22');
+          }
 
           let px = 0;
           let py = 0;
           let lx = 0;
           let ly = 0;
           let anchor = 'end';
-          let pillW = 22;
-          let pillH = 12;
+          let pillW = 20;
+          let pillH = Math.max(8, pitch - 6);
+          let rotate = '';
 
           if (side === 0) {
             px = bodyX - pillW;
             py = bodyY + offset;
-            lx = px - 7;
-            ly = py + 9;
+            lx = px - 5;
+            ly = py + pillH * 0.78;
             anchor = 'end';
           } else if (side === 2) {
             px = bodyX + bodySide;
             py = bodyY + offset;
-            lx = px + pillW + 7;
-            ly = py + 9;
+            lx = px + pillW + 5;
+            ly = py + pillH * 0.78;
             anchor = 'start';
           } else if (side === 1) {
-            pillW = 12;
-            pillH = 22;
+            pillW = Math.max(8, pitch - 6);
+            pillH = 20;
             px = bodyX + offset;
             py = bodyY + bodySide;
-            lx = px + 6;
-            ly = py + pillH + 14;
-            anchor = 'middle';
+            lx = px + pillW * 0.75;
+            ly = py + pillH + 6;
+            anchor = 'start';
+            rotate = 'rotate(90 ' + lx + ' ' + ly + ')';
           } else {
-            pillW = 12;
-            pillH = 22;
+            pillW = Math.max(8, pitch - 6);
+            pillH = 20;
             px = bodyX + offset;
             py = bodyY - pillH;
-            lx = px + 6;
-            ly = py - 8;
-            anchor = 'middle';
+            lx = px + pillW * 0.75;
+            ly = py - 6;
+            anchor = 'start';
+            rotate = 'rotate(-90 ' + lx + ' ' + ly + ')';
           }
 
           if (isConflict) {
             const ring = document.createElementNS(svgNS, 'rect');
-            ring.setAttribute('x', String(px - 3));
-            ring.setAttribute('y', String(py - 3));
-            ring.setAttribute('width', String(pillW + 6));
-            ring.setAttribute('height', String(pillH + 6));
-            ring.setAttribute('rx', '4');
+            ring.setAttribute('x', String(px - 2.5));
+            ring.setAttribute('y', String(py - 2.5));
+            ring.setAttribute('width', String(pillW + 5));
+            ring.setAttribute('height', String(pillH + 5));
+            ring.setAttribute('rx', '3');
             ring.setAttribute('fill', 'none');
             ring.setAttribute('stroke', '#ef4444');
             ring.setAttribute('class', 'pin-conflict-ring');
@@ -910,31 +1349,38 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           pill.setAttribute('rx', '2');
           pill.setAttribute('fill', color);
           pill.setAttribute('stroke', isSelected ? '#ffffff' : 'rgba(0,0,0,0.35)');
-          pill.setAttribute('stroke-width', isSelected ? '2.2' : '1');
+          pill.setAttribute('stroke-width', isSelected ? '2' : '0.8');
           g.appendChild(pill);
 
           const text = document.createElementNS(svgNS, 'text');
           text.setAttribute('x', String(lx));
           text.setAttribute('y', String(ly));
           text.setAttribute('text-anchor', anchor);
+          if (rotate) text.setAttribute('transform', rotate);
           text.setAttribute('fill', isConflict ? '#f87171' : 'currentColor');
-          text.setAttribute('font-size', '10.5');
-          text.setAttribute('font-weight', isSelected || isConflict ? '700' : '500');
-          const shortLbl = p.pin + ' ' + p.peripheral + (p.signal ? ':' + p.signal : '');
-          text.textContent = side === 1 || side === 3 ? p.pin : shortLbl.slice(0, 22);
+          text.setAttribute('opacity', isAssigned || isConflict ? '1' : '0.62');
+          text.setAttribute('font-size', '9.5');
+          text.setAttribute('font-weight', isSelected || isConflict || isAssigned ? '700' : '400');
+          const shortLbl = isAssigned
+            ? '#' + pinSpec.pos + ' ' + pinSpec.name + ' ' + (isConflict ? '⚠冲突' : assigned[0].peripheral + (assigned[0].signal ? ':' + assigned[0].signal : ''))
+            : '#' + pinSpec.pos + ' ' + pinSpec.name;
+          text.textContent = shortLbl.slice(0, side === 1 || side === 3 ? 16 : 24);
           g.appendChild(text);
 
           const title = document.createElementNS(svgNS, 'title');
-          title.textContent =
-            p.pin +
-            ' -> ' +
-            p.peripheral +
-            (p.signal ? '.' + p.signal : '') +
-            (p.deviceLabel ? ' (' + p.deviceLabel + ')' : '') +
-            (isConflict ? ' [冲突]' : '');
+          if (isAssigned) {
+            const owners = assigned
+              .map((a) => a.peripheral + (a.signal ? '.' + a.signal : '') + (a.status === 'implicit-okay' ? ' [默认okay]' : ' [okay]'))
+              .join(' vs ');
+            title.textContent = '脚 #' + pinSpec.pos + ' · ' + pinSpec.name + ' -> ' + owners + (isConflict ? ' [冲突]' : '');
+          } else {
+            title.textContent = '脚 #' + pinSpec.pos + ' · ' + pinSpec.name + (pinSpec.kind === 'gpio' ? ' (空闲 GPIO)' : ' (' + pinSpec.kind + ')');
+          }
           g.appendChild(title);
 
-          g.addEventListener('click', () => selectPinEntry(p));
+          g.addEventListener('click', () => {
+            selectPinEntries(pinSpec.gpio || pinSpec.name, assigned, pinSpec.pos, pinSpec.name);
+          });
           svg.appendChild(g);
         });
 
@@ -990,15 +1436,46 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           els.diagramStage.appendChild(msg);
           return;
         }
-        const filtered = report.pins.filter(matchesPin);
-        els.diagramTitle.textContent =
-          (layoutMode === 'lqfp' ? 'LQFP 芯片封装分布图' : 'PA..PI 端口引脚矩阵') +
-          ' (' +
-          filtered.length +
-          ' / ' +
-          report.pins.length +
-          ' 引脚)';
+        const pkgSpec = report.packageSpec;
+        const hasRealPkg = Boolean(pkgSpec && Array.isArray(pkgSpec.pins) && pkgSpec.pins.length > 0);
+        if (hasRealPkg) {
+          els.modePkgBtn.textContent = pkgSpec.kind === 'BGA'
+            ? pkgSpec.displayName + ' 球阵图'
+            : pkgSpec.displayName + ' 封装图';
+          els.modePkgBtn.disabled = false;
+        } else {
+          els.modePkgBtn.textContent = '无物理封装表';
+          els.modePkgBtn.disabled = true;
+        }
 
+        const effectiveMode = layoutMode === 'package' && hasRealPkg ? 'package' : 'ports';
+        els.modePkgBtn.classList.toggle('primary', effectiveMode === 'package');
+        els.modePortBtn.classList.toggle('primary', effectiveMode === 'ports');
+
+        const byPin = buildPinLookupMap(report.pins);
+        const filtered = report.pins.filter(matchesPin);
+        const conflictPinSet = new Set(
+          ((currentState && currentState.conflicts) || [])
+            .filter((c) => c.kind !== 'dma-conflict')
+            .map((c) => c.pin.toUpperCase())
+        );
+        const hasActiveFilter = activeCategory !== 'ALL' || Boolean(searchText);
+
+        if (effectiveMode === 'package' && pkgSpec) {
+          els.diagramTitle.textContent =
+            (pkgSpec.kind === 'BGA' ? pkgSpec.displayName + ' BGA 焊球分布图' : pkgSpec.displayName + ' 物理封装图') +
+            ' (已启用 ' + byPin.size + ' / ' + pkgSpec.gpioCount + ' GPIO · 共 ' + pkgSpec.totalPositions + (pkgSpec.kind === 'BGA' ? ' 球)' : ' 脚)');
+          const svg = pkgSpec.kind === 'BGA'
+            ? renderBgaSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter)
+            : renderLqfpSvg(report, pkgSpec, byPin, conflictPinSet, hasActiveFilter);
+          if (zoomScale !== 1) svg.style.transform = 'scale(' + zoomScale + ')';
+          els.diagramStage.appendChild(svg);
+          return;
+        }
+
+        els.diagramTitle.textContent =
+          'PA..PK 端口引脚矩阵 (' + filtered.length + ' / ' + report.pins.length + ' 条启用分配)' +
+          (!hasRealPkg ? ' · 当前芯片无离线物理封装表' : '');
         if (filtered.length === 0) {
           const msg = document.createElement('div');
           msg.style.opacity = '0.7';
@@ -1006,12 +1483,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
           els.diagramStage.appendChild(msg);
           return;
         }
-
-        if (layoutMode === 'lqfp') {
-          els.diagramStage.appendChild(renderLqfpSvg(report, filtered));
-        } else {
-          els.diagramStage.appendChild(renderPortMatrix(filtered));
-        }
+        els.diagramStage.appendChild(renderPortMatrix(filtered));
       }
 
       function renderConflicts() {
@@ -1023,9 +1495,15 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
         card.className = 'card conflict-card';
         const head = document.createElement('div');
         head.className = 'card-head';
+        const pinConflicts = conflicts.filter((c) => c.kind !== 'dma-conflict');
+        const dmaConflicts = conflicts.filter((c) => c.kind === 'dma-conflict');
         const title = document.createElement('span');
         title.className = 'card-title';
-        title.textContent = '⚠ 检测到 ' + conflicts.length + ' 处引脚复用冲突';
+        title.textContent =
+          '⚠ 检测到 ' +
+          (pinConflicts.length > 0 ? pinConflicts.length + ' 处启用引脚冲突' : '') +
+          (pinConflicts.length > 0 && dmaConflicts.length > 0 ? ' + ' : '') +
+          (dmaConflicts.length > 0 ? dmaConflicts.length + ' 处 DMA 冲突' : '');
         head.appendChild(title);
         card.appendChild(head);
 
@@ -1110,6 +1588,21 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
             : item.name;
           title.appendChild(dot);
           title.appendChild(nameSpan);
+          const stPill = document.createElement('span');
+          if (item.status === 'conflict') {
+            stPill.className = 'status-pill conflict';
+            stPill.textContent = '冲突';
+          } else if (item.status === 'implicit-okay') {
+            stPill.className = 'status-pill implicit';
+            stPill.textContent = '默认 okay';
+          } else if (item.status === 'disabled') {
+            stPill.className = 'status-pill';
+            stPill.textContent = 'disabled';
+          } else {
+            stPill.className = 'status-pill okay';
+            stPill.textContent = 'okay';
+          }
+          title.appendChild(stPill);
           head.appendChild(title);
 
           if (item.dtsLine) {
@@ -1238,12 +1731,22 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
 
         if (currentState.report) {
           const r = currentState.report;
-          els.boardBadge.textContent = (r.boardDisplayName || r.board) + ' · ' + r.mcu;
+          const pkgPart = r.packageType ? ' · ' + r.packageType : '';
+          els.boardBadge.textContent = (r.boardDisplayName || r.board) + ' · ' + r.mcu + pkgPart;
         }
 
-        const cCount = (currentState.conflicts || []).length;
-        els.conflictBadge.className = 'conflict-badge ' + (cCount > 0 ? 'err' : 'ok');
-        els.conflictBadge.textContent = cCount > 0 ? cCount + ' 冲突 ⚠' : '0 冲突 ✓';
+        const allConflicts = currentState.conflicts || [];
+        const pinC = allConflicts.filter((c) => c.kind !== 'dma-conflict').length;
+        const dmaC = allConflicts.filter((c) => c.kind === 'dma-conflict').length;
+        els.conflictBadge.className = 'conflict-badge ' + (allConflicts.length > 0 ? 'err' : 'ok');
+        if (allConflicts.length === 0) {
+          els.conflictBadge.textContent = '0 冲突 ✓';
+        } else {
+          const parts = [];
+          if (pinC > 0) parts.push(pinC + ' 引脚冲突');
+          if (dmaC > 0) parts.push(dmaC + ' DMA 冲突');
+          els.conflictBadge.textContent = parts.join(' · ') + ' ⚠';
+        }
 
         if (currentState.notice && currentState.notice.text) {
           els.noticeBar.className = 'notice visible ' + (currentState.notice.level || 'info');

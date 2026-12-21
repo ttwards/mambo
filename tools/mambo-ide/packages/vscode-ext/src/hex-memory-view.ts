@@ -59,6 +59,8 @@ export interface HexMemoryViewDeps {
   listSymbols?: () => Promise<Array<{ name: string; address: number; size?: number }>>;
   writeMemory?: (req: HexMemoryWriteRequest) => Promise<HexMemoryWriteResult>;
   getPresets?: (board?: SupportedBoardId) => HexMemoryPreset[];
+  isDebugSessionActive?: () => boolean;
+  onReleaseProbe?: () => Promise<void>;
   autoTrackIntervalMs?: number;
 }
 
@@ -267,7 +269,8 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
   private autoTrack = false;
   private autoTimer: ReturnType<typeof setInterval> | undefined;
   private readInFlight = false;
-  private probeName = 'SWD';
+  private probeName = 'Web GDB (Debug)';
+  private debugSessionActive = false;
   private notice: { level: 'info' | 'ok' | 'warn' | 'error'; text: string } | undefined;
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -305,13 +308,44 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       this.disposables.push(msgDisp, dispDisp);
     }
 
+    const inDebug = this.deps.isDebugSessionActive ? this.deps.isDebugSessionActive() : true;
+    this.debugSessionActive = inDebug;
+
     if (initial?.addressOrSymbol) {
       await this.jumpAndRead(initial.addressOrSymbol, this.length);
-    } else if (this.bytes.byteLength === 0) {
-      await this.refresh();
+    } else if (!inDebug && this.bytes.byteLength === 0) {
+      this.notice = {
+        level: 'info',
+        text: 'Hex Memory 为 Debug 模式专用工具：不会自动抢占 ST-Link / CMSIS-DAP。请按 F5 启动 Web GDB 调试会话后点击「读取」。',
+      };
+      this.pushState();
     } else {
+      if (this.bytes.byteLength === 0) {
+        this.notice = {
+          level: 'info',
+          text: '已复用当前 Web GDB 调试会话（不会额外打开 USB 句柄）。点击「读取」或下方芯片段即可查看实时内存。',
+        };
+      }
       this.pushState();
     }
+  }
+
+  setDebugSessionActive(active: boolean): void {
+    this.debugSessionActive = active;
+    if (!active) {
+      this.stopAutoTrack();
+      this.notice = {
+        level: 'info',
+        text: 'Web GDB 调试会话已结束，已停止自动追踪并释放探针复用。',
+      };
+    } else {
+      this.probeName = 'Web GDB 会话复用';
+      this.notice = {
+        level: 'ok',
+        text: 'Web GDB 调试会话已连接，Hex Memory 现可直接复用调试通道读写目标内存。',
+      };
+    }
+    this.pushState();
   }
 
   async jumpAndRead(addressOrSymbol: string, length?: number): Promise<void> {
@@ -455,7 +489,11 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
     this.pushState();
   }
 
-  private stopAutoTrack(): void {
+  isOpen(): boolean {
+    return Boolean(this.panel);
+  }
+
+  stopAutoTrack(): void {
     this.autoTrack = false;
     if (this.autoTimer) {
       clearInterval(this.autoTimer);
@@ -529,6 +567,14 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       case 'toggleAutoTrack':
         this.setAutoTrack(Boolean(msg.enabled));
         return;
+      case 'releaseProbe':
+        this.stopAutoTrack();
+        if (this.deps.onReleaseProbe) {
+          await this.deps.onReleaseProbe();
+        }
+        this.notice = { level: 'ok', text: '已停止内存自动追踪并释放硬件探针。' };
+        this.pushState();
+        return;
       case 'selectOffset': {
         const off = Number(msg.offset);
         if (Number.isInteger(off) && off >= 0 && off < this.bytes.byteLength) {
@@ -575,6 +621,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
         selectedOffset: this.selectedOffset,
         littleEndian: this.littleEndian,
         autoTrack: this.autoTrack,
+        debugSessionActive: this.deps.isDebugSessionActive ? this.deps.isDebugSessionActive() : this.debugSessionActive,
         probeName: this.probeName,
         presets,
         decoded,
@@ -918,10 +965,12 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
         <option value="1024">1024 B</option>
       </select>
       <button id="refreshBtn">刷新</button>
-      <label class="toggle-label" title="开启后按周期非停核读取并琥珀色高亮变化字节">
+      <label class="toggle-label" title="开启后在 Debug 会话期间按周期读取并琥珀色高亮变化字节">
         <input id="autoTrackChk" type="checkbox" />
         自动追踪
       </label>
+      <span class="addr-badge" id="probeModeBadge" title="当前硬件会话来源">待机</span>
+      <button id="releaseBtn" title="停止自动追踪并释放所有 USB/HID 探针句柄">停止/释放</button>
     </div>
     <div class="bar-row" id="presetsRow">
       <span class="field-label">芯片段快捷跳转:</span>
@@ -985,6 +1034,8 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
         lenSelect: document.getElementById('lenSelect'),
         refreshBtn: document.getElementById('refreshBtn'),
         autoTrackChk: document.getElementById('autoTrackChk'),
+        probeModeBadge: document.getElementById('probeModeBadge'),
+        releaseBtn: document.getElementById('releaseBtn'),
         presetsRow: document.getElementById('presetsRow'),
         noticeBar: document.getElementById('noticeBar'),
         hexPane: document.getElementById('hexPane'),
@@ -1020,6 +1071,9 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       els.refreshBtn.addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
       els.autoTrackChk.addEventListener('change', () => {
         vscode.postMessage({ type: 'toggleAutoTrack', enabled: els.autoTrackChk.checked });
+      });
+      els.releaseBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'releaseProbe' });
       });
       els.endianSelect.addEventListener('change', () => {
         vscode.postMessage({ type: 'setEndian', littleEndian: els.endianSelect.value === 'le' });
@@ -1209,6 +1263,11 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
         els.lenSelect.value = String(st.length || 256);
         els.autoTrackChk.checked = Boolean(st.autoTrack);
         els.endianSelect.value = st.littleEndian === false ? 'be' : 'le';
+        if (els.probeModeBadge) {
+          els.probeModeBadge.textContent = st.debugSessionActive
+            ? 'Debug 复用 (' + (st.probeName || 'GDB') + ')'
+            : '未连 Debug (不占探针)';
+        }
 
         if (st.notice && st.notice.text) {
           els.noticeBar.className = 'notice visible ' + (st.notice.level || 'info');

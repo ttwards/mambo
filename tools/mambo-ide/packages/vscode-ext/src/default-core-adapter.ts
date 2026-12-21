@@ -591,6 +591,8 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     coreWasmBytes: Uint8Array;
     cWasmBytes: Uint8Array;
   } | null>;
+  private stm32PackageIndexPromise?: Promise<unknown | null>;
+  private readonly activeProbeClosers = new Set<() => Promise<void>>();
   private readonly preferredSerialByKind: Partial<Record<'stlink' | 'cmsis-dap', string>> = {};
   private readonly pythonSyncedBoards = new Set<SupportedBoardId>();
 
@@ -706,6 +708,75 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (!map || typeof map !== 'object') return undefined;
     const clean = relPath.replace(/^\/+/, '');
     return map[clean]?.sha256 ?? map[normalizeAssetRelPath(clean)]?.sha256;
+  }
+
+  private trackProbeCloser(closer: () => Promise<void>): () => Promise<void> {
+    let closed = false;
+    const wrapped = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      this.activeProbeClosers.delete(wrapped);
+      await closer().catch(() => {});
+    };
+    this.activeProbeClosers.add(wrapped);
+    return wrapped;
+  }
+
+  async releaseAllProbes(): Promise<{
+    closedDrivers: number;
+    hostClosedHidSessions: number;
+    hostClosedUsb: number;
+    hostClosedHid: number;
+    hostRemainingOpened: number;
+  }> {
+    const closers = Array.from(this.activeProbeClosers);
+    this.activeProbeClosers.clear();
+    let closedDrivers = 0;
+    await Promise.allSettled(
+      closers.map(async (fn) => {
+        await fn().catch(() => {});
+        closedDrivers += 1;
+      })
+    );
+
+    const bridgeResp = await queryHwBridge<{
+      ok?: boolean;
+      closedHidSessions?: number;
+      closedUsb?: number;
+      closedHid?: number;
+      remainingOpened?: number;
+    }>('hw.releaseAll', 'hw.releasedAll', {}, 2500);
+
+    return {
+      closedDrivers,
+      hostClosedHidSessions: Number(bridgeResp?.closedHidSessions ?? 0),
+      hostClosedUsb: Number(bridgeResp?.closedUsb ?? 0),
+      hostClosedHid: Number(bridgeResp?.closedHid ?? 0),
+      hostRemainingOpened: Number(bridgeResp?.remainingOpened ?? 0),
+    };
+  }
+
+  async loadStm32PackageIndex(): Promise<unknown | null> {
+    if (!this.stm32PackageIndexPromise) {
+      this.stm32PackageIndexPromise = (async () => {
+        const manifest = await this.getAssetsManifest();
+        const rel =
+          (manifest as { pinout?: { stm32PackagesGz?: string } } | null)?.pinout?.stm32PackagesGz ??
+          'toolchain/stm32-packages.json.gz';
+        const url = joinUrl(this.assetsBaseUrl, normalizeAssetRelPath(rel));
+        try {
+          const contentHash = await this.getAssetContentHash(rel);
+          const bytes = await fetchGzipAndValidate(url, {
+            expected: 'any',
+            contentHash,
+          });
+          return JSON.parse(textDecoder.decode(bytes)) as unknown;
+        } catch {
+          return null;
+        }
+      })();
+    }
+    return this.stm32PackageIndexPromise;
   }
 
   setPreferredProbeSerial(kind: 'stlink' | 'cmsis-dap', serial?: string): void {
@@ -1811,11 +1882,16 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (options.runner === 'cmsis-dap') {
       const hidDevice = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hidDevice);
-      await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
-        swdSpeedKhz: explicitSpeedKhz,
-        verify,
-        reset,
-      });
+      const release = this.trackProbeCloser(() => dap.close());
+      try {
+        await dap.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
+          swdSpeedKhz: explicitSpeedKhz,
+          verify,
+          reset,
+        });
+      } finally {
+        await release();
+      }
       return {
         success: true,
         runner: 'cmsis-dap',
@@ -1843,11 +1919,16 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
 
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
-      swdSpeedKhz: explicitSpeedKhz,
-      verify,
-      reset,
-    });
+    const release = this.trackProbeCloser(() => driver.close());
+    try {
+      await driver.flashBinary(BOARD_SPECS[options.board], options.binBytes, onFlashProgress, {
+        swdSpeedKhz: explicitSpeedKhz,
+        verify,
+        reset,
+      });
+    } finally {
+      await release();
+    }
 
     return {
       success: true,
@@ -1954,20 +2035,26 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      const report = await dap.readFaultDiagnostics(explicitSpeedKhz);
-      return {
-        cfsr: report.cfsr,
-        hfsr: report.hfsr,
-        mmfar: report.mmfar,
-        bfar: report.bfar,
-        source: 'swd',
-        rawText: report.summary,
-      };
+      const release = this.trackProbeCloser(() => dap.close());
+      try {
+        const report = await dap.readFaultDiagnostics(explicitSpeedKhz);
+        return {
+          cfsr: report.cfsr,
+          hfsr: report.hfsr,
+          mmfar: report.mmfar,
+          bfar: report.bfar,
+          source: 'swd',
+          rawText: report.summary,
+        };
+      } finally {
+        await release();
+      }
     }
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
       const report = await driver.readFaultDiagnostics();
       return {
@@ -1979,8 +2066,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         rawText: report.summary,
       };
     } finally {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close();
+      await release();
     }
   }
 
@@ -2050,17 +2136,22 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      return await dap.readWriteMemorySymbol(address, scalarType);
+      const release = this.trackProbeCloser(() => dap.close());
+      try {
+        return await dap.readWriteMemorySymbol(address, scalarType);
+      } finally {
+        await release();
+      }
     }
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       await driver.enterSwd();
       return await driver.readWriteMemorySymbol(address, scalarType);
     } finally {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close();
+      await release();
     }
   }
 
@@ -2078,17 +2169,22 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      return await dap.readWriteMemorySymbol(address, scalarType, numVal);
+      const release = this.trackProbeCloser(() => dap.close());
+      try {
+        return await dap.readWriteMemorySymbol(address, scalarType, numVal);
+      } finally {
+        await release();
+      }
     }
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       await driver.enterSwd();
       return await driver.readWriteMemorySymbol(address, scalarType, numVal);
     } finally {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close();
+      await release();
     }
   }
 
@@ -2099,18 +2195,23 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      await dap.controlTarget(action);
+      const release = this.trackProbeCloser(() => dap.close());
+      try {
+        await dap.controlTarget(action);
+      } finally {
+        await release();
+      }
       return;
     }
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       await driver.enterSwd();
       await driver.controlTarget(action);
     } finally {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close();
+      await release();
     }
   }
 
@@ -2176,8 +2277,9 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     }
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       await driver.enterSwd();
       if (action === 'write') {
         const bytes = textEncoder.encode(payload ?? '');
@@ -2187,8 +2289,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       const snap = await driver.readRttSnapshot(rttSym.address, 150);
       return { output: snap.text };
     } finally {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close();
+      await release();
     }
   }
 
@@ -2379,23 +2480,24 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      await dap.open();
+      const release = this.trackProbeCloser(() => dap.close());
       try {
+        await dap.open();
         await dap.connectSwd();
         return await dap.readMem32Block(address >>> 0, alignedLen);
       } finally {
-        await dap.close().catch(() => {});
+        await release();
       }
     }
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       await driver.enterSwd();
       return await driver.readMem32(address >>> 0, alignedLen);
     } finally {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close().catch(() => {});
+      await release();
     }
   }
 
@@ -2429,12 +2531,13 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      await dap.open();
+      const release = this.trackProbeCloser(() => dap.close());
       try {
+        await dap.open();
         // 仅连接 SWD DP/MEM-AP，不写 DHCSR.C_HALT，保持目标芯片全速运行
         await dap.connectSwd(explicitSpeedKhz ? Math.round(explicitSpeedKhz * 1000) : 4_000_000);
       } catch (err) {
-        await dap.close().catch(() => {});
+        await release();
         throw err;
       }
 
@@ -2468,20 +2571,20 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           if (closed) return;
           closed = true;
           await opChain.catch(() => {});
-          await dap.close().catch(() => {});
+          await release();
         },
       };
     }
 
     const device = await this.requestPreferredStLink();
     const driver = new WebUsbStLinkDriver(device);
-    await driver.open();
+    const release = this.trackProbeCloser(() => driver.close());
     try {
+      await driver.open();
       // 仅使用非停核 SWD 连接 (ENTER_SWD)，严禁调用 haltCore 或发送 DHCSR.C_HALT
       await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
     } catch (err) {
-      await driver.exitDebugMode().catch(() => {});
-      await driver.close().catch(() => {});
+      await release();
       throw err;
     }
 
@@ -2515,8 +2618,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         if (closed) return;
         closed = true;
         await opChain.catch(() => {});
-        await driver.exitDebugMode().catch(() => {});
-        await driver.close().catch(() => {});
+        await release();
       },
     };
   }
@@ -2577,22 +2679,29 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     if (opts.runner === 'cmsis-dap') {
       const hid = await this.requestPreferredCmsisDap();
       const dap = new WebHidCmsisDapDriver(hid);
-      await dap.open();
-      await dap.connectSwd(explicitSpeedKhz ? Math.round(explicitSpeedKhz * 1000) : 4_000_000);
+      const release = this.trackProbeCloser(() => dap.close());
+      try {
+        await dap.open();
+        await dap.connectSwd(explicitSpeedKhz ? Math.round(explicitSpeedKhz * 1000) : 4_000_000);
+      } catch (err) {
+        await release();
+        throw err;
+      }
       transport = createCmsisDapDebugTransport(dap, explicitSpeedKhz);
-      closeProbe = async () => {
-        await dap.close().catch(() => {});
-      };
+      closeProbe = release;
     } else {
       const device = await this.requestPreferredStLink();
       const driver = new WebUsbStLinkDriver(device);
-      await driver.open();
-      await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
+      const release = this.trackProbeCloser(() => driver.close());
+      try {
+        await driver.open();
+        await driver.enterSwd(stlinkKhzToSwdDivisor(explicitSpeedKhz), explicitSpeedKhz);
+      } catch (err) {
+        await release();
+        throw err;
+      }
       transport = createStLinkDebugTransport(driver, explicitSpeedKhz);
-      closeProbe = async () => {
-        await driver.exitDebugMode().catch(() => {});
-        await driver.close().catch(() => {});
-      };
+      closeProbe = release;
     }
 
     const server = new CortexMRspServer({
@@ -2633,6 +2742,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
     this.gdbAssetsPromise = undefined;
     this.clangFormatWasmPromise = undefined;
     this.treeSitterAssetsPromise = undefined;
+    this.stm32PackageIndexPromise = undefined;
     this.sdkCache.clear();
     this.assetsManifestPromise = undefined;
     return res;

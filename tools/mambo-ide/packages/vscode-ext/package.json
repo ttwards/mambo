@@ -71,17 +71,19 @@
           "id": "mambo.sidebar",
           "name": "Mambo Control",
           "type": "webview"
-        },
-        {
-          "id": "mambo.liveWatch",
-          "name": "Live Watch (SWD)",
-          "type": "webview"
         }
       ],
       "debug": [
         {
           "id": "mambo.peripherals",
-          "name": "Mambo: Peripherals (SVD)"
+          "name": "Mambo: Peripherals (SVD)",
+          "when": "debugType == 'mambo-gdb'"
+        },
+        {
+          "id": "mambo.liveWatch",
+          "name": "Mambo: Live Watch",
+          "type": "webview",
+          "when": "debugType == 'mambo-gdb'"
         }
       ]
     },
@@ -428,7 +430,19 @@
           "group": "mambo@3"
         }
       ],
+      "debug/toolBar": [
+        {
+          "command": "mambo.openHexMemory",
+          "when": "debugType == 'mambo-gdb'",
+          "group": "navigation@10"
+        }
+      ],
       "view/title": [
+        {
+          "command": "mambo.openHexMemory",
+          "when": "view == mambo.peripherals || view == mambo.liveWatch",
+          "group": "navigation@0"
+        },
         {
           "command": "mambo.peripherals.refresh",
           "when": "view == mambo.peripherals",

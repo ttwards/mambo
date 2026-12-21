@@ -105,6 +105,9 @@ test('upstream-pins.json: 完整 schema、64 位 SHA-256 与 40 位 commit 校�
     pins.clangFormatWasm.sha256,
     'aa52737876be0e76c2820c2b4365c4738287481add8fefada362cb84ece5bb3f',
   );
+  assert.equal(pins.stm32OpenPinData.repo, 'STMicroelectronics/STM32_open_pin_data');
+  assert.equal(pins.stm32OpenPinData.license, 'BSD-3-Clause');
+  assert.match(pins.stm32OpenPinData.commit, /^[0-9a-f]{40}$/i);
 });
 
 test('verify_clean_provenance.mjs: 当前仓库供应链干净且 0 违规', () => {

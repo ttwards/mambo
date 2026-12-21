@@ -128,7 +128,14 @@ export interface SerialPlotterExtensionApi {
   configureMathViews?(config: Record<string, unknown>): Promise<unknown>;
   getChannelStats?(channels?: string[]): Promise<unknown>;
   getFftReport?(channel: string, options?: Record<string, unknown>): Promise<unknown>;
-  getStatus?(): Promise<{ connected: boolean; mode?: string; probeLocked?: boolean; elfLoaded?: string }>;
+  getStatus?(): Promise<{
+    connected: boolean;
+    hardwareConnected?: boolean;
+    openedProbeCount?: number;
+    mode?: string;
+    probeLocked?: boolean;
+    elfLoaded?: string;
+  }>;
 }
 
 export interface MamboCoreAdapter {
@@ -242,6 +249,14 @@ export interface MamboCoreAdapter {
     board: SupportedBoardId,
     swdSpeedKhz?: number
   ): Promise<import('../../core/src/crash-inspector.ts').CrashInspectionReport>;
+  releaseAllProbes?(): Promise<{
+    closedDrivers: number;
+    hostClosedHidSessions: number;
+    hostClosedUsb: number;
+    hostClosedHid: number;
+    hostRemainingOpened: number;
+  }>;
+  loadStm32PackageIndex?(): Promise<unknown | null>;
   regenerateConfigWithPyodide?(
     board: SupportedBoardId,
     app: string,
@@ -317,6 +332,8 @@ export interface SidebarBuildState {
   mountedRepos?: Array<{ repo: string; ref: string; mountPrefix: string }>;
   activeProbeId?: string;
   activeProbeLabel?: string;
+  probeHolder?: string;
+  probeBusy?: boolean;
   offlineReady?: boolean;
   sdkOverrideCount?: number;
 }

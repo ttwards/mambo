@@ -35,7 +35,7 @@
   "plotter": {
     "repo": "CaptainKAZ/web-serial-plotter",
     "branch": "refactor/v3",
-    "commit": "64285ff00478f2be0692aac4e6c01eaf9b6c879c"
+    "commit": "9514892a90ad8a9838f1a3473be4501118e7b020"
   },
   "perfettoUi": {
     "repo": "google/perfetto",
@@ -64,5 +64,11 @@
     "asset": "clang-format.wasm",
     "url": "https://github.com/wasm-fmt/clang-format/releases/download/v23.1.7/clang-format.wasm",
     "sha256": "aa52737876be0e76c2820c2b4365c4738287481add8fefada362cb84ece5bb3f"
+  },
+  "stm32OpenPinData": {
+    "repo": "STMicroelectronics/STM32_open_pin_data",
+    "branch": "master",
+    "commit": "45c04599e2e0a788c5ed9b6218dc5a28a36041f7",
+    "license": "BSD-3-Clause"
   }
 }

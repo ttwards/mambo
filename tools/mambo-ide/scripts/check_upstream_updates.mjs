@@ -13,6 +13,7 @@
  *  6. web-tree-sitter (tree-sitter/tree-sitter GitHub Release web-tree-sitter.tar.gz)
  *  7. tree-sitter-c (tree-sitter/tree-sitter-c GitHub Release tree-sitter-c.wasm)
  *  8. clang-format Wasm (wasm-fmt/clang-format GitHub Release clang-format.wasm)
+ *  9. STMicroelectronics/STM32_open_pin_data (official BSD-3-Clause MCU pinout/package XMLs)
  */
 
 import { execFileSync } from 'node:child_process';
@@ -283,6 +284,22 @@ async function main() {
     if (clangFormatChange) {
       hasThirdPartyWasmUpdates = true;
       changes.push(clangFormatChange);
+    }
+
+    // 9. STMicroelectronics/STM32_open_pin_data (official MCU package pinout XMLs)
+    if (current.stm32OpenPinData?.repo) {
+      const stBranch = current.stm32OpenPinData.branch || 'master';
+      const stMeta = await fetchJson(
+        `https://api.github.com/repos/${current.stm32OpenPinData.repo}/commits/${encodeURIComponent(stBranch)}`,
+        ghHeaders
+      );
+      if (stMeta?.sha && stMeta.sha !== current.stm32OpenPinData.commit) {
+        updated.stm32OpenPinData.commit = stMeta.sha;
+        hasThirdPartyWasmUpdates = true;
+        changes.push(
+          `- \`${current.stm32OpenPinData.repo}@${stBranch}\`: \`${current.stm32OpenPinData.commit.slice(0, 10)}\` -> \`${stMeta.sha.slice(0, 10)}\``
+        );
+      }
     }
 
     if (changes.length === 0) {

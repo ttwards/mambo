@@ -922,7 +922,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   let probeStatusItem: vscode.StatusBarItem | undefined;
   let debugSessionActive = false;
   let tracingSessionActive = false;
+  let releaseGeneration = 0;
   let releaseAuxSwdProbesRef: (() => Promise<string[]>) | undefined;
+  let hexMemoryPanelRef: MamboHexMemoryPanel | undefined;
 
   const isPlotterHardwareConnected = async (): Promise<boolean> => {
     const plotter = arbiter.getPlotterApi();
@@ -932,6 +934,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         | {
             connected?: boolean;
             hardwareConnected?: boolean;
+            openedProbeCount?: number;
             transport?: string;
             probeConnected?: boolean;
           }
@@ -940,9 +943,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         typeof st?.transport === 'string'
           ? st.transport.toLowerCase() !== 'sim' && st.transport.toLowerCase() !== 'none'
           : true;
-      return Boolean(
-        (st?.hardwareConnected || st?.probeConnected || st?.connected) && isHardwareTransport
-      );
+      // 优先相信新版 Plotter 返回的精确 hardwareConnected / openedProbeCount 字段；
+      // 兼容旧版 Plotter 硬编码 connected:true（缺少 hardwareConnected 字段且无 openedProbeCount 时不盲信）
+      if (typeof st?.hardwareConnected === 'boolean') {
+        return st.hardwareConnected && isHardwareTransport;
+      }
+      if (typeof st?.openedProbeCount === 'number') {
+        return st.openedProbeCount > 0 && isHardwareTransport;
+      }
+      return Boolean(st?.probeConnected && isHardwareTransport);
     } catch {
       return false;
     }
@@ -985,6 +994,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     mode: 'idle' | 'flashing' | 'debugging' | 'tracing' | 'released',
     detail?: string
   ): void => {
+    if (mode === 'debugging') {
+      state.probeHolder = `Web GDB 占用中 (${state.runner})`;
+      state.probeBusy = true;
+    } else if (mode === 'tracing') {
+      state.probeHolder = `Perfetto 采集中 (${state.runner})`;
+      state.probeBusy = true;
+    } else if (mode === 'flashing') {
+      state.probeHolder = `正在烧录 (${state.runner})...`;
+      state.probeBusy = true;
+    } else if (mode === 'released') {
+      state.probeHolder = '已释放';
+      state.probeBusy = false;
+    } else {
+      state.probeHolder = '空闲';
+      state.probeBusy = false;
+    }
+    sidebarRef?.pushState();
     if (!probeStatusItem) return;
     if (mode === 'debugging') {
       probeStatusItem.text = `$(debug-alt) USB: Web GDB 占用中 (${state.runner})`;
@@ -1022,6 +1048,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   }
 
   const releaseAllUsbProbes = async (): Promise<string> => {
+    releaseGeneration += 1;
     const actions: string[] = [];
     // 1. 若有活动 Web GDB 调试会话，先优雅停止
     const dbg = vscode.debug as {
@@ -1041,63 +1068,108 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       tracingSessionActive = false;
       actions.push('已停止 Perfetto 采集');
     }
-    // 1.6 若 Live Watch 或 Target Console RTT 持有探针，立即释放
+    // 1.6 若 Live Watch / Target Console RTT / Hex Memory 持有探针或定时器，立即停止释放
     if (releaseAuxSwdProbesRef) {
       const releasedAux = await releaseAuxSwdProbesRef().catch(() => []);
       if (releasedAux.length > 0) {
         actions.push(...releasedAux);
       }
     }
-    // 2. 若 ARES Plotter 真实处于硬件连接活跃态，通知其暂停释放
+    // 1.8 强制关闭 @mambo/core 登记的所有活跃 ST-Link / CMSIS-DAP 驱动并广播宿主页清理主线程 USB/HID 句柄
+    let hostRemainingOpened = 0;
+    const core = getCoreAdapter();
+    if (core?.releaseAllProbes) {
+      const coreRel = await core.releaseAllProbes().catch(() => undefined);
+      if (coreRel) {
+        if (coreRel.closedDrivers > 0) {
+          actions.push(`关闭了 ${coreRel.closedDrivers} 个核心探针驱动`);
+        }
+        const hostClosed =
+          coreRel.hostClosedHidSessions + coreRel.hostClosedUsb + coreRel.hostClosedHid;
+        if (hostClosed > 0) {
+          actions.push(`宿主页释放了 ${hostClosed} 个 USB/HID 会话`);
+        }
+        hostRemainingOpened = coreRel.hostRemainingOpened;
+      }
+    }
+    // 2. 无条件通知 ARES Plotter 停止并清扫 iframe 内所有 WebUSB/WebHID 孤儿句柄
     const plotter = arbiter.getPlotterApi();
     const plotterHwActive = await isPlotterHardwareConnected();
     if (plotter?.suspendHardwareProbe) {
       await plotter.suspendHardwareProbe().catch(() => undefined);
       if (plotterHwActive) {
-        actions.push('已通知 ARES Plotter 暂停探针');
+        actions.push('已断开 ARES Plotter 硬件探针');
       }
     }
-    // 3. 兜底关闭当前页面所有仍处于 opened 状态的 ST-Link/CMSIS-DAP WebUSB/WebHID 句柄
+    // 3. 兜底关闭 Worker 侧所有仍处于 opened 状态的 ST-Link / CMSIS-DAP WebUSB / WebHID 句柄
+    //    （严格先逐个 releaseInterface 超时 400ms，再 device.close 超时 800ms，防止 WinUSB 接口残留）
+    const withStepTimeout = <T>(p: Promise<T>, ms: number): Promise<T | undefined> =>
+      Promise.race([
+        p.catch(() => undefined),
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), ms)),
+      ]);
     const nav = globalThis.navigator as {
-      usb?: { getDevices?(): Promise<Array<{ vendorId: number; productName?: string; opened: boolean; close(): Promise<void> }>> };
+      usb?: {
+        getDevices?(): Promise<
+          Array<{
+            vendorId: number;
+            productName?: string;
+            opened: boolean;
+            configuration?: { interfaces?: Array<{ interfaceNumber: number; claimed?: boolean }> } | null;
+            releaseInterface?(iface: number): Promise<void>;
+            close(): Promise<void>;
+          }>
+        >;
+      };
       hid?: { getDevices?(): Promise<Array<{ productName?: string; opened: boolean; close(): Promise<void> }>> };
     } | undefined;
     let closedCount = 0;
     try {
       if (typeof nav?.usb?.getDevices === 'function') {
         for (const d of await nav.usb.getDevices()) {
-          if (d.opened) {
-            await d.close().catch(() => undefined);
-            closedCount++;
+          if (!d.opened) continue;
+          const ifaces = d.configuration?.interfaces ?? [];
+          for (const iface of ifaces) {
+            if (iface.claimed !== false && typeof d.releaseInterface === 'function') {
+              await withStepTimeout(d.releaseInterface(iface.interfaceNumber), 400);
+            }
           }
+          await withStepTimeout(d.close(), 800);
+          closedCount++;
         }
       }
       if (typeof nav?.hid?.getDevices === 'function') {
         for (const d of await nav.hid.getDevices()) {
-          if (d.opened) {
-            await d.close().catch(() => undefined);
-            closedCount++;
-          }
+          if (!d.opened) continue;
+          await withStepTimeout(d.close(), 800);
+          closedCount++;
         }
       }
     } catch {
       // 忽略环境限制
     }
     if (closedCount > 0) {
-      actions.push(`关闭了 ${closedCount} 个活动 USB/HID 句柄`);
+      actions.push(`关闭了 ${closedCount} 个 Worker 侧 USB/HID 句柄`);
     }
     debugSessionActive = false;
     tracingSessionActive = false;
     svdViewRef?.setDebugSessionActive(false);
+    hexMemoryPanelRef?.setDebugSessionActive(false);
+    liveWatchViewRef?.pushState();
     const postReleaseProbe = await inspectOpenedWebProbes();
+    const totalRemaining = postReleaseProbe.openedNames.length + hostRemainingOpened;
     updateProbeStatusBar(
       'released',
-      `USB 探针已彻底释放（当前 ${postReleaseProbe.openedNames.length} 个打开句柄），本地工具或其他网页现可直接使用。`
+      totalRemaining === 0
+        ? 'USB/HID 探针句柄已全部清零（剩余 0 个打开句柄），本地工具或其他网页现可直接使用。'
+        : `已尝试释放，但检测到仍有 ${totalRemaining} 个句柄处于打开状态，请关闭其他占用页面或重新插拔探针。`
     );
     const summary =
-      actions.length > 0
-        ? `USB 调试探针已彻底释放（${actions.join('，')}），其他网页或本地工具现可直接使用。`
-        : '确认无活动占用：ST-Link / CMSIS-DAP USB 接口当前已处于释放状态，其他网页或本地工具可直接使用。';
+      totalRemaining > 0
+        ? `已执行全链路释放（${actions.join('，') || '无活动会话'}），但仍有 ${totalRemaining} 个底层 USB/HID 句柄未完全关闭，请检查是否被其他标签页占用或重新插拔探针。`
+        : actions.length > 0
+          ? `USB/HID 调试探针已彻底释放（${actions.join('，')}，剩余 0 句柄），其他网页或本地工具现可直接使用。`
+          : '确认无活动占用：ST-Link / CMSIS-DAP USB/HID 接口当前已全部释放（剩余 0 句柄），其他网页或本地工具可直接使用。';
     return summary;
   };
 
@@ -1182,10 +1254,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       getCoreAdapter()?.resolveExternalSource?.(board, rawPath) ?? null,
     onTargetStopped: () => {
       void svdViewRef?.refreshAllExpanded();
+      if (hexMemoryPanelRef?.isOpen()) {
+        void hexMemoryPanelRef.refresh();
+      }
     },
     onSessionStateChange: (active) => {
       debugSessionActive = active;
       svdViewRef?.setDebugSessionActive(active);
+      hexMemoryPanelRef?.setDebugSessionActive(active);
+      if (!active) {
+        liveWatchViewRef?.stopPolling();
+        hexMemoryPanelRef?.stopAutoTrack();
+      }
+      liveWatchViewRef?.pushState();
       if (active) {
         updateProbeStatusBar('debugging');
       } else {
@@ -1333,6 +1414,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         if (session.type === 'mambo-gdb') {
           debugSessionActive = false;
           svdViewRef?.setDebugSessionActive(false);
+          liveWatchViewRef?.stopPolling();
+          hexMemoryPanelRef?.stopAutoTrack();
+          hexMemoryPanelRef?.setDebugSessionActive(false);
+          liveWatchViewRef?.pushState();
           if (!tracingSessionActive) {
             void Promise.all([isPlotterHardwareConnected(), inspectOpenedWebProbes()]).then(
               ([plotterActive, probeState]) => {
@@ -1629,15 +1714,49 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     return undefined;
   };
 
+  const createActiveGdbMemoryTransport = (): SwdTraceTransport | undefined => {
+    const active = debugFactory.getActiveAdapter();
+    if (!active?.isActive()) return undefined;
+    return {
+      probeName: `Web GDB (${state.runner})`,
+      readMemory: async (addr: number, length: number) => {
+        const block = await active.readMemoryBlock(addr >>> 0, length);
+        if (!block) {
+          throw new Error('当前 Web GDB 会话未返回内存数据');
+        }
+        return block;
+      },
+      readMem32: async (addr: number) => {
+        const v = await active.readMemoryU32(addr >>> 0);
+        if (v === null) {
+          throw new Error('当前 Web GDB 会话读取 32-bit 内存失败');
+        }
+        return v >>> 0;
+      },
+      writeMem32: async (addr: number, value: number) => {
+        await active.writeMemoryU32(addr >>> 0, value >>> 0);
+      },
+      close: async () => {
+        // 复用活动 Web GDB 会话，绝不在此处关闭 GDB 底层探针
+      },
+    };
+  };
+
   const withTemporarySwdTransport = async <T>(
     runner: FlashRunnerId,
     board: SupportedBoardId,
     fn: (transport: SwdTraceTransport) => Promise<T>
   ): Promise<T> => {
+    // 若当前已处于 Web GDB Debug 调试态，直接复用 GDB 底层 SWD 通道，绝不另开第二条 WebUSB/WebHID 抢占探针
+    const gdbTransport = createActiveGdbMemoryTransport();
+    if (gdbTransport) {
+      return fn(gdbTransport);
+    }
     const core = getCoreAdapter();
     if (!core?.openSwdTraceTransport) {
       throw new Error('当前运行时未启用 @mambo/core 非停核 SWD 传输驱动。');
     }
+    const startGen = releaseGeneration;
     const plotter = arbiter.getPlotterApi();
     let suspendedPlotter = false;
     if (plotter?.suspendHardwareProbe && (await isPlotterHardwareConnected())) {
@@ -1650,7 +1769,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       return await fn(transport);
     } finally {
       await transport.close().catch(() => undefined);
-      if (suspendedPlotter && plotter?.resumeHardwareProbe) {
+      if (suspendedPlotter && startGen === releaseGeneration && plotter?.resumeHardwareProbe) {
         await plotter.resumeHardwareProbe().catch(() => undefined);
       }
     }
@@ -1658,51 +1777,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
 
   // ==================== 4.9 PR #6：7 大原生视图面板总装接入 ====================
 
-  // ---- 4.9.1 Live Watch 侧边栏视图 (`mambo.liveWatch`) + LiveWatchEngine ----
+  // ---- 4.9.1 Live Watch Debug 视图 (`mambo.liveWatch`) + LiveWatchEngine（严格复用活动 Web GDB 会话） ----
   const liveWatchEngine = new LiveWatchEngine();
-  let liveWatchTransport: SwdTraceTransport | null = null;
-  let liveWatchSuspendedPlotter = false;
 
   const releaseLiveWatchTransport = async (): Promise<boolean> => {
-    const hadTransport = Boolean(liveWatchTransport);
     liveWatchEngine.stopPolling();
-    if (liveWatchTransport) {
-      const t = liveWatchTransport;
-      liveWatchTransport = null;
-      await t.close().catch(() => undefined);
-    }
-    if (liveWatchSuspendedPlotter) {
-      liveWatchSuspendedPlotter = false;
-      const plotter = arbiter.getPlotterApi();
-      if (plotter?.resumeHardwareProbe) {
-        await plotter.resumeHardwareProbe().catch(() => undefined);
-      }
-    }
-    return hadTransport;
-  };
-
-  const acquireLiveWatchTransport = async (
-    runner: FlashRunnerId = state.runner,
-    board: SupportedBoardId = state.board
-  ): Promise<SwdTraceTransport> => {
-    if (liveWatchTransport) return liveWatchTransport;
-    const core = getCoreAdapter();
-    if (!core?.openSwdTraceTransport) {
-      throw new Error('当前运行时未启用 @mambo/core 非停核 SWD 传输驱动。');
-    }
-    const plotter = arbiter.getPlotterApi();
-    if (plotter?.suspendHardwareProbe && (await isPlotterHardwareConnected())) {
-      await plotter.suspendHardwareProbe().catch(() => undefined);
-      liveWatchSuspendedPlotter = true;
-    }
-    try {
-      const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
-      liveWatchTransport = await core.openSwdTraceTransport(runner, board, swdSpeedKhz);
-      return liveWatchTransport;
-    } catch (err) {
-      await releaseLiveWatchTransport();
-      throw err;
-    }
+    return false;
   };
 
   const syncUiEntriesToLiveWatchEngine = (
@@ -1762,7 +1842,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   };
 
   const liveWatchView = new MamboLiveWatchViewProvider({
-    getProbeName: () => state.activeProbeLabel ?? `${state.runner} (${state.board})`,
+    getProbeName: () =>
+      debugFactory.getActiveAdapter()?.isActive()
+        ? `Web GDB (${state.runner})`
+        : '需先启动 Debug (F5)',
     resolveExpression: async (expression, preferredType) => {
       const r = await resolveLiveWatchExpr(expression, preferredType);
       return {
@@ -1791,8 +1874,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         };
       }
       try {
-        const transport = await acquireLiveWatchTransport();
-        const samples = await liveWatchEngine.sampleOnce(transport);
+        const gdbTransport = createActiveGdbMemoryTransport();
+        if (!gdbTransport) {
+          throw new Error('Live Watch 为 Debug 模式专用视图：请先按 F5 启动 Web GDB 调试会话，面板将自动复用调试探针，不再单独抢占 ST-Link / CMSIS-DAP。');
+        }
+        const samples = await liveWatchEngine.sampleOnce(gdbTransport);
         const byId = new Map(samples.map((s) => [s.id, s]));
         return {
           values: entries.map((e) => {
@@ -1809,7 +1895,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
               rawHex: s.rawHex,
             };
           }),
-          probeName: transport.probeName,
+          probeName: gdbTransport.probeName,
           timestamp: Date.now(),
         };
       } catch (err) {
@@ -1856,10 +1942,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           message: `已通过 SWD 安全写入并回读验证 ${req.expression} = ${sample.formatted}`,
         };
       };
-      if (liveWatchTransport) {
-        return execWrite(liveWatchTransport);
+      const gdbTransport = createActiveGdbMemoryTransport();
+      if (!gdbTransport) {
+        return {
+          ok: false,
+          message: 'Live Watch 写入仅在 Web GDB Debug 会话期间可用，请先按 F5 启动调试。',
+        };
       }
-      return withTemporarySwdTransport(state.runner, state.board, execWrite);
+      return execWrite(gdbTransport);
     },
     onPollingStateChange: (running) => {
       if (!running) {
@@ -1873,12 +1963,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     vscode.window.registerWebviewViewProvider(MamboLiveWatchViewProvider.viewType, liveWatchView)
   );
 
-  // ---- 4.9.2 Hex Memory 面板（懒单例，短生命周期 SWD 传输，绝不长占探针） ----
+  // ---- 4.9.2 Hex Memory 面板（Debug 调试期专用，直接复用活动 Web GDB 会话，绝不单独抢占探针） ----
   let hexMemoryPanel: MamboHexMemoryPanel | undefined;
   const getHexMemoryPanel = (): MamboHexMemoryPanel => {
     if (!hexMemoryPanel) {
       hexMemoryPanel = new MamboHexMemoryPanel({
         getBoard: () => state.board,
+        isDebugSessionActive: () => Boolean(debugFactory.getActiveAdapter()?.isActive() || debugSessionActive),
+        onReleaseProbe: async () => {
+          await releaseAllUsbProbes();
+        },
         getPresets: (board) =>
           getBoardMemoryPresets(board ?? state.board).map((p) => ({
             id: p.id,
@@ -1899,18 +1993,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           const exact = syms.find((s) => s.name === query) ?? syms[0];
           return exact ? { name: exact.name, address: exact.address, size: exact.size } : undefined;
         },
-        readMemory: async (address, length) =>
-          withTemporarySwdTransport(state.runner, state.board, async (transport) => {
-            const page = await readMemoryPage(transport, address, length);
-            return {
-              address: page.baseAddress,
-              bytes: page.bytes,
-              board: state.board,
-              probeName: transport.probeName,
-              timestamp: page.timestampMs,
-            };
-          }),
+        readMemory: async (address, length) => {
+          const gdbTransport = createActiveGdbMemoryTransport();
+          if (!gdbTransport) {
+            throw new Error(
+              'Hex Memory 为 Debug 模式专用功能：请先按 F5 启动 Web GDB 调试会话，面板将自动复用调试通道，不会单独抢占 ST-Link / CMSIS-DAP。'
+            );
+          }
+          const page = await readMemoryPage(gdbTransport, address, length);
+          return {
+            address: page.baseAddress,
+            bytes: page.bytes,
+            board: state.board,
+            probeName: gdbTransport.probeName,
+            timestamp: page.timestampMs,
+          };
+        },
         writeMemory: async (req) => {
+          const gdbTransport = createActiveGdbMemoryTransport();
+          if (!gdbTransport) {
+            return {
+              ok: false,
+              message: 'Hex Memory 写入仅在 Web GDB Debug 会话期间可用，请先按 F5 启动调试。',
+            };
+          }
           const addrHex = `0x${(req.address >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
           const gate = await arbiter.enforceHardwareWriteGate(
             `通过 Hex Memory 写入目标内存 ${addrHex} (${req.rawBytes.byteLength} B)`,
@@ -1920,19 +2026,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
             return { ok: false, cancelled: true, message: gate.reason };
           }
           const isPeripheralRange = (req.address >>> 0) >= 0x40000000 && (req.address >>> 0) < 0x60000000;
-          await withTemporarySwdTransport(state.runner, state.board, async (transport) => {
-            await writeMemoryBytes(transport, req.address, req.rawBytes, {
-              board: state.board,
-              allowPeripheralWrite: isPeripheralRange,
-              verify: true,
-            });
+          await writeMemoryBytes(gdbTransport, req.address, req.rawBytes, {
+            board: state.board,
+            allowPeripheralWrite: isPeripheralRange,
+            verify: true,
           });
           return {
             ok: true,
-            message: `已安全写入 ${addrHex} (${req.rawBytes.byteLength} B) 并回读校验通过`,
+            message: `已通过 Web GDB 调试会话安全写入 ${addrHex} (${req.rawBytes.byteLength} B) 并回读校验通过`,
           };
         },
       });
+      hexMemoryPanelRef = hexMemoryPanel;
       context.subscriptions.push(hexMemoryPanel);
     }
     return hexMemoryPanel;
@@ -2056,8 +2161,48 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
 
     if (!dtsText || !dtsText.trim()) return undefined;
 
-    const coreReport = analyzeDeviceTreePinout(dtsText, board);
+    // 若当前解析的是预构建基线 sdk/generated/zephyr.dts，自动叠加工作区当前 App 的 overlay 以便实时校验 status="okay" 冲突
+    const overlayApplied: string[] = [];
+    if (dtsPath !== 'build/zephyr/zephyr.dts') {
+      const appPrefix = state.app && state.app !== '.' ? `${normalizeMamboPath(state.app)}/` : '';
+      const candidateOverlays = [
+        `${appPrefix}app.overlay`,
+        `${appPrefix}boards/${board}.overlay`,
+        ...(state.extraOverlay
+          ? state.extraOverlay
+              .split(/[;,]/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((rel) => (rel.includes('/') ? normalizeMamboPath(rel) : `${appPrefix}${normalizeMamboPath(rel)}`))
+          : []),
+      ];
+      const seenOverlays = new Set<string>();
+      for (const ovPath of candidateOverlays) {
+        if (seenOverlays.has(ovPath)) continue;
+        seenOverlays.add(ovPath);
+        if (fs.hasFile(ovPath)) {
+          const ovText = fs.readTextFile(ovPath);
+          if (ovText && ovText.trim()) {
+            dtsText = `${dtsText}\n/* === mambo-ide overlay: ${ovPath} === */\n${ovText}\n`;
+            overlayApplied.push(ovPath);
+          }
+        }
+      }
+    }
+
+    const stm32PkgIndex = (await getCoreAdapter()?.loadStm32PackageIndex?.().catch(() => null)) as
+      | import('../../core/src/stm32-packages.ts').Stm32PackageIndex
+      | null
+      | undefined;
+
+    const coreReport = analyzeDeviceTreePinout(dtsText, board, {
+      packageIndex: stm32PkgIndex,
+    });
     const conflictByPin = new Map<string, string[]>();
+    const posByPin = new Map<string, string>();
+    for (const p of coreReport.pins) {
+      if (p.packagePosition) posByPin.set(p.pin.toUpperCase(), p.packagePosition);
+    }
     for (const c of coreReport.conflicts) {
       if (c.kind === 'pin-conflict') {
         conflictByPin.set(
@@ -2071,10 +2216,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     );
 
     const boardMeta = SUPPORTED_BOARDS[board];
+    const pkgSpec = coreReport.packageSpec;
     const uiReport: PinoutDtsReport = {
       board,
       boardDisplayName: boardMeta?.displayName ?? board,
       mcu: coreReport.boardSummary.mcu || boardMeta?.mcu || board,
+      packageType: coreReport.boardSummary.packageType,
+      packageKind: coreReport.boardSummary.packageKind,
+      packageSpec: pkgSpec
+        ? {
+            id: pkgSpec.id,
+            displayName: pkgSpec.displayName,
+            kind: pkgSpec.kind,
+            nominalPinCount: pkgSpec.nominalPinCount,
+            totalPositions: pkgSpec.totalPositions,
+            gpioCount: pkgSpec.gpioCount,
+            rows: pkgSpec.rows ? [...pkgSpec.rows] : undefined,
+            cols: pkgSpec.cols,
+            pinsPerSide: pkgSpec.pinsPerSide,
+            pins: pkgSpec.pins.map((p) => ({
+              pos: p.pos,
+              name: p.name,
+              gpio: p.gpio,
+              kind: p.kind,
+            })),
+          }
+        : undefined,
+      overlayApplied: overlayApplied.length > 0 ? overlayApplied : undefined,
       dtsPath,
       pins: coreReport.pins.map((p) => {
         const conflictsWith = conflictByPin.get(p.pin.toUpperCase());
@@ -2082,11 +2250,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           pin: p.pin,
           port: p.port,
           pinNumber: p.pinNumber,
+          packagePosition: p.packagePosition,
           peripheral: p.peripheral,
           signal: p.signal,
           category: mapCorePinCategory(p.category),
           altFunction: p.sourceRef,
           deviceLabel: p.parentPeripheral,
+          status: p.status ?? 'okay',
           conflict: Boolean(conflictsWith),
           conflictWith: conflictsWith?.filter((n) => n !== p.peripheral),
           dtsFile: dtsPath,
@@ -2120,7 +2290,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
             p.dmas.length > 0
               ? p.dmas.map((d) => `${d.controller} S${d.stream}C${d.channel}`).join(', ')
               : undefined,
-          status: hasPinConflict ? 'conflict' : p.status === 'disabled' ? 'disabled' : 'okay',
+          status: hasPinConflict
+            ? 'conflict'
+            : p.status === 'disabled'
+              ? 'disabled'
+              : p.status === 'implicit-okay'
+                ? 'implicit-okay'
+                : 'okay',
           dtsFile: dtsPath,
           dtsLine: p.line,
         };
@@ -2136,8 +2312,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         dtsLine: d.line,
       })),
       conflicts: coreReport.conflicts.map((c) => ({
+        kind: c.kind,
         pin: c.resource,
+        packagePosition: c.kind === 'pin-conflict' ? posByPin.get(c.resource.toUpperCase()) : undefined,
         peripherals: c.participants.map((p) => p.peripheral),
+        participants: c.participants.map((p) => ({
+          peripheral: p.peripheral,
+          signal: p.signal,
+          line: p.line,
+          status: p.status,
+        })),
         reason: c.message,
         dtsFile: dtsPath,
         dtsLine: c.participants[0]?.line,
@@ -2411,8 +2595,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         captureHardwareCrash: async () => {
           const core = getCoreAdapter();
           const swdSpeedKhz = state.swdSpeedKhz > 0 ? state.swdSpeedKhz : undefined;
+          const gdbTransport = createActiveGdbMemoryTransport();
           let coreReport: CrashInspectionReport;
-          if (core?.inspectCrash) {
+          if (gdbTransport) {
+            coreReport = await inspectCortexMCrash({
+              board: state.board,
+              transport: gdbTransport,
+              elfBytes: getCurrentElfBytes(),
+            });
+          } else if (core?.inspectCrash) {
+            const startGen = releaseGeneration;
             const plotter = arbiter.getPlotterApi();
             let suspendedPlotter = false;
             if (plotter?.suspendHardwareProbe && (await isPlotterHardwareConnected())) {
@@ -2422,7 +2614,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
             try {
               coreReport = await core.inspectCrash(state.runner, state.board, swdSpeedKhz);
             } finally {
-              if (suspendedPlotter && plotter?.resumeHardwareProbe) {
+              if (suspendedPlotter && startGen === releaseGeneration && plotter?.resumeHardwareProbe) {
                 await plotter.resumeHardwareProbe().catch(() => undefined);
               }
             }
@@ -2589,6 +2781,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     if (liveWatchView.isPolling()) {
       liveWatchView.stopPolling();
       notes.push('已停止 Live Watch 轮询');
+    }
+    if (hexMemoryPanelRef) {
+      hexMemoryPanelRef.stopAutoTrack();
+      notes.push('已停止 Hex Memory 自动追踪');
     }
     if (await releaseLiveWatchTransport()) {
       notes.push('已释放 Live Watch SWD 探针');
@@ -3635,9 +3831,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           });
           return { ok: true, probeName: transport.probeName, samples };
         };
-        if (liveWatchTransport) {
-          return execSample(liveWatchTransport);
-        }
         return withTemporarySwdTransport(runner, board, execSample);
       }
 
@@ -3708,9 +3901,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           });
           return { ok: true, sample };
         };
-        if (liveWatchTransport) {
-          return execWrite(liveWatchTransport);
-        }
         return withTemporarySwdTransport(runner, board, execWrite);
       }
 

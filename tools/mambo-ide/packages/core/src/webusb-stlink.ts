@@ -697,53 +697,60 @@ export class WebUsbStLinkDriver {
   }
 
   public async open(): Promise<void> {
-    if (!this.device.opened) {
-      await this.device.open();
-    }
-    if (!this.device.configuration) {
-      const cfg = this.device.configurations[0]?.configurationValue ?? 1;
-      await this.device.selectConfiguration(cfg);
-    }
+    try {
+      if (!this.device.opened) {
+        await this.device.open();
+      }
+      if (!this.device.configuration) {
+        const cfg = this.device.configurations[0]?.configurationValue ?? 1;
+        await this.device.selectConfiguration(cfg);
+      }
 
-    const iface =
-      this.device.configuration?.interfaces.find((i) => i.interfaceNumber === 0) ??
-      this.device.configuration?.interfaces[0];
-    if (!iface) {
-      throw new Error('未找到可用的 ST-LINK USB 接口');
+      const iface =
+        this.device.configuration?.interfaces.find((i) => i.interfaceNumber === 0) ??
+        this.device.configuration?.interfaces[0];
+      if (!iface) {
+        throw new Error('未找到可用的 ST-LINK USB 接口');
+      }
+      this.interfaceNumber = iface.interfaceNumber;
+
+      // 仅选择第一个 Bulk IN（如 0x81，绝不误选 SWO 0x83）与第一个 Bulk OUT
+      const bulkIn = iface.alternate.endpoints.find((ep) => ep.type === 'bulk' && ep.direction === 'in');
+      const bulkOut = iface.alternate.endpoints.find((ep) => ep.type === 'bulk' && ep.direction === 'out');
+      if (!bulkIn || !bulkOut) {
+        throw new Error('ST-LINK 接口缺少 Bulk IN/OUT 端点');
+      }
+      this.inEp = bulkIn.endpointNumber;
+      this.outEp = bulkOut.endpointNumber;
+
+      await this.device.claimInterface(this.interfaceNumber);
+      this.claimed = true;
+
+      // 严格遵守握手顺序：先发 GET_CURRENT_MODE (0xF5)，按需退出 DFU/SWIM/Debug
+      await this.syncToIdleMode();
+      this.version = await this.getVersion();
+    } catch (err) {
+      await this.close().catch(() => {});
+      throw err;
     }
-    this.interfaceNumber = iface.interfaceNumber;
-
-    // 仅选择第一个 Bulk IN（如 0x81，绝不误选 SWO 0x83）与第一个 Bulk OUT
-    const bulkIn = iface.alternate.endpoints.find((ep) => ep.type === 'bulk' && ep.direction === 'in');
-    const bulkOut = iface.alternate.endpoints.find((ep) => ep.type === 'bulk' && ep.direction === 'out');
-    if (!bulkIn || !bulkOut) {
-      throw new Error('ST-LINK 接口缺少 Bulk IN/OUT 端点');
-    }
-    this.inEp = bulkIn.endpointNumber;
-    this.outEp = bulkOut.endpointNumber;
-
-    await this.device.claimInterface(this.interfaceNumber);
-    this.claimed = true;
-
-    // 严格遵守握手顺序：先发 GET_CURRENT_MODE (0xF5)，按需退出 DFU/SWIM/Debug
-    await this.syncToIdleMode();
-    this.version = await this.getVersion();
   }
 
   public async close(): Promise<void> {
     if (this.claimed) {
       try {
         if (this.inDebug) {
-          await this.exitDebugMode().catch(() => {});
+          await withTimeout(this.exitDebugMode(), 300, 'ST-LINK 退出调试模式').catch(() => {});
         }
-        await this.device.releaseInterface(this.interfaceNumber).catch(() => {});
+        await withTimeout(this.device.releaseInterface(this.interfaceNumber), 500, 'ST-LINK 释放 USB 接口').catch(
+          () => {}
+        );
       } finally {
         this.claimed = false;
         this.inDebug = false;
       }
     }
     if (this.device.opened) {
-      await this.device.close().catch(() => {});
+      await withTimeout(this.device.close(), 800, 'ST-LINK 关闭 USB 设备').catch(() => {});
     }
   }
 
