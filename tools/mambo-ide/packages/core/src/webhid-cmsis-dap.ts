@@ -32,6 +32,7 @@ const DAP_CONNECT = 0x02;
 const DAP_DISCONNECT = 0x03;
 const DAP_TRANSFER_CONFIGURE = 0x04;
 const DAP_TRANSFER = 0x05;
+const DAP_TRANSFER_BLOCK = 0x06;
 const DAP_SWJ_CLOCK = 0x11;
 const DAP_SWJ_SEQUENCE = 0x12;
 
@@ -748,7 +749,65 @@ export class WebHidCmsisDapDriver {
     return this.transferSingle(REQ_AP_ACCESS | REQ_DP_WRITE | (addr & 0x0c), value).then(() => undefined);
   }
 
+  private blockSupported = true;
+
+  // Read only ordinary RAM here. Replaying a partial WAIT against an MMIO
+  // register could consume data twice. CMSIS-DAP drains posted AP reads itself.
+  private async readSram(addr: number, length: number): Promise<Uint8Array> {
+    const out = new Uint8Array(length);
+    const read = REQ_AP_ACCESS | REQ_DP_READ | AP_DRW;
+    let continuation = false;
+    let waits = 0;
+    for (let offset = 0; offset < length;) {
+      const at = addr + offset;
+      // Both response formats fit 15 words. TAR may wrap every 1 KiB.
+      const bytes = Math.min(length - offset, 0x400 - (at & 1023), HID_PACKET_SIZE - 4);
+      const words = bytes / 4;
+      const block = continuation && this.blockSupported && (at & 1023) !== 0;
+      let cmd: Uint8Array;
+      if (block) {
+        cmd = Uint8Array.of(DAP_TRANSFER_BLOCK, 0, words, 0, read);
+      } else {
+        // Set CSW and TAR in the same report as the first DRW reads.
+        cmd = new Uint8Array(13 + words);
+        const view = new DataView(cmd.buffer);
+        cmd[0] = DAP_TRANSFER;
+        cmd[2] = words + 2;
+        cmd[3] = REQ_AP_ACCESS | AP_CSW;
+        view.setUint32(4, CSW_32BIT_AUTOINC, true);
+        cmd[8] = REQ_AP_ACCESS | AP_TAR;
+        view.setUint32(9, at, true);
+        cmd.fill(read, 13);
+      }
+      const resp = await this.dapCommand(cmd);
+      if (block && resp[0] === 0xff) {
+        this.blockSupported = false;
+        continue;
+      }
+      const header = block ? 4 : 3;
+      if (resp[0] !== cmd[0] || resp.length < header) throw new Error('Invalid CMSIS-DAP SRAM response');
+      const status = resp[header - 1];
+      if (status === DAP_TRANSFER_WAIT && ++waits < 10) {
+        continuation = false;
+        await sleep(2);
+        continue;
+      }
+      const count = block ? resp[1] | (resp[2] << 8) : resp[1];
+      if (status !== DAP_TRANSFER_OK || count !== words + (block ? 0 : 2) || resp.length < header + bytes) {
+        throw new Error('CMSIS-DAP SRAM read failed @0x' + at.toString(16) + ' status=' + status + ' count=' + count);
+      }
+      out.set(resp.subarray(header, header + bytes), offset);
+      offset += bytes;
+      waits = 0;
+      continuation = true;
+    }
+    return out;
+  }
+
   public async readMemU32(addr: number): Promise<number> {
+    if (!(addr & 3) && isAddressInSram(addr, 4)) {
+      return new DataView((await this.readSram(addr, 4)).buffer).getUint32(0, true);
+    }
     await this.apWrite(AP_CSW, CSW_32BIT_AUTOINC);
     await this.apWrite(AP_TAR, addr >>> 0);
     return this.apRead(AP_DRW);
@@ -764,6 +823,7 @@ export class WebHidCmsisDapDriver {
     if ((addr & 3) !== 0 || (length & 3) !== 0) {
       throw new Error('readMem32Block 必须 4 字节对齐');
     }
+    if (isAddressInSram(addr, length)) return this.readSram(addr, length);
     const out = new Uint8Array(length);
     const dv = new DataView(out.buffer);
     await this.apWrite(AP_CSW, CSW_32BIT_AUTOINC);

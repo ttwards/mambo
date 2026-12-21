@@ -288,7 +288,7 @@ west build -b robomaster_board_c --dry-run apps/my_first_motor
 - 若 Plotter 未连，可直连非停核 SWD RTT 查看带 ANSI 颜色的 Zephyr 日志、按 `ERR`/`WRN`/`INF`/`DBG` 级别和模块名筛选、导出 `.log`，并用底部快捷芯片发送 `help`、`kernel threads`、`kernel stacks`、`device list` 等 Zephyr Shell 命令。
 
 #### ③ Live Watch (SWD) 与 Hex Memory View
-- **Live Watch (SWD)**：在左侧 `Mambo IDE` 视图展开 **`Live Watch (SWD)`**，输入 `g_loop_cnt` 或点 **「从 ELF 选择符号」** 添加变量，选 `5 Hz`~`20 Hz` 启动轮询——MCU 全速运行不中断，实时看变量数值脉冲跳动与微型趋势折线；如需在线微调标定参数（如 PID `kp`），点击编辑按钮并经 Level 2 安全门禁确认即可写回 SRAM。
+- **Live Watch (SWD)**：按 F5 后在「运行和调试」展开 **`Live Watch (SWD)`**，输入 `g_loop_cnt` 或点 **「从 ELF 选择符号」** 添加变量，选 1 至 200 Hz 或 Max 启动轮询——MCU 全速运行不中断，实时看变量数值脉冲跳动与微型趋势折线；如需在线微调标定参数（如 PID `kp`），点击编辑按钮并经 Level 2 安全门禁确认即可写回 SRAM。
 - **Hex Memory View**：点击 **`Hex Memory`**，输入 `0x20000000` 或任意符号名（或点 `SRAM`/`CCM`/`FLASH`/`CAN1` 快捷段），以 16B/行网格查看内存并逐字节高亮变化，点击任意字节在右侧实时解码 `u8/i8/u16/i16/u32/i32/f32/bin/ASCII`（底层硬件写保护自动拒绝修改 `FLASH_OPTCR` / Option Bytes / `GPIOA` SWD 引脚，防变砖）。
 
 <p align="center">

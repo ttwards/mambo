@@ -7,7 +7,7 @@
  * - 自动按地址聚类合并邻近 64 字节内的监视项为连续 4 字节对齐块读，最小化 SWD 事务
  * - 完整支持小端 IEEE-754 浮点（f32 / f64）、有/无符号整数、bool 位域与 hex32
  * - 写回 MCU 时强制校验 STM32F4/H7 合法 SRAM 区间，采用 4 字节对齐 RMW 并执行回读验证
- * - 非重入节流轮询（1..20 Hz），探针异常时自动停表防止挂死调试会话
+ * - 非重入节流轮询（1..200 Hz / Max），探针异常时自动停表防止挂死调试会话
  */
 
 import type { SwdElfSymbol, SwdTraceTransport } from './swd-profiler.ts';
@@ -110,6 +110,7 @@ export interface WatchReadCluster {
 }
 
 export interface SampleOnceOptions {
+  entryIds?: ReadonlySet<string>;
   /** 邻近合并允许的最大空洞字节数，默认 64 */
   maxGapBytes?: number;
   /** 单次聚类块读最大长度（字节），默认 1024 */
@@ -122,7 +123,7 @@ export const LIVE_WATCH_MAX_HISTORY = 60;
 export const LIVE_WATCH_DEFAULT_GAP_BYTES = 64;
 export const LIVE_WATCH_MAX_CLUSTER_BYTES = 1024;
 export const LIVE_WATCH_MIN_HZ = 1;
-export const LIVE_WATCH_MAX_HZ = 20;
+export const LIVE_WATCH_MAX_HZ = 200;
 
 const ALL_VALUE_TYPES: ReadonlySet<string> = new Set<LiveWatchValueType>([
   'u8',
@@ -765,7 +766,7 @@ export class LiveWatchEngine {
     transport: SwdTraceTransport,
     options?: SampleOnceOptions
   ): Promise<LiveWatchSample[]> {
-    const ordered = Array.from(this.entries.values());
+    const ordered = Array.from(this.entries.values()).filter(e => !options?.entryIds || options.entryIds.has(e.id));
     if (ordered.length === 0) return [];
 
     const clusters = coalesceWatchReadClusters(
@@ -879,20 +880,20 @@ export class LiveWatchEngine {
   }
 
   /**
-   * 启动非重入节流轮询（1..20 Hz）；发生探针异常时自动停表防止挂死
+   * 启动非重入节流轮询（1..200 Hz / Max）；发生探针异常时自动停表防止挂死
    */
   public startPolling(
     transport: SwdTraceTransport,
-    hz: number,
+    hz: number | 'max',
     onSamples: (samples: LiveWatchSample[]) => void,
     onError?: (error: Error) => void
   ): void {
     this.stopPolling();
 
-    const safeHz = Number.isFinite(hz)
+    const safeHz = hz !== 'max' && Number.isFinite(hz)
       ? Math.min(LIVE_WATCH_MAX_HZ, Math.max(LIVE_WATCH_MIN_HZ, hz))
       : 5;
-    const intervalMs = Math.max(Math.round(1000 / safeHz), Math.round(1000 / LIVE_WATCH_MAX_HZ));
+    const intervalMs = hz === 'max' ? 0 : 1000 / safeHz;
 
     this.polling = true;
     const generation = ++this.pollGeneration;
@@ -918,6 +919,7 @@ export class LiveWatchEngine {
         if (!this.polling || generation !== this.pollGeneration) return;
         onSamples(samples);
       } catch (err) {
+        if (generation !== this.pollGeneration) return;
         const error = err instanceof Error ? err : new Error(String(err));
         this.stopPolling();
         onError?.(error);

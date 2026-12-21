@@ -1793,11 +1793,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       type: UiLiveWatchValueType;
     }>
   ): void => {
+    const existingById = new Map(liveWatchEngine.listEntries().map(e => [e.id, e]));
     const keepIds = new Set<string>();
     for (const entry of entries) {
       if (entry.address === undefined || !Number.isFinite(entry.address)) continue;
       keepIds.add(entry.id);
-      const existing = liveWatchEngine.listEntries().find((e) => e.id === entry.id);
+      const existing = existingById.get(entry.id);
       if (existing) {
         if (existing.address !== (entry.address >>> 0) || existing.type !== entry.type) {
           liveWatchEngine.updateEntry(entry.id, {
@@ -1861,8 +1862,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         .filter((s) => s.type === 'object' || s.section.includes('ram') || s.section.includes('bss') || s.section.includes('data') || s.address >= 0x10000000)
         .slice(0, 400);
     },
-    pollValues: async (entries) => {
-      syncUiEntriesToLiveWatchEngine(entries);
+    openPlot: async () => {
+      const api = await arbiter.ensurePlotterApi();
+      if (!api?.openWorkbench || !api.ingestExternalStream) throw new Error('Plotter 接口不可用');
+      if ((await api.getStatus?.())?.connected) throw new Error('请先断开 Plotter 的其他数据源');
+      await api.openWorkbench({ viewColumn: 'beside', autoConnectRtt: false });
+      const encoder = new TextEncoder();
+      return (values) => api.ingestExternalStream!(encoder.encode(values.join(',') + '\n'), performance.now());
+    },
+    pollValues: async (entries, all) => {
+      syncUiEntriesToLiveWatchEngine(all);
       if (liveWatchEngine.listEntries().length === 0) {
         return {
           values: entries.map((e) => ({
@@ -1873,36 +1882,42 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           timestamp: Date.now(),
         };
       }
-      try {
-        const gdbTransport = createActiveGdbMemoryTransport();
-        if (!gdbTransport) {
-          throw new Error('Live Watch 为 Debug 模式专用视图：请先按 F5 启动 Web GDB 调试会话，面板将自动复用调试探针，不再单独抢占 ST-Link / CMSIS-DAP。');
-        }
-        const samples = await liveWatchEngine.sampleOnce(gdbTransport);
-        const byId = new Map(samples.map((s) => [s.id, s]));
-        return {
-          values: entries.map((e) => {
-            const s = byId.get(e.id);
-            if (!s) {
-              return { id: e.id, error: '未解析地址' };
-            }
-            return {
-              id: s.id,
-              address: s.address,
-              value: s.value,
-              formattedValue: s.formatted,
-              numericValue: typeof s.value === 'boolean' ? (s.value ? 1 : 0) : Number(s.value),
-              rawHex: s.rawHex,
-            };
-          }),
-          probeName: gdbTransport.probeName,
-          timestamp: Date.now(),
-        };
-      } catch (err) {
-        liveWatchView.stopPolling();
-        await releaseLiveWatchTransport();
-        throw err;
+      const gdbTransport = createActiveGdbMemoryTransport();
+      if (!gdbTransport) {
+        throw new Error('Live Watch 为 Debug 模式专用视图：请先按 F5 启动 Web GDB 调试会话，面板将自动复用调试探针，不再单独抢占 ST-Link / CMSIS-DAP。');
       }
+      let blocks = 0;
+      const read = gdbTransport.readMemory;
+      gdbTransport.readMemory = (address, length) => {
+        blocks++;
+        return read(address, length);
+      };
+      const samples = await liveWatchEngine.sampleOnce(gdbTransport, {
+        entryIds: new Set(entries.map(e => e.id)),
+        // Avoid filling multiple HID reports with holes.
+        maxGapBytes: state.runner === 'cmsis-dap' ? 4 : undefined,
+        maxClusterBytes: state.runner === 'cmsis-dap' ? 60 : undefined,
+      });
+      const byId = new Map(samples.map((s) => [s.id, s]));
+      return {
+        values: entries.map((e) => {
+          const s = byId.get(e.id);
+          if (!s) {
+            return { id: e.id, error: '未解析地址' };
+          }
+          return {
+            id: s.id,
+            address: s.address,
+            value: s.value,
+            formattedValue: s.formatted,
+            numericValue: typeof s.value === 'boolean' ? (s.value ? 1 : 0) : Number(s.value),
+            rawHex: s.rawHex,
+          };
+        }),
+        blocks,
+        probeName: gdbTransport.probeName,
+        timestamp: Date.now(),
+      };
     },
     writeValue: async (req) => {
       const gate = await arbiter.enforceHardwareWriteGate(
