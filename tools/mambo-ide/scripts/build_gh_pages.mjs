@@ -87,7 +87,7 @@ const AUXILIARY_TOOLCHAIN_FILES = [
   'web-tree-sitter.js',
   'tree-sitter.wasm.gz',
   'tree-sitter-c.wasm.gz',
-  'clang-format-cli.wasm.gz',
+  'clang-format.wasm.gz',
 ];
 
 const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
@@ -1698,7 +1698,7 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
   const hasWebTreeSitterJs = fs.existsSync(path.join(toolchainDir, 'web-tree-sitter.js'));
   const hasTreeSitterWasmGz = fs.existsSync(path.join(toolchainDir, 'tree-sitter.wasm.gz'));
   const hasTreeSitterCWasmGz = fs.existsSync(path.join(toolchainDir, 'tree-sitter-c.wasm.gz'));
-  const hasClangFormatWasmGz = fs.existsSync(path.join(toolchainDir, 'clang-format-cli.wasm.gz'));
+  const hasClangFormatWasmGz = fs.existsSync(path.join(toolchainDir, 'clang-format.wasm.gz'));
 
   const buildLspSection = (prefix) => {
     const lsp = {};
@@ -1710,7 +1710,7 @@ function writeAssetsManifest(outDir, outAssetsDir, meta) {
   const buildFormatterSection = (prefix) => {
     if (!hasClangFormatWasmGz) return null;
     return {
-      clangFormatWasmGz: `${prefix}toolchain/clang-format-cli.wasm.gz`,
+      clangFormatWasmGz: `${prefix}toolchain/clang-format.wasm.gz`,
     };
   };
 

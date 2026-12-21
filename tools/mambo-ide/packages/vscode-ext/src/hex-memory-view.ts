@@ -608,7 +608,8 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
   <title>Mambo: Hex Memory Inspector</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -656,7 +657,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
     }
     #addrInput {
       width: 220px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     button {
       height: 25px;
@@ -690,7 +691,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       padding: 0 8px;
       border-radius: 11px;
       font-size: 11px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: var(--vscode-editor-background);
       border: 1px solid var(--vscode-panel-border);
       color: var(--vscode-foreground);
@@ -731,7 +732,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       overflow: auto;
       padding: 10px 14px;
       border-right: 1px solid var(--vscode-panel-border);
-      font-family: var(--vscode-editor-font-family, 'Consolas', monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 12.5px;
       line-height: 1.65;
       font-variant-numeric: tabular-nums;
@@ -849,7 +850,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       letter-spacing: 0.02em;
     }
     .addr-badge {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11.5px;
       padding: 1px 6px;
       border-radius: 3px;
@@ -870,11 +871,11 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
     .decode-table td:first-child {
       width: 60px;
       color: var(--vscode-descriptionForeground, var(--vscode-foreground));
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-weight: 600;
     }
     .decode-table td:last-child {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       text-align: right;
       user-select: text;
       word-break: break-all;
@@ -889,7 +890,7 @@ export class MamboHexMemoryPanel implements vscode.Disposable {
       gap: 6px;
     }
     .write-row select { width: 82px; }
-    .write-row input { flex: 1; min-width: 0; font-family: var(--vscode-editor-font-family, monospace); }
+    .write-row input { flex: 1; min-width: 0; font-family: var(--mambo-mono-font); }
     .gate-hint {
       font-size: 10.5px;
       line-height: 1.45;

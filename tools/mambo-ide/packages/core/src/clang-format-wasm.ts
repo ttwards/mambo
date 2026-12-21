@@ -13,7 +13,7 @@
  */
 
 import { gunzipBytes, isGzipBytes } from './gzip-loader.ts';
-import { normalizePosixPath, textDecoder } from './types.ts';
+import { normalizePosixPath, textDecoder, textEncoder } from './types.ts';
 import {
   createWasiLlvmApplication,
   flatMapToFileTree,
@@ -445,12 +445,199 @@ function concatChunks(chunks: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
+const WASM_FMT_FORMATTER_IFACE = 'wasm-fmt:bridge/formatter@0.2.0';
+const WASM_FMT_HOST_IFACE = 'wasm-fmt:bridge/host@0.2.0';
+
+interface WasmFmtBridgeExports {
+  memory: WebAssembly.Memory;
+  _initialize?: () => void;
+  cabi_realloc: (oldPtr: number, oldSize: number, align: number, newSize: number) => number;
+  [key: string]: unknown;
+}
+
 /**
- * `ClangFormatEngine`：优先调用纯 WASI Preview 1 `clang-format-cli.wasm`，
- * 未加载或执行失败时自动回退至确定性 C 排版兜底引擎。
+ * 同步 Canonical ABI 轻量宿主：直接驱动 `@wasm-fmt/clang-format` 的 `clang-format.wasm`
+ * （零 WASI、零外部 JS 依赖，支持直接传入 `.clang-format` YAML 文本作为 `style`）。
+ */
+class WasmFmtClangFormatBridge {
+  private readonly memory: WebAssembly.Memory;
+  private readonly realloc: (oldPtr: number, oldSize: number, align: number, newSize: number) => number;
+  private readonly runFormat: (...args: number[]) => number;
+  private readonly postFormat: (ptr: number) => void;
+
+  constructor(wasmModule: WebAssembly.Module) {
+    const ids = new Map<number, number>();
+    let nextId = 1;
+    let destroyConfig: ((rep: number) => void) | undefined;
+
+    const imports: WebAssembly.Imports = {
+      [`[export]${WASM_FMT_FORMATTER_IFACE}`]: {
+        '[resource-new]config': (rep: number) => {
+          const id = nextId++;
+          ids.set(id, rep);
+          return id;
+        },
+        '[resource-drop]config': (id: number) => {
+          const rep = ids.get(id);
+          if (rep !== undefined) {
+            ids.delete(id);
+            destroyConfig?.(rep);
+          }
+        },
+        '[resource-rep]config': (id: number) => {
+          const rep = ids.get(id);
+          if (rep === undefined) throw new Error('unknown wasm-fmt config handle');
+          return rep;
+        },
+      },
+      [WASM_FMT_HOST_IFACE]: {
+        'format-embedded': (
+          _s: number,
+          _n: number,
+          _f: number,
+          _m: number,
+          _hasW: number,
+          _w: number,
+          out: number
+        ) => {
+          const v = new DataView(this.memory.buffer, out >>> 0, 16);
+          v.setUint8(0, 0);
+          v.setUint8(4, 0);
+          v.setUint32(8, 0, true);
+          v.setUint32(12, 0, true);
+        },
+      },
+    };
+
+    const instance = new WebAssembly.Instance(wasmModule, imports);
+    const exp = instance.exports as unknown as WasmFmtBridgeExports;
+    if (typeof exp._initialize === 'function') {
+      exp._initialize();
+    }
+
+    const runFn = exp[`${WASM_FMT_FORMATTER_IFACE}#format`];
+    const postFn = exp[`cabi_post_${WASM_FMT_FORMATTER_IFACE}#format`];
+    const dtorFn = exp[`${WASM_FMT_FORMATTER_IFACE}#[dtor]config`];
+    if (
+      !(exp.memory instanceof WebAssembly.Memory) ||
+      typeof exp.cabi_realloc !== 'function' ||
+      typeof runFn !== 'function' ||
+      typeof postFn !== 'function'
+    ) {
+      throw new Error('incompatible wasm-fmt clang-format.wasm canonical ABI');
+    }
+
+    this.memory = exp.memory;
+    this.realloc = exp.cabi_realloc;
+    this.runFormat = runFn as (...args: number[]) => number;
+    this.postFormat = postFn as (ptr: number) => void;
+    if (typeof dtorFn === 'function') {
+      destroyConfig = dtorFn as (rep: number) => void;
+    }
+  }
+
+  private allocBytes(data: Uint8Array): [number, number] {
+    if (data.byteLength === 0) return [1, 0];
+    const ptr = this.realloc(0, 0, 1, data.byteLength) >>> 0;
+    new Uint8Array(this.memory.buffer, ptr, data.byteLength).set(data);
+    return [ptr, data.byteLength];
+  }
+
+  private readUtf8(ptr: number, len: number): string {
+    return textDecoder.decode(new Uint8Array(this.memory.buffer, ptr >>> 0, len >>> 0));
+  }
+
+  private applyEdits(sourceBytes: Uint8Array, listPtr: number, count: number): string {
+    if (count === 0) return textDecoder.decode(sourceBytes);
+    const v = new DataView(this.memory.buffer, listPtr >>> 0, count * 16);
+    const chunks: string[] = [];
+    let cursor = 0;
+    for (let i = 0; i < count; i++) {
+      const base = i * 16;
+      const start = v.getUint32(base, true);
+      const end = v.getUint32(base + 4, true);
+      const repPtr = v.getUint32(base + 8, true);
+      const repLen = v.getUint32(base + 12, true);
+      chunks.push(textDecoder.decode(sourceBytes.subarray(cursor, start)));
+      chunks.push(this.readUtf8(repPtr, repLen));
+      cursor = end;
+    }
+    chunks.push(textDecoder.decode(sourceBytes.subarray(cursor)));
+    return chunks.join('');
+  }
+
+  public format(source: string, filename: string, style: string, fallbackStyle: string): string {
+    const sourceBytes = textEncoder.encode(source);
+    const filenameBytes = textEncoder.encode(filename);
+    const configBytes = textEncoder.encode(
+      JSON.stringify({
+        style,
+        fallback: fallbackStyle,
+      })
+    );
+
+    const [srcPtr, srcLen] = this.allocBytes(sourceBytes);
+    const [filePtr, fileLen] = this.allocBytes(filenameBytes);
+    const [cfgPtr, cfgLen] = this.allocBytes(configBytes);
+
+    const retPtr =
+      this.runFormat(
+        srcPtr,
+        srcLen,
+        1,
+        filePtr,
+        fileLen,
+        1,
+        0,
+        cfgPtr,
+        cfgLen,
+        0,
+        0,
+        0
+      ) >>> 0;
+
+    try {
+      const v = new DataView(this.memory.buffer, retPtr, 16);
+      const outerTag = v.getUint8(0);
+      if (outerTag === 1) {
+        const errMsg = this.readUtf8(v.getUint32(4, true), v.getUint32(8, true));
+        throw new Error(errMsg || 'clang-format.wasm returned an error');
+      }
+      if (outerTag !== 0) {
+        throw new Error(`unexpected canonical ABI outer tag: ${outerTag}`);
+      }
+      const updateTag = v.getUint8(4);
+      if (updateTag === 0) return source;
+      if (updateTag === 1) {
+        return this.readUtf8(v.getUint32(8, true), v.getUint32(12, true));
+      }
+      if (updateTag === 2) {
+        return this.applyEdits(sourceBytes, v.getUint32(8, true), v.getUint32(12, true));
+      }
+      throw new Error(`unexpected canonical ABI update tag: ${updateTag}`);
+    } finally {
+      this.postFormat(retPtr);
+    }
+  }
+}
+
+function isWasmFmtBridgeModule(wasmModule: WebAssembly.Module): boolean {
+  try {
+    return WebAssembly.Module.exports(wasmModule).some(
+      (e) => e.name === `${WASM_FMT_FORMATTER_IFACE}#format` && e.kind === 'function'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `ClangFormatEngine`：优先调用官方 `@wasm-fmt/clang-format` 的 `clang-format.wasm`（Canonical ABI）
+ * 或兼容 WASI Preview 1 引擎；未加载或执行失败时自动回退至确定性 C 排版兜底引擎。
  */
 export class ClangFormatEngine {
   private wasmApp: WasiApplication | null = null;
+  private bridgeRuntime: WasmFmtClangFormatBridge | null = null;
   private defaultClangFormatConfig: string | undefined;
 
   constructor(options?: ClangFormatEngineOptions) {
@@ -458,19 +645,26 @@ export class ClangFormatEngine {
     if (options?.wasmApp) {
       this.wasmApp = options.wasmApp;
     } else if (options?.wasmModule) {
-      this.wasmApp = createWasiLlvmApplication({ wasmModule: options.wasmModule });
+      this.setWasmModule(options.wasmModule);
     }
   }
 
   public isWasmReady(): boolean {
-    return this.wasmApp !== null;
+    return this.bridgeRuntime !== null || this.wasmApp !== null;
   }
 
   public setWasmModule(wasmModule: WebAssembly.Module): void {
-    this.wasmApp = createWasiLlvmApplication({ wasmModule });
+    if (isWasmFmtBridgeModule(wasmModule)) {
+      this.bridgeRuntime = new WasmFmtClangFormatBridge(wasmModule);
+      this.wasmApp = null;
+    } else {
+      this.bridgeRuntime = null;
+      this.wasmApp = createWasiLlvmApplication({ wasmModule });
+    }
   }
 
   public setWasmApp(app: WasiApplication | null): void {
+    this.bridgeRuntime = null;
     this.wasmApp = app;
   }
 
@@ -479,10 +673,10 @@ export class ClangFormatEngine {
   }
 
   /**
-   * 从 `.wasm` 或 `.wasm.gz` 字节流编译并装载 `clang-format-cli.wasm` 模块
+   * 从 `.wasm` 或 `.wasm.gz` 字节流编译并装载 `clang-format.wasm` 模块
    */
   public async loadWasmBytes(rawBytes: Uint8Array): Promise<void> {
-    const bytes = isGzipBytes(rawBytes) ? await gunzipBytes(rawBytes, 'clang-format-cli.wasm') : rawBytes;
+    const bytes = isGzipBytes(rawBytes) ? await gunzipBytes(rawBytes, 'clang-format.wasm') : rawBytes;
     const wasmBytes = new Uint8Array(bytes.byteLength);
     wasmBytes.set(bytes);
     const mod = await WebAssembly.compile(wasmBytes);
@@ -495,9 +689,25 @@ export class ClangFormatEngine {
   public async format(code: string, options?: ClangFormatOptions): Promise<ClangFormatResult> {
     const relPath = normalizePosixPath(options?.filename || 'main.c') || 'main.c';
     const configText = options?.clangFormatConfig ?? this.defaultClangFormatConfig;
+    const fallbackStyle = options?.fallbackStyle ?? 'LLVM';
     const warnings: string[] = [];
 
-    if (this.wasmApp && !options?.forceFallback) {
+    if (this.bridgeRuntime && !options?.forceFallback) {
+      try {
+        const style =
+          configText !== undefined && configText.trim().length > 0 ? configText : fallbackStyle;
+        const formatted = this.bridgeRuntime.format(code, relPath, style, fallbackStyle);
+        return {
+          formatted,
+          changed: formatted !== code,
+          engine: 'clang-format-wasm',
+          warnings,
+        };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        warnings.push(`WASM clang-format failed (${reason}); falling back to deterministic formatter.`);
+      }
+    } else if (this.wasmApp && !options?.forceFallback) {
       const virtualPath = `/workspace/${relPath}`;
       const flatFiles: Record<string, string> = {
         [virtualPath]: code,
@@ -509,7 +719,7 @@ export class ClangFormatEngine {
       const styleArg =
         configText !== undefined && configText.trim().length > 0
           ? '-style=file'
-          : `-style=${options?.fallbackStyle ?? 'LLVM'}`;
+          : `-style=${fallbackStyle}`;
 
       const args = [
         'clang-format',
@@ -550,14 +760,14 @@ export class ClangFormatEngine {
         const stderrText = textDecoder.decode(concatChunks(stderrChunks)).trim();
         const reason =
           err instanceof WasiExitError
-            ? `clang-format-cli.wasm exited with code ${err.code}${stderrText ? `: ${stderrText}` : ''}`
+            ? `clang-format.wasm exited with code ${err.code}${stderrText ? `: ${stderrText}` : ''}`
             : err instanceof Error
               ? err.message
               : String(err);
         warnings.push(`WASM clang-format failed (${reason}); falling back to deterministic formatter.`);
       }
-    } else if (!this.wasmApp && !options?.forceFallback) {
-      warnings.push('clang-format-cli.wasm is not loaded; using deterministic C fallback formatter.');
+    } else if (!this.bridgeRuntime && !this.wasmApp && !options?.forceFallback) {
+      warnings.push('clang-format.wasm is not loaded; using deterministic C fallback formatter.');
     }
 
     const formatted = formatCWithFallback(code, configText);

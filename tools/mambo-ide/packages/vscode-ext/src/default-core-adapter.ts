@@ -882,7 +882,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
         try {
           const manifest = await this.getAssetsManifest();
           const relPath = normalizeAssetRelPath(
-            manifest?.formatter?.clangFormatWasmGz ?? 'toolchain/clang-format-cli.wasm.gz'
+            manifest?.formatter?.clangFormatWasmGz ?? 'toolchain/clang-format.wasm.gz'
           );
           const url = joinUrl(this.assetsBaseUrl, relPath);
           const contentHash = await this.getAssetContentHash(relPath);

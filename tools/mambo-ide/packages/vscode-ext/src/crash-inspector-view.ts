@@ -468,7 +468,8 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
   <title>Mambo: Crash Inspector</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -521,7 +522,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
       padding: 2px 8px;
       border-radius: 10px;
       font-size: 11px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: var(--vscode-badge-background, rgba(128,128,128,0.2));
       color: var(--vscode-badge-foreground, var(--vscode-foreground));
     }
@@ -629,7 +630,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
       color: var(--vscode-descriptionForeground, var(--vscode-foreground));
     }
     .reg-val {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 12px;
       font-weight: 600;
       margin-top: 2px;
@@ -646,7 +647,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
       border-radius: 10px;
       font-size: 10.5px;
       font-weight: 600;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .bit-badge.critical {
       background: rgba(241, 76, 76, 0.22);
@@ -677,7 +678,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11px;
     }
     .core-reg-cell.key-reg {
@@ -706,7 +707,7 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 12px;
     }
     .frame-idx {
@@ -723,13 +724,13 @@ export class MamboCrashInspectorPanel implements vscode.Disposable {
       margin-top: 4px;
       font-size: 11.5px;
       color: var(--vscode-textLink-foreground, #3794ff);
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .frame-preview {
       margin-top: 5px;
       padding: 4px 7px;
       border-radius: 3px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11px;
       background: var(--vscode-sideBar-background, rgba(128,128,128,0.12));
       white-space: pre;

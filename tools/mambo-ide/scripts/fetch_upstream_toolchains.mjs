@@ -7,7 +7,7 @@
  *  - google/perfetto (perfetto-ui.zip, optional via --perfetto-out-dir / --perfetto-only) -> static Perfetto UI
  *  - tree-sitter/tree-sitter (web-tree-sitter.tar.gz) -> web-tree-sitter.js + tree-sitter.wasm.gz
  *  - tree-sitter/tree-sitter-c (tree-sitter-c.wasm) -> tree-sitter-c.wasm.gz
- *  - wasm-fmt/clang-format (clang-format-cli.wasm) -> clang-format-cli.wasm.gz
+ *  - wasm-fmt/clang-format (clang-format.wasm) -> clang-format.wasm.gz
  *
  * Every upstream binary is strictly verified against SHA-256 hashes in upstream-pins.json.
  * Optional `--release-cache-dir <dir>` reuses verified mirror assets from GitHub Releases
@@ -530,7 +530,7 @@ function smokeTestAuxiliaryWasmAssets({ outDir, hasWebTreeSitter, hasTreeSitterC
     checkGzipWasm('tree-sitter-c.wasm.gz');
   }
   if (hasClangFormat) {
-    checkGzipWasm('clang-format-cli.wasm.gz');
+    checkGzipWasm('clang-format.wasm.gz');
   }
 
   if (checked.length > 0) {
@@ -1248,15 +1248,15 @@ async function main() {
     if (wantClangFormat) {
       const cf = fetchAndVerifyPinnedWasmAsset({
         pin: pins.clangFormatWasm,
-        outGzName: 'clang-format-cli.wasm.gz',
-        outRawName: 'clang-format-cli.wasm',
+        outGzName: 'clang-format.wasm.gz',
+        outRawName: 'clang-format.wasm',
         outDir,
         releaseCacheDir,
         keepUncompressed,
         tmpRoot,
         labelPrefix: 'clangFormatWasm',
       });
-      checksumLines.push(`${cf.wasmGzSha}  clang-format-cli.wasm.gz`);
+      checksumLines.push(`${cf.wasmGzSha}  clang-format.wasm.gz`);
       toolchainManifest.clangFormatWasm = {
         repo: pins.clangFormatWasm.repo,
         version: pins.clangFormatWasm.version,
@@ -1264,7 +1264,7 @@ async function main() {
         source: cf.source,
         sha256: pins.clangFormatWasm.sha256,
         outputs: {
-          'clang-format-cli.wasm.gz': cf.wasmGzSha,
+          'clang-format.wasm.gz': cf.wasmGzSha,
         },
       };
     }

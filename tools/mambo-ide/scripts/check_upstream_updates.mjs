@@ -12,7 +12,7 @@
  *  5. Perfetto UI (official GitHub Release perfetto-ui.zip)
  *  6. web-tree-sitter (tree-sitter/tree-sitter GitHub Release web-tree-sitter.tar.gz)
  *  7. tree-sitter-c (tree-sitter/tree-sitter-c GitHub Release tree-sitter-c.wasm)
- *  8. clang-format Wasm (wasm-fmt/clang-format GitHub Release clang-format-cli.wasm)
+ *  8. clang-format Wasm (wasm-fmt/clang-format GitHub Release clang-format.wasm)
  */
 
 import { execFileSync } from 'node:child_process';
@@ -275,7 +275,7 @@ async function main() {
       currentEntry: current.clangFormatWasm,
       updatedEntry: updated.clangFormatWasm,
       label: 'clang-format-wasm',
-      defaultAsset: 'clang-format-cli.wasm',
+      defaultAsset: 'clang-format.wasm',
       ghHeaders,
       tmpRoot,
       subdir: 'clang-format-wasm',

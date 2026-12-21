@@ -285,7 +285,8 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
   <title>Mambo: Pinout &amp; DTS Inspector</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -325,7 +326,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       border-radius: 10px;
       font-size: 11.5px;
       font-weight: 600;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: rgba(55, 148, 255, 0.16);
       color: var(--vscode-charts-blue, #3794ff);
       border: 1px solid rgba(55, 148, 255, 0.4);
@@ -527,14 +528,14 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       padding: 1px 6px;
       border-radius: 3px;
       font-size: 10.5px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: rgba(128, 128, 128, 0.16);
     }
     .pin-chip {
       padding: 1px 6px;
       border-radius: 9px;
       font-size: 10.5px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       border: 1px solid var(--vscode-panel-border);
       cursor: pointer;
     }
@@ -568,7 +569,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
       color: var(--vscode-errorForeground, #f14c4c);
       font-weight: 600;
     }
-    .mono { font-family: var(--vscode-editor-font-family, monospace); }
+    .mono { font-family: var(--mambo-mono-font); }
     .port-grid {
       width: 100%;
       display: grid;
@@ -585,7 +586,7 @@ export class MamboPinoutInspectorPanel implements vscode.Disposable {
     .port-box h4 {
       margin: 0 0 6px 0;
       font-size: 11.5px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .port-pin-row {
       display: flex;

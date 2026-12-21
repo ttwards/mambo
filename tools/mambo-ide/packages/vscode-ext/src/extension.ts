@@ -32,6 +32,7 @@ import {
   type ProbeKind,
   type ReproCrashSnapshot,
   type SwdTraceTransport,
+  type TreeSitterTreeLike,
   type TreemapNode,
 } from '../../core/src/index.ts';
 import {
@@ -625,7 +626,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     return task;
   };
 
-  // 启动非阻塞挂载当前板卡 SDK Overlay 与后台加载 clang-format.wasm
+  // 启动非阻塞挂载当前板卡 SDK Overlay 与后台加载 clang-format.wasm + web-tree-sitter
   void mountOverlayForBoard(state.board);
   void (async () => {
     try {
@@ -635,6 +636,51 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       }
     } catch {
       // Wasm 格式化器加载失败时静默降级至内置确定性格式化器
+    }
+  })();
+  void (async () => {
+    try {
+      const assets = await getCoreAdapter()?.loadTreeSitterAssets?.();
+      if (!assets?.jsUrl || !assets.coreWasmBytes?.byteLength || !assets.cWasmBytes?.byteLength) {
+        return;
+      }
+      const wtsMod = (await import(assets.jsUrl)) as {
+        Parser?: {
+          init(opts?: { wasmBinary?: Uint8Array }): Promise<void>;
+          new (): {
+            setLanguage(lang: unknown): void;
+            parse(input: string): TreeSitterTreeLike;
+          };
+        };
+        Language?: { load(input: Uint8Array | string): Promise<unknown> };
+        default?: {
+          init?(opts?: { wasmBinary?: Uint8Array }): Promise<void>;
+          Language?: { load(input: Uint8Array | string): Promise<unknown> };
+          new (): {
+            setLanguage(lang: unknown): void;
+            parse(input: string): TreeSitterTreeLike;
+          };
+        };
+      };
+      const ParserCtor = wtsMod.Parser ?? wtsMod.default;
+      const LanguageApi = wtsMod.Language ?? wtsMod.default?.Language;
+      if (!ParserCtor || typeof ParserCtor.init !== 'function' || typeof LanguageApi?.load !== 'function') {
+        return;
+      }
+      await ParserCtor.init({ wasmBinary: assets.coreWasmBytes });
+      const cLang = await LanguageApi.load(assets.cWasmBytes);
+      const parser = new ParserCtor();
+      parser.setLanguage(cLang);
+      indexer.setTreeSitterRuntime({
+        parser,
+        parseC: (source: string) => parser.parse(source),
+      });
+      const activeDoc = vscode.window.activeTextEditor?.document;
+      if (activeDoc && activeDoc.uri.scheme === MAMBO_FS_SCHEME) {
+        indexer.indexFileContent(normalizeMamboPath(activeDoc.uri.path), activeDoc.getText());
+      }
+    } catch {
+      // web-tree-sitter 加载失败或离线不可用时静默保持零依赖确定性 C 解析引擎
     }
   })();
 

@@ -367,7 +367,8 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
   <title>Mambo: Kconfig Menuconfig</title>
   <style>
     * { box-sizing: border-box; }
-    html, body {
+    html, :root { --mambo-mono-font: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'SFMono-Regular', Menlo, var(--vscode-font-family, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif), monospace; }
+    body {
       margin: 0;
       padding: 0;
       width: 100%;
@@ -405,7 +406,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
     .path-badge {
       padding: 2px 9px;
       border-radius: 10px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 11.5px;
       font-weight: 600;
       background: rgba(55, 148, 255, 0.16);
@@ -437,7 +438,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
     }
     #searchInput {
       width: 260px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .toggle-label {
       display: inline-flex;
@@ -571,7 +572,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
       flex-wrap: wrap;
     }
     .sym-name {
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       font-size: 12.5px;
       font-weight: 600;
     }
@@ -584,7 +585,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
       padding: 1px 6px;
       border-radius: 3px;
       font-size: 10px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
       background: rgba(128, 128, 128, 0.16);
     }
     .tag.mod {
@@ -608,7 +609,7 @@ export class MamboMenuconfigPanel implements vscode.Disposable {
     }
     .val-input {
       width: 150px;
-      font-family: var(--vscode-editor-font-family, monospace);
+      font-family: var(--mambo-mono-font);
     }
     .mini-btn {
       height: 23px;
