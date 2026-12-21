@@ -217,9 +217,9 @@ MIT controller 参数节点。
 | `steer-motor` | phandle | 是 | 转向电机。 |
 | `wheel-motor` | phandle | 是 | 驱动电机。 |
 | `wheel-radius` | string | 是 | 轮半径。 |
-| `angle-offset` | string | 是 | 安装角偏置。 |
-| `inverse-steer` | boolean | 否 | 反向转向输出。 |
-| `inverse-wheel` | boolean | 否 | 反向驱动输出。 |
+| `angle-offset` | string | 是 | 校正舵电机方向后的零位角（度）。 |
+| `inverse-steer` | boolean | 否 | 只反转舵电机的角度指令和反馈。 |
+| `inverse-wheel` | boolean | 否 | 只反转走轮电机的转速指令和反馈。 |
 | `multi_turn` | boolean | 否 | 使用多圈角度。 |
 
 ## 传输与通信
