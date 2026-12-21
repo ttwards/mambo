@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/ttwards/mambo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ttwards/mambo/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white" alt="CI"></a>
-  <a href="https://ttwards.github.io/mambo/"><img src="https://img.shields.io/badge/Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="Web IDE"></a>
+  <a href="https://captainkaz.github.io/hajimi/"><img src="https://img.shields.io/badge/HAJIMI_Web_IDE-Online-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="HAJIMI Web IDE"></a>
   <a href="https://opensource.org/license/mit/"><img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="MIT License"></a>
   <a href="https://github.com/ttwards/mambo/stargazers"><img src="https://img.shields.io/github/stars/ttwards/mambo?style=for-the-badge&logo=github&label=Stars" alt="Stars"></a>
   <a href="https://github.com/ttwards/mambo/forks"><img src="https://img.shields.io/github/forks/ttwards/mambo?style=for-the-badge&logo=github&label=Forks" alt="Forks"></a>
@@ -24,27 +24,29 @@ Mambo is a Zephyr RTOS module for robot embedded-control development. It models 
 - `lib/ares/`: ARES communication, protocol, IMU, and board helper libraries.
 - `samples/`: buildable example applications.
 - `template/`: starter template for new applications.
-- `tools/mambo-ide/`: zero-install Mambo Web IDE (Wasm compiler engine, universal VS Code extension, and `@mambo/cli` MCP bridge).
 - `Documents/`: design notes and topic-specific documentation.
+- **Standalone Web IDE**: [CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi) (**HAJIMI** — *Hostless AI-native JTAG & Inspection Mambo IDE*).
 
 See `structure.png` for an overview and `example.dts` for an example robot description.
 
 ## Setup
 
-### Option 1: Zero-Install Browser Web IDE (Quick Start)
+### Option 1: Zero-Install Browser Web IDE — HAJIMI (Quick Start)
 
-Open **[Mambo Web IDE](https://ttwards.github.io/mambo/)** directly in your browser—no local Zephyr SDK, `west`, or cross-compiler installation required—for editing, Wasm incremental builds (`robomaster_board_c`, `robomaster_board_a`, `dm_mc02`), WebUSB/WebHID flashing, and ARES Plotter real-time waveform/FFT debugging.
+Mambo's browser-based IDE is maintained in its standalone repository **[CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi)** (**HAJIMI** — **`H`ostless `A`I-native `J`TAG & `I`nspection `M`ambo `I`DE**).
+
+Open **[HAJIMI Web IDE](https://captainkaz.github.io/hajimi/)** directly in Chrome or Edge—no local Zephyr SDK, `west`, or cross-compiler installation required—for editing, Wasm incremental builds (`robomaster_board_c`, `robomaster_board_a`, `dm_mc02`), WebUSB/WebHID flashing, Web GDB debugging, Perfetto tracing, and ARES Plotter real-time waveform/FFT inspection.
 
 <p align="center">
-  <img src="assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE Live Workbench Screenshot">
+  <img src="assets/web-ide/workbench-overview.png" width="920" alt="HAJIMI Web IDE Live Workbench Screenshot">
 </p>
-<p align="center"><sub>Mambo Web IDE live capture (16:9): Quick-Action Sidebar (echoes exact CLI commands), standard Zephyr editor, and Mambo West terminal with ARES banner</sub></p>
+<p align="center"><sub>HAJIMI Web IDE live capture (16:9): Quick-Action Sidebar, standard Zephyr editor, and Mambo West terminal</sub></p>
 
+- **IDE Repository**: [https://github.com/CaptainKAZ/hajimi](https://github.com/CaptainKAZ/hajimi)
 - **Browser**: desktop Chrome / Edge over HTTPS or `http://localhost`.
 - **Probe drivers**: on Windows, bind the ST-Link debug interface to WinUSB via Zadig for WebUSB (CMSIS-DAP WebHID is driver-free); macOS is driver-free; Linux needs targeted `udev` rules for ST-Link/CMSIS-DAP.
-- **Local folder mount**: use the sidebar action to mount a local Mambo checkout via the File System Access API for direct disk read/write and incremental builds.
 
-See [Documents/platform/web-ide.md](Documents/platform/web-ide.md) for the full user guide, MCP bridge configuration, and architecture details.
+See [HAJIMI Documentation](https://github.com/CaptainKAZ/hajimi/blob/main/docs/web-ide.md) for the full user guide, MCP bridge configuration, and architecture details.
 
 ### Option 2: Native Local Linux / WSL Environment (Full Zephyr/West Workflow)
 
