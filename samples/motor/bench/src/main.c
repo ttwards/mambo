@@ -5,7 +5,13 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/byteorder.h>
 
-enum channel { M3508, M2006, DM, GQ, NUM_CHANNELS };
+enum channel {
+	M3508,
+	M2006,
+	DM,
+	GQ,
+	NUM_CHANNELS
+};
 
 struct reading {
 	uint32_t frames;
@@ -76,7 +82,8 @@ static bool prepare(const struct device *bus)
 	}
 	/* The C board observes the two shared buses without acknowledging. */
 	return can_set_mode(bus, IS_ENABLED(CONFIG_BOARD_ROBOMASTER_BOARD_C)
-					 ? CAN_MODE_LISTENONLY : CAN_MODE_NORMAL) == 0;
+					 ? CAN_MODE_LISTENONLY
+					 : CAN_MODE_NORMAL) == 0;
 }
 
 int main(void)
