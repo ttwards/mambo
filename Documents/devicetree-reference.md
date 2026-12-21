@@ -6,7 +6,7 @@
 
 下列电机 binding 共享可选字符串属性 `urdf-joint`，用于指定 URDF 中的活动关节名。
 适用于 `dji,motor`、`dm,motor`、`gq,motor`、`lk,motor`、`mi,motor`、`rs,motor` 和
-`vesc,motor`。启用 `CONFIG_MAMBO_URDF` 时，参与舵轮正解的电机必须提供此属性。
+`vesc,motor`。启用 `CONFIG_MAMBO_URDF` 时，应用通过 `ctx.resolve()` 直接或间接解析的电机须提供此属性。
 详见[编译期机器人模型](urdf.md)。
 
 ### `dji,motor`
