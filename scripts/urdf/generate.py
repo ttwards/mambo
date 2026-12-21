@@ -47,7 +47,7 @@ class GeneratorContext:
         self.cache = {}
         self.stack = []
 
-    def resolve(self, node):
+    def resolve(self, node, *, optional=False):
         key = node.path
         if key in self.cache:
             return self.cache[key]
@@ -59,6 +59,8 @@ class GeneratorContext:
                 raise ValueError("disabled device")
             plugin = provider(node)
             if not plugin:
+                if optional:
+                    return None
                 raise ValueError(f"no generator for {node.matching_compat}")
             model = plugin["generate"](self, node)
             self.cache[key] = model
@@ -94,6 +96,7 @@ class GeneratorContext:
             data = np.asarray(value, dtype=np.float32)
             if not data.size or not np.isfinite(data).all():
                 raise ValueError(f"{node.path}: invalid data for {field}")
+            lines.append(f"#define MAMBO_HAS_URDF_{node.dep_ordinal}_{field} 1")
             lines.append(f"#define {name} {initializer(data)}")
         return "\n".join(lines) + "\n"
 

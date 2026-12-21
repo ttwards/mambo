@@ -81,7 +81,8 @@ class Resolution(unittest.TestCase):
             generate, "provider", side_effect=lambda node: rules[node.path]
         ):
             text = self.ctx.render()
-        self.assertEqual(text.count("#define"), 1)
+        self.assertEqual(text.count("#define MAMBO_URDF_"), 1)
+        self.assertIn("#define MAMBO_HAS_URDF_3_value 1", text)
         self.assertIn("MAMBO_URDF_3_value 4.200000000e+01f", text)
 
     def test_field_validation(self):
@@ -136,7 +137,8 @@ class Chassis(unittest.TestCase):
         b = self.chassis("b", 5, [fr, fl])
         self.ctx.edt.nodes = [a, b]
         text = self.ctx.render()
-        self.assertEqual(text.count("#define MAMBO_URDF_"), 2)
+        self.assertEqual(text.count("#define MAMBO_URDF_"), 4)
+        self.assertIn("MAMBO_URDF_17_rolling_fk ", text)
         self.assertIn("MAMBO_URDF_17_fk ", text)
         self.assertIn("MAMBO_URDF_5_fk ", text)
         self.assertAlmostEqual(self.ctx.resolve(a)[2][0], -2.5)
@@ -197,6 +199,19 @@ class Chassis(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "degenerate"):
             self.ctx.resolve(chassis)
 
+    def test_unmodeled_devices_do_not_require_generators(self):
+        motor = node("mock", "test/motor.yaml")
+        wheel = node(
+            "wheel",
+            "steerwheel/ares,steerwheel.yaml",
+            steer_motor=motor,
+            wheel_motor=motor,
+        )
+        other = node("other", "test/wheel.yaml")
+        self.assertIsNone(self.ctx.resolve(self.chassis("base", 3, [wheel, other])))
+        with self.assertRaisesRegex(ValueError, "/other: no generator"):
+            self.ctx.resolve(other)
+
     def test_wrong_chain_duplicate_and_missing_provider(self):
         fl = self.wheel("fl")
         fl.props["wheel-motor"].val.props["urdf-joint"].val = "fr_drive"
@@ -206,5 +221,5 @@ class Chassis(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "repeated joint"):
             self.ctx.resolve(self.chassis("bad", 1, [fr, fr]))
         other = node("other", "steerwheel/ares,mecanum.yaml")
-        with self.assertRaisesRegex(ValueError, "/other: no generator"):
+        with self.assertRaisesRegex(ValueError, "missing URDF bindings for /other"):
             self.ctx.resolve(self.chassis("mixed", 2, [fr, other]))

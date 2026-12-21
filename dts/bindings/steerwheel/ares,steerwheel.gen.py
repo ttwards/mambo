@@ -8,6 +8,7 @@ from typing import NamedTuple
 class Wheel(NamedTuple):
     joints: tuple
     position: tuple
+    rolling_basis: tuple
 
     @property
     def jacobian(self):
@@ -16,8 +17,8 @@ class Wheel(NamedTuple):
 
 
 def generate(ctx, node):
-    steer = ctx.resolve(node.props["steer-motor"].val)
-    drive = ctx.resolve(node.props["wheel-motor"].val)
+    steer = ctx.resolve(node.props["steer-motor"].val, optional=True)
+    drive = ctx.resolve(node.props["wheel-motor"].val, optional=True)
     if steer is None and drive is None:
         return None
     if steer is None or drive is None:
@@ -43,7 +44,11 @@ def generate(ctx, node):
     position = tuple(frames.position(steer)[:2])
     if dist(position, frames.position(drive)[:2]) > 1e-7:
         raise ValueError("drive center off steering axis needs a dynamic model")
-    return Wheel(pair, position)
+    # axle cross +Z gives the rolling direction at zero steer. The second
+    # column rotates it by a positive quarter turn about the steering axis.
+    ax, ay, _ = frames.axis(drive)
+    z = frames.axis(steer)[2]
+    return Wheel(pair, position, ((ay, z * ax), (-ax, z * ay)))
 
 
 def emit(ctx, node, wheel):

@@ -11,7 +11,7 @@ def generate(ctx, node):
     for spec in node.props["wheels"].val:
         if not spec or not spec.controller:
             raise ValueError("empty wheel reference")
-        wheel = ctx.resolve(spec.controller)
+        wheel = ctx.resolve(spec.controller, optional=True)
         if wheel is None:
             unbound.append(spec.controller.path)
             continue
@@ -31,3 +31,10 @@ def generate(ctx, node):
 
 def emit(ctx, node, matrix):
     yield "fk", matrix
+    # Fold the constant joint bases into the pseudoinverse. The driver only
+    # needs pairs of signed speed * (cos(angle), sin(angle)) in wheels order.
+    blocks = [
+        matrix[:, 2 * i : 2 * i + 2] @ ctx.resolve(spec.controller).rolling_basis
+        for i, spec in enumerate(node.props["wheels"].val)
+    ]
+    yield "rolling_fk", np.hstack(blocks)
