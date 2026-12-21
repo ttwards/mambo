@@ -28,10 +28,9 @@ static void sensor_update(QEKF_INS_t *imu)
 static void sbus_control(void *arg1, void *arg2, void *arg3)
 {
 	while (1) {
-		/* Preserve the legacy wheel RPMs after changing the radius from 5.55 to 0.0555. */
-		chassis_set_speed(chassis, sbus_get_percent(sbus, 3) * 0.07f,
-				  sbus_get_percent(sbus, 1) * 0.07f);
-		chassis_set_gyro(chassis, -sbus_get_percent(sbus, 0) * 0.02f);
+		chassis_set_speed(chassis, sbus_get_percent(sbus, 3) * 2.0f,
+				  sbus_get_percent(sbus, 1) * 2.0f);
+		chassis_set_gyro(chassis, -sbus_get_percent(sbus, 0) * 3.5f);
 		k_msleep(20);
 	}
 }
