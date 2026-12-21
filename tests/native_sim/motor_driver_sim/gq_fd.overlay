@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	gq_fd: gq_fd {
+		compatible = "gq,motor";
+		status = "okay";
+		id = <7>;
+		can_channel = <&fake_can>;
+		controllers = <&test_mit &test_speed>;
+		enable-canfd;
+	};
+};
