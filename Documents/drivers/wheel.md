@@ -53,7 +53,11 @@
 
 `wheel_set_static()` 请求锁定方向。驱动可将其实现为零驱动速度下的主动转向，也可实现为电机特定的保持行为。
 
-`wheel_get_speed()` 返回当前测量或推导出的轮状态。
+`wheel_get_speed()` 读取电机反馈。电机离线或读取失败时返回 `NULL`。返回值由驱动持有，下一次读取会更新内容。
+
+- `speed` 保留正负号。`wheel-radius` 以米填写时单位为 m/s，麦轮保留原有的滚子投影。
+- 舵轮 `angle` 是实测舵角（度）。先按 `inverse-steer` 校正方向，再减 `angle-offset` 并归一到 [0, 360)。正转、反转、停车的零位相同。`inverse-wheel` 只校正反馈中的轮速符号。
+- 迁移旧调用方时，移除用 180° 补偿反转的逻辑。短路径翻转只影响目标指令。
 
 `wheel_get_target()` 返回驱动的当前指令目标。
 
@@ -142,14 +146,12 @@ Kconfig：
 - 当前状态
 - 当前目标
 - 计算出的轮子 RPM
-- `negative` 标志：用于指示是否反向驱动以减少转向行程
 
 ### 运行时行为
 
 `steerwheel_set_speed()`：
 
-- 从电机驱动读取当前转向角与轮速
-- 计算当前轮状态
+- 从电机驱动读取当前转向角
 - 当请求速度低于内部 epsilon 时立即停止驱动电机
 - 计算目标角以最小化转向行程
 - 当翻转 180 度可缩短转向路径时，可选地反向驱动轮子
@@ -235,7 +237,7 @@ Kconfig：
 
 两种轮子实现依赖以下公共电机 API：
 
-- `motor_get_speed()`
+- `motor_get()`
 - `motor_get_angle()`
 - `motor_set_speed()`
 - `motor_set_angle()`
@@ -256,4 +258,4 @@ Kconfig：
 
 该覆盖文件实例化三个 `ares,steerwheel` 设备，并通过 `wheels = <...>` phandle 连接到底盘节点。
 
-当前仓内 `tests/` 尚无轮子专用测试。
+`tests/native_sim/wheel_chassis` 覆盖舵轮零偏、正反转、停车、离线和麦轮投影。

@@ -77,6 +77,11 @@ static inline int z_impl_wheel_set_static(const struct device *dev, float angle)
 	return api->wheel_set_static(dev, angle);
 }
 
+/**
+ * Read measured, signed speed (m/s with wheel-radius in metres) and angle (degrees).
+ * Steering feedback is zero-corrected in [0, 360) independent of drive direction.
+ * Returns driver-owned storage, or NULL if feedback cannot be read.
+ */
 __syscall wheel_status_t *wheel_get_speed(const struct device *dev);
 static inline wheel_status_t *z_impl_wheel_get_speed(const struct device *dev)
 {

@@ -8,7 +8,6 @@
 		status = "okay";
 		k_p = "1.0";
 		k_i = "0.0";
-		k_d = "0.0";
 		out_max = "10.0";
 	};
 
@@ -43,6 +42,16 @@
 		wheel-motor = <&steer_drive_motor>;
 		wheel-radius = "0.1";
 		angle-offset = "0";
+	};
+
+	calibrated: calibrated {
+		compatible = "ares,steerwheel";
+		steer-motor = <&steer_motor>;
+		wheel-motor = <&steer_drive_motor>;
+		wheel-radius = "0.1";
+		angle-offset = "15";
+		inverse-steer;
+		inverse-wheel;
 	};
 
 	chassis_wheel0: chassis_wheel0 {

@@ -39,8 +39,6 @@ typedef struct {
 	wheel_status_t status;
 	wheel_status_t target;
 	float set_rpm;
-
-	bool negative;
 } steerwheel_data_t;
 
 static inline void steerwheel_set_speed(const struct device *dev, float speed, float angle)
@@ -48,15 +46,8 @@ static inline void steerwheel_set_speed(const struct device *dev, float speed, f
 	steerwheel_data_t *data = dev->data;
 	const steerwheel_cfg_t *cfg = dev->config;
 
-	float curr_speed = cfg->inverse_wheel ? -motor_get_speed(cfg->wheel_motor)
-					      : motor_get_speed(cfg->wheel_motor);
 	float curr_angle = cfg->inverse_steer ? -motor_get_angle(cfg->steer_motor)
 					      : motor_get_angle(cfg->steer_motor);
-
-	data->status.angle =
-		!data->negative ? fmodf(curr_angle - cfg->common.angle_offset, 360.0f)
-				: fmodf(curr_angle + 180.0f - cfg->common.angle_offset, 360.0f);
-	data->status.speed = RPM2RADPS(fabsf(curr_speed)) * cfg->common.wheel_radius;
 
 	if (cfg->inverse_wheel) {
 		angle = -angle;
@@ -87,20 +78,20 @@ static inline void steerwheel_set_speed(const struct device *dev, float speed, f
 			diff += 360.0f;
 		}
 
-		data->negative = false;
+		bool negative = false;
 		if (diff > 90.0f) {
 			diff -= 180.0f;
-			data->negative = true;
+			negative = true;
 		} else if (diff < -90.0f) {
 			diff += 180.0f;
-			data->negative = true;
+			negative = true;
 		}
 
 		data->target.angle += diff;
 
 		float base_rpm = RADPS_TO_RPM * speed / cfg->common.wheel_radius;
 		float sign = cfg->inverse_wheel ? -1.0f : 1.0f;
-		data->set_rpm = data->negative ? (-sign * base_rpm) : (sign * base_rpm);
+		data->set_rpm = negative ? (-sign * base_rpm) : (sign * base_rpm);
 
 	} else {
 
@@ -112,44 +103,36 @@ static inline void steerwheel_set_speed(const struct device *dev, float speed, f
 				data->target.angle = target_angle;
 				data->set_rpm = (cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = false;
 			} else if (delta_angle < 180) {
 				data->target.angle = target_angle - 180.0f;
 				data->set_rpm = -(cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = true;
 			} else if (delta_angle < 270) {
 				data->target.angle = target_angle - 180.0f;
 				data->set_rpm = -(cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = true;
 			} else {
 				data->target.angle = target_angle;
 				data->set_rpm = (cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = false;
 			}
 		} else if (delta_angle < 0) {
 			if (delta_angle > -90) {
 				data->target.angle = target_angle;
 				data->set_rpm = (cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = false;
 			} else if (delta_angle > -180) {
 				data->target.angle = target_angle - 180.0f;
 				data->set_rpm = -(cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = true;
 			} else if (delta_angle > -270) {
 				data->target.angle = target_angle - 180.0f;
 				data->set_rpm = -(cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = true;
 			} else {
 				data->target.angle = target_angle;
 				data->set_rpm = (cfg->inverse_wheel ? -1 : 1) * RADPS_TO_RPM *
 						speed / cfg->common.wheel_radius;
-				data->negative = false;
 			}
 		}
 	}
@@ -166,15 +149,8 @@ static inline int steerwheel_set_static(const struct device *dev, float angle)
 	data->set_rpm = 0;
 	data->target.speed = 0;
 
-	float curr_speed = cfg->inverse_wheel ? -motor_get_speed(cfg->wheel_motor)
-					      : motor_get_speed(cfg->wheel_motor);
 	float curr_angle = cfg->inverse_steer ? -motor_get_angle(cfg->steer_motor)
 					      : motor_get_angle(cfg->steer_motor);
-
-	float status_angle = !data->negative ? (curr_angle - cfg->common.angle_offset)
-					     : (curr_angle + 180.0f - cfg->common.angle_offset);
-	data->status.angle = fmodf(fmodf(status_angle, 360.0f) + 360.0f, 360.0f);
-	data->status.speed = RPM2RADPS(fabsf(curr_speed)) * cfg->common.wheel_radius;
 
 	if (cfg->inverse_wheel) {
 		angle = -angle;
@@ -194,13 +170,10 @@ static inline int steerwheel_set_static(const struct device *dev, float angle)
 			diff += 360.0f;
 		}
 
-		data->negative = false;
 		if (diff > 90.0f) {
 			diff -= 180.0f;
-			data->negative = true;
 		} else if (diff < -90.0f) {
 			diff += 180.0f;
-			data->negative = true;
 		}
 		data->target.angle += diff;
 
@@ -209,23 +182,17 @@ static inline int steerwheel_set_static(const struct device *dev, float angle)
 		float target_angle = fmodf(angle + cfg->common.angle_offset, 360.0f);
 		float delta_angle = curr_angle - target_angle;
 
-		data->negative = false;
-
 		if (delta_angle >= 0) {
 			if (delta_angle >= 90 && delta_angle < 270) {
 				data->target.angle = target_angle - 180.0f;
-				data->negative = true;
 			} else {
 				data->target.angle = target_angle;
-				data->negative = false;
 			}
 		} else {
 			if (delta_angle <= -90 && delta_angle > -270) {
 				data->target.angle = target_angle - 180.0f;
-				data->negative = true;
 			} else {
 				data->target.angle = target_angle;
-				data->negative = false;
 			}
 		}
 	}
@@ -239,14 +206,20 @@ static inline wheel_status_t *steerwheel_get_speed(const struct device *dev)
 	steerwheel_data_t *data = dev->data;
 	const steerwheel_cfg_t *cfg = dev->config;
 
-	float curr_speed = cfg->inverse_wheel ? -motor_get_speed(cfg->wheel_motor)
-					      : motor_get_speed(cfg->wheel_motor);
-	float curr_angle = cfg->inverse_steer ? -motor_get_angle(cfg->steer_motor)
-					      : motor_get_angle(cfg->steer_motor);
-	data->status.angle =
-		curr_speed > 0 ? curr_angle
-			       : fmodf(curr_angle + 180.0f - cfg->common.angle_offset, 360.0f);
-	data->status.speed = RPM2RADPS(fabsf(curr_speed)) * cfg->common.wheel_radius;
+	motor_status_t drive, steer;
+
+	if (motor_get(cfg->wheel_motor, &drive) || motor_get(cfg->steer_motor, &steer) ||
+	    !drive.online || !steer.online) {
+		return NULL;
+	}
+
+	float rpm = cfg->inverse_wheel ? -drive.rpm : drive.rpm;
+	float angle = cfg->inverse_steer ? -steer.angle : steer.angle;
+
+	/* A short-path command may reverse the drive. Never fold that into feedback. */
+	angle = fmodf(angle - cfg->common.angle_offset, 360.0f);
+	data->status.angle = angle < 0.0f ? angle + 360.0f : angle;
+	data->status.speed = RPM2RADPS(rpm) * cfg->common.wheel_radius;
 
 	return &data->status;
 }
@@ -281,7 +254,6 @@ struct wheel_driver_api steerwheel_driver_api = {
 	static steerwheel_data_t steerwheel_data_##inst = {                                        \
 		.status = {.speed = 0.0f, .angle = 0.0f, .restricted = true},                      \
 		.target = {.speed = 0.0f, .angle = 0.0f, .restricted = true},                      \
-		.negative = false,                                                                 \
 		.set_rpm = 0.0f,                                                                   \
 	};                                                                                         \
 	static const steerwheel_cfg_t steerwheel_cfg_##inst = {                                    \
