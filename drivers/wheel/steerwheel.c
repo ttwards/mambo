@@ -28,8 +28,8 @@ extern "C" {
 typedef struct {
 	wheel_cfg_t common;
 
-	bool inverse_steer;
-	bool inverse_wheel;
+	float steer_sign;
+	float wheel_sign;
 	bool multi_turn;
 	const struct device *steer_motor;
 	const struct device *wheel_motor;
@@ -46,14 +46,12 @@ typedef struct {
 static bool steerwheel_select_target(const steerwheel_cfg_t *cfg, wheel_status_t *target,
 				     float angle)
 {
-	if (cfg->inverse_wheel) {
-		angle = -angle;
-	}
 	float desired = fmodf(angle + cfg->common.angle_offset, 360.0f);
 
 	if (!cfg->multi_turn) {
-		float current = motor_get_angle(cfg->steer_motor);
-		float delta = fabsf((cfg->inverse_steer ? -current : current) - desired);
+		float current = cfg->steer_sign * motor_get_angle(cfg->steer_motor);
+		/* A reversed encoder and the target can straddle a full turn. */
+		float delta = fabsf(fmodf(current - desired, 360.0f));
 		bool reverse = delta >= 90.0f && delta < 270.0f;
 
 		target->angle = reverse ? desired - 180.0f : desired;
@@ -89,12 +87,12 @@ static inline void steerwheel_set_speed(const struct device *dev, float speed, f
 		return;
 	}
 
-	data->target.speed = cfg->inverse_steer ? -speed : speed;
+	data->target.speed = speed;
 	bool reverse = steerwheel_select_target(cfg, &data->target, angle);
-	float rpm = RADPS_TO_RPM * data->target.speed / cfg->common.wheel_radius;
+	float rpm = RADPS_TO_RPM * speed / cfg->common.wheel_radius;
 
-	motor_set_angle(cfg->steer_motor, data->target.angle);
-	motor_set_speed(cfg->wheel_motor, reverse != cfg->inverse_wheel ? -rpm : rpm);
+	motor_set_angle(cfg->steer_motor, cfg->steer_sign * data->target.angle);
+	motor_set_speed(cfg->wheel_motor, cfg->wheel_sign * (reverse ? -rpm : rpm));
 }
 
 static inline int steerwheel_set_static(const struct device *dev, float angle)
@@ -105,7 +103,7 @@ static inline int steerwheel_set_static(const struct device *dev, float angle)
 	data->target.speed = 0.0f;
 	steerwheel_select_target(cfg, &data->target, angle);
 	motor_control(cfg->wheel_motor, SET_ZERO);
-	motor_set_angle(cfg->steer_motor, data->target.angle);
+	motor_set_angle(cfg->steer_motor, cfg->steer_sign * data->target.angle);
 	return motor_set_angle(cfg->wheel_motor, 0);
 }
 
@@ -121,8 +119,8 @@ static inline wheel_status_t *steerwheel_get_speed(const struct device *dev)
 		return NULL;
 	}
 
-	float rpm = cfg->inverse_wheel ? -drive.rpm : drive.rpm;
-	float angle = cfg->inverse_steer ? -steer.angle : steer.angle;
+	float rpm = cfg->wheel_sign * drive.rpm;
+	float angle = cfg->steer_sign * steer.angle;
 
 	/* A short-path command may reverse the drive. Never fold that into feedback. */
 	angle = fmodf(angle - cfg->common.angle_offset, 360.0f);
@@ -167,8 +165,8 @@ struct wheel_driver_api steerwheel_driver_api = {
 		.common = DT_WHEEL_CONFIG_GET(inst),                                               \
 		.steer_motor = DEVICE_DT_GET(DT_PROP(DT_DRV_INST(inst), steer_motor)),             \
 		.wheel_motor = DEVICE_DT_GET(DT_PROP(DT_DRV_INST(inst), wheel_motor)),             \
-		.inverse_steer = DT_PROP(DT_DRV_INST(inst), inverse_steer),                        \
-		.inverse_wheel = DT_PROP(DT_DRV_INST(inst), inverse_wheel),                        \
+		.steer_sign = DT_INST_PROP(inst, inverse_steer) ? -1.0f : 1.0f,                    \
+		.wheel_sign = DT_INST_PROP(inst, inverse_wheel) ? -1.0f : 1.0f,                    \
 		.multi_turn = DT_PROP(DT_DRV_INST(inst), multi_turn),                              \
 	};                                                                                         \
 	STEERWHEEL_DEVICE_DT_DEFINE(DT_DRV_INST(inst), NULL, NULL, &steerwheel_data_##inst,        \

@@ -20,11 +20,14 @@ properties:
     type: string
     required: true
   angle-offset:
+    description: Steering zero in degrees after correcting the steering direction.
     type: string
     required: true
   inverse-steer:
+    description: Reverse steering motor angles in commands and feedback.
     type: boolean
   inverse-wheel:
+    description: Reverse drive motor RPM in commands and feedback.
     type: boolean
   multi_turn:
     type: boolean
