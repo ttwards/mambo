@@ -938,6 +938,14 @@ export class MamboFsProvider implements vscode.FileSystemProvider {
     return this.dirs.has(normalizeMamboPath(rawPath));
   }
 
+  listAllPaths(): string[] {
+    const out: string[] = [];
+    for (const [p, rec] of this.files.entries()) {
+      if (!rec.deleted) out.push(p);
+    }
+    return out;
+  }
+
   getAllTextFiles(): Map<string, string> {
     const out = new Map<string, string>();
     for (const [p, rec] of this.files.entries()) {

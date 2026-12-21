@@ -58,6 +58,21 @@ const SEED_ALLOWED_EXTS = new Set([
 
 const SEED_ALLOWED_NAMES = new Set(['CMakeLists.txt', 'Kconfig', 'Makefile', 'prj.conf']);
 
+const BOARD_SVD_SOURCES = [
+  {
+    board: 'robomaster_board_c',
+    sourceRelPath: 'boards/dji/robomaster_board_c/support/stm32f407.svd',
+  },
+  {
+    board: 'robomaster_board_a',
+    sourceRelPath: 'boards/dji/robomaster_board_a/support/STM32F427.svd',
+  },
+  {
+    board: 'dm_mc02',
+    sourceRelPath: 'boards/damiao/dm_mc02/support/STM32H723.svd',
+  },
+];
+
 const MAMBO_HW_BRIDGE_JS = `// SPDX-License-Identifier: Apache-2.0
 (function () {
   "use strict";
@@ -447,6 +462,9 @@ function buildWorkspaceSeed(repoRoot, outFile) {
       } else if (ent.isFile()) {
         const full = path.join(dir, ent.name);
         const ext = path.extname(ent.name);
+        // Never bundle raw CMSIS-SVD files into workspace-seed.json.gz; they are
+        // packaged separately as per-board gzipped assets under svd/<board>.svd.gz.
+        if (ext.toLowerCase() === '.svd') continue;
         if (!SEED_ALLOWED_NAMES.has(ent.name) && !SEED_ALLOWED_EXTS.has(ext)) continue;
         const stat = fs.statSync(full);
         if (stat.size > MAX_SEED_SINGLE_FILE_BYTES) continue;
@@ -649,6 +667,71 @@ ${bootstrap}
 `;
 }
 
+function ensureCspAllowsLocalGdbAndSvd(html) {
+  return html.replace(/<meta\b[^>]*>/gi, (metaTag) => {
+    if (!/\bhttp-equiv\s*=\s*(?:"Content-Security-Policy"|'Content-Security-Policy')/i.test(metaTag)) {
+      return metaTag;
+    }
+    return metaTag.replace(
+      /(\bcontent\s*=\s*)(?:"([^"]*)"|'([^']*)')/i,
+      (_attrMatch, prefix, doubleQuoted, singleQuoted) => {
+        const quote = doubleQuoted !== undefined ? '"' : "'";
+        const rawPolicy = doubleQuoted !== undefined ? doubleQuoted : singleQuoted;
+        const directives = [];
+        const byName = new Map();
+
+        for (const chunk of rawPolicy.split(';')) {
+          const trimmed = chunk.trim();
+          if (!trimmed) continue;
+          const tokens = trimmed.split(/\s+/);
+          const name = tokens[0].toLowerCase();
+          const values = tokens.slice(1);
+          if (!byName.has(name)) {
+            const entry = { name, values };
+            byName.set(name, entry);
+            directives.push(entry);
+          } else {
+            const existing = byName.get(name);
+            for (const v of values) {
+              if (!existing.values.includes(v)) existing.values.push(v);
+            }
+          }
+        }
+
+        const ensureTokens = (name, requiredTokens) => {
+          let entry = byName.get(name);
+          if (!entry) {
+            entry = { name, values: [] };
+            byName.set(name, entry);
+            directives.push(entry);
+          }
+          // Remove 'none' if we are explicitly granting sources for this directive.
+          entry.values = entry.values.filter((t) => t.toLowerCase() !== "'none'");
+          for (const token of requiredTokens) {
+            if (!entry.values.includes(token)) {
+              entry.values.push(token);
+            }
+          }
+        };
+
+        const defaultSrc = byName.get('default-src');
+        const defaultIsNone = defaultSrc && defaultSrc.values.some((t) => t.toLowerCase() === "'none'");
+        if (byName.has('script-src') || defaultIsNone) {
+          ensureTokens('script-src', ["'self'", "'wasm-unsafe-eval'", 'blob:']);
+        }
+        ensureTokens('worker-src', ["'self'", 'blob:']);
+        ensureTokens('connect-src', ["'self'", 'blob:', 'data:']);
+
+        const rebuilt =
+          directives
+            .map((d) => (d.values.length > 0 ? `${d.name} ${d.values.join(' ')}` : d.name))
+            .join('; ') + ';';
+        return `${prefix}${quote}${rebuilt}${quote}`;
+      },
+    );
+  });
+}
+
 function renderIndexHtml(html, extMeta) {
   let rendered = html.replaceAll('{{WORKBENCH_WEB_BASE_URL}}', '.');
 
@@ -680,7 +763,7 @@ function renderIndexHtml(html, extMeta) {
     rendered = `${bootstrap}\n${rendered}`;
   }
 
-  return rendered;
+  return ensureCspAllowsLocalGdbAndSvd(rendered);
 }
 
 function findWorkbenchHtml(vscodeWebDir) {
@@ -706,6 +789,149 @@ function copyAssetsTree(assetsDir, outAssetsDir) {
   }
 }
 
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function copyGdbToolchainAssets(toolchainDir, outDir, outAssetsDir) {
+  const result = {
+    available: false,
+    gdbWasm: null,
+    gdbJs: null,
+    gdbLicenses: null,
+    gdbManifest: null,
+  };
+  if (!toolchainDir || !fs.existsSync(toolchainDir)) return result;
+
+  const srcGdbWasm = path.join(toolchainDir, 'gdb.wasm.gz');
+  const srcGdbJs = path.join(toolchainDir, 'gdb.js');
+  if (!fs.existsSync(srcGdbWasm) || !fs.existsSync(srcGdbJs)) {
+    // Ensure partial GDB files are never left exposed in assets/toolchain/.
+    for (const stale of ['gdb.wasm.gz', 'gdb.js', 'gdb-licenses.tar.gz', 'gdb-manifest.json']) {
+      fs.rmSync(path.join(outAssetsDir, 'toolchain', stale), { force: true });
+    }
+    return result;
+  }
+
+  const rootToolchainDir = path.join(outDir, 'toolchain');
+  const assetsToolchainDir = path.join(outAssetsDir, 'toolchain');
+  fs.mkdirSync(rootToolchainDir, { recursive: true });
+  fs.mkdirSync(assetsToolchainDir, { recursive: true });
+
+  const mirrorFile = (name) => {
+    const src = path.join(toolchainDir, name);
+    if (!fs.existsSync(src)) return false;
+    fs.copyFileSync(src, path.join(rootToolchainDir, name));
+    fs.copyFileSync(src, path.join(assetsToolchainDir, name));
+    return true;
+  };
+
+  mirrorFile('gdb.wasm.gz');
+  mirrorFile('gdb.js');
+  result.available = true;
+  result.gdbWasm = 'toolchain/gdb.wasm.gz';
+  result.gdbJs = 'toolchain/gdb.js';
+  if (mirrorFile('gdb-licenses.tar.gz')) {
+    result.gdbLicenses = 'toolchain/gdb-licenses.tar.gz';
+  }
+  if (mirrorFile('gdb-manifest.json')) {
+    result.gdbManifest = 'toolchain/gdb-manifest.json';
+  }
+  return result;
+}
+
+function packageCompressedSvds(repoRoot, outDir, outAssetsDir) {
+  const rootSvdDir = path.join(outDir, 'svd');
+  const assetsSvdDir = path.join(outAssetsDir, 'svd');
+  const svdPaths = {};
+  const svdMeta = {};
+
+  for (const entry of BOARD_SVD_SOURCES) {
+    const srcPath = path.join(repoRoot, entry.sourceRelPath);
+    if (!fs.existsSync(srcPath)) {
+      console.warn(`[build_gh_pages] WARNING: Missing SVD source for ${entry.board}: ${srcPath}`);
+      continue;
+    }
+    const raw = fs.readFileSync(srcPath);
+    const gz = zlib.gzipSync(raw, { level: 9, mtime: 0 });
+    if (gz.length >= MAX_STATIC_FILE_BYTES) {
+      throw new Error(
+        `Compressed SVD for ${entry.board} exceeds 25 MB limit (${(gz.length / 1024 / 1024).toFixed(2)} MB)`,
+      );
+    }
+
+    fs.mkdirSync(rootSvdDir, { recursive: true });
+    fs.mkdirSync(assetsSvdDir, { recursive: true });
+    const filename = `${entry.board}.svd.gz`;
+    fs.writeFileSync(path.join(rootSvdDir, filename), gz);
+    fs.writeFileSync(path.join(assetsSvdDir, filename), gz);
+
+    const relPath = `svd/${filename}`;
+    svdPaths[entry.board] = relPath;
+    svdMeta[entry.board] = {
+      path: relPath,
+      source: entry.sourceRelPath,
+      rawSize: raw.length,
+      size: gz.length,
+      sha256: sha256Buffer(gz),
+    };
+  }
+
+  return { svdPaths, svdMeta };
+}
+
+function writeAssetsManifest(outDir, outAssetsDir, meta) {
+  const hasLlvmWasm = fs.existsSync(path.join(outAssetsDir, 'toolchain', 'llvm-arm.wasm.gz'));
+  const hasClangRes = fs.existsSync(path.join(outAssetsDir, 'toolchain', 'clang-res-bundle.json.gz'));
+
+  const rootManifest = {
+    schemaVersion: 1,
+    commit: meta.seedMeta.commit,
+    workspaceSeed: 'assets/workspace-seed.json.gz',
+    gdbWasm: meta.gdbMeta.gdbWasm,
+    gdbJs: meta.gdbMeta.gdbJs,
+    gdbLicenses: meta.gdbMeta.gdbLicenses,
+    gdbManifest: meta.gdbMeta.gdbManifest,
+    toolchain: {
+      llvmWasm: hasLlvmWasm ? 'assets/toolchain/llvm-arm.wasm.gz' : null,
+      clangResBundle: hasClangRes ? 'assets/toolchain/clang-res-bundle.json.gz' : null,
+      gdbWasm: meta.gdbMeta.gdbWasm,
+      gdbJs: meta.gdbMeta.gdbJs,
+      gdbLicenses: meta.gdbMeta.gdbLicenses,
+      gdbManifest: meta.gdbMeta.gdbManifest,
+    },
+    svd: meta.svdResult.svdPaths,
+    svdMeta: meta.svdResult.svdMeta,
+  };
+
+  const assetsManifest = {
+    schemaVersion: 1,
+    commit: meta.seedMeta.commit,
+    workspaceSeed: 'workspace-seed.json.gz',
+    gdbWasm: meta.gdbMeta.gdbWasm,
+    gdbJs: meta.gdbMeta.gdbJs,
+    gdbLicenses: meta.gdbMeta.gdbLicenses,
+    gdbManifest: meta.gdbMeta.gdbManifest,
+    toolchain: {
+      llvmWasm: hasLlvmWasm ? 'toolchain/llvm-arm.wasm.gz' : null,
+      clangResBundle: hasClangRes ? 'toolchain/clang-res-bundle.json.gz' : null,
+      gdbWasm: meta.gdbMeta.gdbWasm,
+      gdbJs: meta.gdbMeta.gdbJs,
+      gdbLicenses: meta.gdbMeta.gdbLicenses,
+      gdbManifest: meta.gdbMeta.gdbManifest,
+    },
+    svd: meta.svdResult.svdPaths,
+    svdMeta: meta.svdResult.svdMeta,
+  };
+
+  fs.writeFileSync(path.join(outDir, 'assets-manifest.json'), JSON.stringify(rootManifest, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(
+    path.join(outAssetsDir, 'assets-manifest.json'),
+    JSON.stringify(assetsManifest, null, 2) + '\n',
+    'utf8',
+  );
+}
+
 function verifyStaticLimits(outDir) {
   const MAX_PAGES_FILE_BYTES = 100 * 1024 * 1024;
   const oversized = [];
@@ -716,7 +942,10 @@ function verifyStaticLimits(outDir) {
       else if (ent.isFile()) {
         const stat = fs.statSync(full);
         const rel = path.relative(outDir, full).split(path.sep).join('/');
-        const limit = rel.startsWith('assets/') ? MAX_STATIC_FILE_BYTES : MAX_PAGES_FILE_BYTES;
+        const limit =
+          rel.startsWith('assets/') || rel.startsWith('toolchain/') || rel.startsWith('svd/')
+            ? MAX_STATIC_FILE_BYTES
+            : MAX_PAGES_FILE_BYTES;
         if (stat.size >= limit) {
           oversized.push({ file: rel, size: stat.size, limit });
         }
@@ -745,6 +974,9 @@ function main() {
   const mamboExtDir = path.resolve(args['mambo-ext-dir']);
   const plotterExtDir = path.resolve(args['plotter-ext-dir']);
   const assetsDir = path.resolve(args['assets-dir']);
+  const toolchainDir = args['toolchain-dir']
+    ? path.resolve(args['toolchain-dir'])
+    : path.join(assetsDir, 'toolchain');
   const repoRoot = path.resolve(args['repo-root']);
   const outDir = path.resolve(args['out-dir']);
 
@@ -798,6 +1030,7 @@ function main() {
 
   // 5. Patch webview pre/index.html to permit strict same-origin hosting (GitHub Pages / localhost),
   //    grant WebUSB/WebSerial/WebHID permissions to embedded webview iframes,
+  //    ensure CSP permits same-origin toolchain/gdb.js, toolchain/gdb.wasm.gz, svd/*.svd.gz, and WebAssembly,
   //    AND recompute the CSP <meta> script-src 'sha256-...' hash dynamically so any vscode-web version works.
   const webviewPrePath = path.join(outDir, 'out', 'vs', 'workbench', 'contrib', 'webview', 'browser', 'pre', 'index.html');
   if (fs.existsSync(webviewPrePath)) {
@@ -826,7 +1059,29 @@ function main() {
           `$1'sha256-${newHash}'`,
         );
       }
+    }
+    patched = ensureCspAllowsLocalGdbAndSvd(patched);
+    if (patched !== preHtml) {
       fs.writeFileSync(webviewPrePath, patched, 'utf8');
+    }
+  }
+
+  // 5a. Ensure webWorkerExtensionHostIframe.html CSP (if present) allows same-origin Wasm/Worker/SVD loading
+  const workerHostIframePath = path.join(
+    outDir,
+    'out',
+    'vs',
+    'workbench',
+    'services',
+    'extensions',
+    'worker',
+    'webWorkerExtensionHostIframe.html',
+  );
+  if (fs.existsSync(workerHostIframePath)) {
+    const workerHtml = fs.readFileSync(workerHostIframePath, 'utf8');
+    const patchedWorkerHtml = ensureCspAllowsLocalGdbAndSvd(workerHtml);
+    if (patchedWorkerHtml !== workerHtml) {
+      fs.writeFileSync(workerHostIframePath, patchedWorkerHtml, 'utf8');
     }
   }
 
@@ -844,17 +1099,24 @@ function main() {
     }
   }
 
-  // 6. Generate workspace seed archive and copy toolchain/sdk/pyodide assets
+  // 6. Generate workspace seed archive, copy toolchain/sdk/pyodide assets,
+  //    mirror optional GDB Wasm assets, package per-board gzipped SVDs, and emit assets-manifest.json
   const outAssetsDir = path.join(outDir, 'assets');
   fs.mkdirSync(outAssetsDir, { recursive: true });
   const seedMeta = buildWorkspaceSeed(repoRoot, path.join(outAssetsDir, 'workspace-seed.json.gz'));
   copyAssetsTree(assetsDir, outAssetsDir);
+  const gdbMeta = copyGdbToolchainAssets(toolchainDir, outDir, outAssetsDir);
+  const svdResult = packageCompressedSvds(repoRoot, outDir, outAssetsDir);
+  writeAssetsManifest(outDir, outAssetsDir, { seedMeta, gdbMeta, svdResult });
 
-  // 6. Enforce <25 MB single-file limit across entire static output
+  // 7. Enforce <25 MB single-file limit across static assets and <100 MB across entire bundle
   verifyStaticLimits(outDir);
 
+  const svdSummary = Object.entries(svdResult.svdMeta)
+    .map(([board, info]) => `${board}=${(info.size / 1024).toFixed(1)}KB`)
+    .join(', ');
   console.log(
-    `[build_gh_pages] Assembled ${outDir}: extensions=[${plotterId}, ${mamboId}], seed=${seedMeta.fileCount} files (${(seedMeta.size / 1024).toFixed(1)} KB, commit=${seedMeta.commit.slice(0, 12)})`,
+    `[build_gh_pages] Assembled ${outDir}: extensions=[${plotterId}, ${mamboId}], seed=${seedMeta.fileCount} files (${(seedMeta.size / 1024).toFixed(1)} KB, commit=${seedMeta.commit.slice(0, 12)}), gdb=${gdbMeta.available ? 'bundled' : 'skipped'}, svd=[${svdSummary}]`,
   );
 }
 

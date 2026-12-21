@@ -2236,6 +2236,7 @@ except BaseException:
       let board = defaults.board;
       let app = defaults.app;
       let pristine = false;
+      let debug = false;
       let verbose = false;
       let dryRun = false;
       let extraOverlay = '';
@@ -2247,6 +2248,8 @@ except BaseException:
           board = args[++i] as SupportedBoardId;
         } else if (a === '-p' || a === '--pristine') {
           pristine = true;
+        } else if (a === '--debug' || a === '-g') {
+          debug = true;
         } else if (a === '-v' || a === '--verbose') {
           verbose = true;
         } else if (a === '--dry-run' || a === '-n') {
@@ -2279,6 +2282,7 @@ except BaseException:
           app,
           board,
           pristine,
+          debug,
           verbose,
           dryRun,
           extraOverlay,
@@ -2384,6 +2388,15 @@ except BaseException:
         stdout: '',
         stderr: `[west flash] ${res.message}${tips}\n`,
         exitCode: 1,
+      };
+    }
+
+    if (sub === 'debug') {
+      await vscode.commands.executeCommand('mambo.debug');
+      return {
+        stdout: `[west debug] 已触发 Web GDB 硬件调试会话 (board=${defaults.board}, runner=${defaults.runner})。\n`,
+        stderr: '',
+        exitCode: 0,
       };
     }
 

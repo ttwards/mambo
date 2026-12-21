@@ -8,11 +8,14 @@
 import * as vscode from 'vscode';
 import {
   BOARD_SPECS,
+  CortexMRspServer,
   MamboCompilerPipeline,
   ObjectCache,
   PyodideConfigScheduler,
   WebUsbStLinkDriver,
   WebHidCmsisDapDriver,
+  createCmsisDapDebugTransport,
+  createStLinkDebugTransport,
   createWasiLlvmApplication,
   decodeMsdkContainer,
   fetchGzipAndValidate,
@@ -20,15 +23,19 @@ import {
   fetchGzipWasmModule,
   fileTreeToFlatMap,
   flatMapToFileTree,
+  hasWasmJspi,
+  loadGdbWasmAssets,
   parseCMakeLists,
   parseCompilerDiagnostics,
   parseDotConfig,
   requestCmsisDapHidDevice,
   requestStLinkUsbDevice,
+  startArmGdbSession,
   textDecoder,
   textEncoder,
   validateFirmwareImage,
   type DownloadProgressCallback,
+  type GdbWasmAssets,
   type PipelineBoardManifest,
   type PipelineToolchainRunner,
   type ToolchainExecResult,
@@ -729,6 +736,7 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
           sdkOverrides,
           verbose: options.verbose,
           pristine: options.pristine,
+          debug: options.debug,
           dryRun: options.dryRun,
           extraOverlay,
           extraConf,
@@ -1168,5 +1176,328 @@ export class DefaultMamboCoreAdapter implements MamboCoreAdapter {
       await driver.exitDebugMode().catch(() => {});
       await driver.close();
     }
+  }
+
+  private gdbAssetsPromise?: Promise<GdbWasmAssets>;
+  private readonly svdCache = new Map<SupportedBoardId, Promise<string | null>>();
+  private readonly externalSourceCache = new Map<string, { content: string; origin?: string; mimeType?: string } | null>();
+
+  hasGdbJspi(): boolean {
+    return hasWasmJspi();
+  }
+
+  private detectPinnedZephyrRevision(metaZephyrCommit?: string | null): string {
+    const cleanCommit = metaZephyrCommit?.trim();
+    if (cleanCommit && /^[0-9a-f]{7,40}$/i.test(cleanCommit)) {
+      return cleanCommit;
+    }
+    try {
+      if (this.fs.hasFile('west.yml')) {
+        const westText = this.fs.readTextFile('west.yml');
+        const m = westText.match(/name:\s*zephyr[\s\S]{0,240}?revision:\s*([0-9a-fA-F]{7,40}|v[\w.-]+)/);
+        if (m?.[1]) return m[1].trim();
+      }
+    } catch {
+      // 忽略 west.yml 读取异常
+    }
+    return '6085aadeb337f27ee7411fa2ecbe8cf49164e360';
+  }
+
+  async resolveExternalSource(
+    board: SupportedBoardId,
+    rawPath: string
+  ): Promise<{ content: string; origin?: string; mimeType?: string } | null> {
+    const normalized = rawPath
+      .replace(/\\/g, '/')
+      .replace(/^mambo-fs:\/\/[^/]*/i, '')
+      .replace(/^mambo-fs:/i, '')
+      .replace(/^\/+__w\/[^/]+\/[^/]+\//, '')
+      .replace(/^\/+home\/runner\/work\/[^/]+\/[^/]+\//, '')
+      .replace(/^\/+workspace\//, '')
+      .replace(/^\/+/, '');
+    if (!normalized) return null;
+
+    const cacheKey = `${board}:${normalized}`;
+    if (this.externalSourceCache.has(cacheKey)) {
+      return this.externalSourceCache.get(cacheKey) ?? null;
+    }
+
+    // 1. 若剥离 mambo/ 前缀后就在工作区本地，直接返回
+    const mamboRel = normalized.replace(/^mambo\//i, '');
+    if (this.fs.hasFile(mamboRel)) {
+      const hit = { content: this.fs.readTextFile(mamboRel), origin: 'Mambo Workspace', mimeType: 'text/x-csrc' };
+      this.externalSourceCache.set(cacheKey, hit);
+      return hit;
+    }
+
+    // 2. 查已缓存的 Board SDK 源码包（零网络开销）
+    let zephyrCommit: string | null = null;
+    const sdkPromise = this.sdkCache.get(board);
+    if (sdkPromise) {
+      try {
+        const bundle = await sdkPromise;
+        zephyrCommit = bundle.meta.zephyrCommit ?? null;
+        const candidates = [
+          normalized,
+          `/${normalized}`,
+          normalized.replace(/^zephyr\//, ''),
+          normalized.replace(/^build\//, ''),
+        ];
+        for (const c of candidates) {
+          const entry = bundle.sdkFiles[c];
+          if (typeof entry === 'string') {
+            const hit = { content: entry, origin: `Mambo Board SDK (${board})`, mimeType: 'text/x-csrc' };
+            this.externalSourceCache.set(cacheKey, hit);
+            return hit;
+          }
+          if (entry instanceof Uint8Array && entry.byteLength > 0 && entry.byteLength < 512 * 1024) {
+            const hit = {
+              content: textDecoder.decode(entry),
+              origin: `Mambo Board SDK (${board})`,
+              mimeType: 'text/x-csrc',
+            };
+            this.externalSourceCache.set(cacheKey, hit);
+            return hit;
+          }
+        }
+      } catch {
+        // 忽略 SDK 缓存读取异常，继续尝试精确 commit 远程只读拉取
+      }
+    }
+
+    // 3. 对 Zephyr 内核/驱动路径，严格按精确锁定 commit 从 GitHub raw 单文件只读拉取（杜绝行号漂移）
+    const zephyrMatch = normalized.match(/(?:^|\/)zephyr\/(.+)$/);
+    if (zephyrMatch?.[1] && typeof fetch === 'function') {
+      const subPath = zephyrMatch[1];
+      const rev = this.detectPinnedZephyrRevision(zephyrCommit);
+      const rawUrl = `https://raw.githubusercontent.com/zephyrproject-rtos/zephyr/${encodeURIComponent(rev)}/${subPath}`;
+      try {
+        const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+        const timer = controller ? setTimeout(() => controller.abort(), 6000) : undefined;
+        try {
+          const resp = await fetch(rawUrl, { signal: controller?.signal });
+          if (resp.ok) {
+            const content = await resp.text();
+            if (content.length > 0 && !/^\s*<!doctype html/i.test(content)) {
+              const hit = {
+                content,
+                origin: `Zephyr RTOS @ ${rev.slice(0, 10)} (只读)`,
+                mimeType: subPath.endsWith('.h') ? 'text/x-chdr' : 'text/x-csrc',
+              };
+              this.externalSourceCache.set(cacheKey, hit);
+              return hit;
+            }
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch {
+        // 离线或网络受限时回退到只读说明，不缓存失败结果以便恢复联网后重试
+        return null;
+      }
+    }
+
+    this.externalSourceCache.set(cacheKey, null);
+    return null;
+  }
+
+  async loadSvdText(board: SupportedBoardId): Promise<string | null> {
+    let cached = this.svdCache.get(board);
+    if (!cached) {
+      cached = (async () => {
+        // 1. 优先自动扫描工作区 boards/**/<board>/**/*.svd，支持用户自定义新板卡零配置自动适配
+        try {
+          const allFiles = this.fs.listAllPaths();
+          const boardNeedle = `/${board.toLowerCase()}/`;
+          const autoMatch = allFiles.find((p) => {
+            const lower = `/${p.toLowerCase()}`;
+            return lower.endsWith('.svd') && lower.includes(boardNeedle);
+          });
+          if (autoMatch && this.fs.hasFile(autoMatch)) {
+            const localSvd = this.fs.readTextFile(autoMatch);
+            if (localSvd.length > 100) return localSvd;
+          }
+        } catch {
+          // 回落到同源压缩 SVD 资产
+        }
+
+        // 2. 拉取同源按板卡打包的 .svd.gz（懒加载，仅 ~85-197 KB）
+        const candidates = [
+          joinUrl(this.assetsBaseUrl, `svd/${board}.svd.gz`),
+          joinUrl(this.assetsBaseUrl, `../svd/${board}.svd.gz`),
+        ];
+        for (const url of candidates) {
+          try {
+            const bytes = await fetchGzipAndValidate(url, { expected: 'any' });
+            if (bytes.byteLength > 100) {
+              return textDecoder.decode(bytes);
+            }
+          } catch {
+            // Try next fallback URL
+          }
+        }
+        const localPaths: Record<SupportedBoardId, string> = {
+          robomaster_board_c: 'boards/dji/robomaster_board_c/support/stm32f407.svd',
+          robomaster_board_a: 'boards/dji/robomaster_board_a/support/STM32F427.svd',
+          dm_mc02: 'boards/damiao/dm_mc02/support/STM32H723.svd',
+        };
+        const fsPath = localPaths[board];
+        if (fsPath && this.fs.hasFile(fsPath)) {
+          return this.fs.readTextFile(fsPath);
+        }
+        return null;
+      })();
+      this.svdCache.set(board, cached);
+    }
+    const text = await cached;
+    if (!text) {
+      this.svdCache.delete(board);
+    }
+    return text;
+  }
+
+  async readSwdBlock(
+    address: number,
+    length: number,
+    runner: FlashRunnerId = 'stlink'
+  ): Promise<Uint8Array | null> {
+    const alignedLen = Math.max(4, Math.ceil(length / 4) * 4);
+    if (runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      await dap.open();
+      try {
+        await dap.connectSwd();
+        return await dap.readMem32Block(address >>> 0, alignedLen);
+      } finally {
+        await dap.close().catch(() => {});
+      }
+    }
+    const device = await requestStLinkUsbDevice();
+    const driver = new WebUsbStLinkDriver(device);
+    await driver.open();
+    try {
+      await driver.enterSwd();
+      return await driver.readMem32(address >>> 0, alignedLen);
+    } finally {
+      await driver.exitDebugMode().catch(() => {});
+      await driver.close().catch(() => {});
+    }
+  }
+
+  async openGdbRspSession(opts: {
+    board: SupportedBoardId;
+    runner: FlashRunnerId;
+    onReply: (bytes: Uint8Array) => void;
+    onLog?: (msg: string) => void;
+  }): Promise<{
+    feedBytes(bytes: Uint8Array): void;
+    readTargetMemory(addr: number, length: number): Promise<Uint8Array>;
+    writeTargetU32(addr: number, value: number): Promise<void>;
+    dispose(): Promise<void>;
+  }> {
+    let closeProbe: () => Promise<void>;
+    let transport;
+    if (opts.runner === 'cmsis-dap') {
+      const hid = await requestCmsisDapHidDevice();
+      const dap = new WebHidCmsisDapDriver(hid);
+      await dap.open();
+      await dap.connectSwd();
+      transport = createCmsisDapDebugTransport(dap);
+      closeProbe = async () => {
+        await dap.close().catch(() => {});
+      };
+    } else {
+      const device = await requestStLinkUsbDevice();
+      const driver = new WebUsbStLinkDriver(device);
+      await driver.open();
+      await driver.enterSwd();
+      transport = createStLinkDebugTransport(driver);
+      closeProbe = async () => {
+        await driver.exitDebugMode().catch(() => {});
+        await driver.close().catch(() => {});
+      };
+    }
+
+    const server = new CortexMRspServer({
+      transport,
+      board: opts.board,
+      onReply: opts.onReply,
+      onLog: opts.onLog,
+    });
+    try {
+      const info = await server.attach();
+      opts.onLog?.(
+        `[Mambo GDB] SWD 已连接 ${info.board.id} (${info.probeName}): FPB v${info.fpbRev} (${info.fpbNumCode} 硬件断点), DWT (${info.dwtNumComp} 观察点)`
+      );
+    } catch (err) {
+      await closeProbe();
+      throw err;
+    }
+
+    return {
+      feedBytes: (bytes) => server.feedBytes(bytes),
+      readTargetMemory: (addr, len) => server.readTargetMemory(addr, len),
+      writeTargetU32: (addr, val) => server.writeTargetU32(addr, val),
+      dispose: async () => {
+        try {
+          await server.dispose();
+        } finally {
+          await closeProbe();
+        }
+      },
+    };
+  }
+
+  async startGdbSession(opts: {
+    files: Record<string, Uint8Array>;
+    args: string[];
+    onStdout: (text: string) => void;
+    onStderr: (text: string) => void;
+    onRemote: (bytes: Uint8Array) => void;
+    onProgress?: (msg: string) => void;
+  }): Promise<{
+    stdin(text: string): void;
+    remote(bytes: Uint8Array): void;
+    exited: Promise<unknown>;
+    terminate?(): void;
+  }> {
+    if (!this.gdbAssetsPromise) {
+      const wasmGzUrl = joinUrl(this.assetsBaseUrl, 'toolchain/gdb.wasm.gz');
+      const gdbJsUrl = joinUrl(this.assetsBaseUrl, 'toolchain/gdb.js');
+      opts.onProgress?.('[Mambo GDB] 首次按需下载 arm-none-eabi-gdb.wasm.gz (~2.3 MB)...');
+      this.gdbAssetsPromise = runWithNotificationProgress(
+        'Mambo Web IDE: 加载 Web GDB (arm-none-eabi-gdb.wasm)',
+        async (report) => {
+          report('下载并解压 gdb.wasm.gz (~2.3 MB)...');
+          return loadGdbWasmAssets({
+            wasmGzUrl,
+            gdbJsUrl,
+            onProgress: (p) => {
+              if (p.phase === 'wasm' && p.totalBytes) {
+                const pct = Math.min(100, Math.round((p.loadedBytes / p.totalBytes) * 100));
+                report(`gdb.wasm.gz ${pct}%`);
+                opts.onProgress?.(`[download] gdb.wasm.gz: ${pct}%`);
+              } else if (p.phase === 'js') {
+                report('加载 gdb.js 运行时...');
+              }
+            },
+          });
+        }
+      ).catch((err) => {
+        this.gdbAssetsPromise = undefined;
+        throw err;
+      });
+    }
+    const assets = await this.gdbAssetsPromise;
+    return startArmGdbSession({
+      createGdb: assets.createGdb,
+      wasm: assets.wasm,
+      files: opts.files,
+      args: opts.args,
+      onStdout: opts.onStdout,
+      onStderr: opts.onStderr,
+      onRemote: opts.onRemote,
+    });
   }
 }

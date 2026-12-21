@@ -13,6 +13,10 @@ on:
         description: 'Package and publish VSIX extension bundles'
         type: boolean
         default: true
+      build_gdb_wasm:
+        description: 'Force compile arm-none-eabi-gdb Wasm from upstream source instead of using verified prebuilt npm package'
+        type: boolean
+        default: false
   push:
     branches: [master]
     paths:
@@ -32,6 +36,8 @@ env:
   WASI_SDK_VERSION: '29.0'
   WASI_SDK_TAG: wasi-sdk-29
   LLVM_COMMIT: 97196c8eeb1d495fa43bb8af2fb26af5ef5b89fb
+  GDB_WASM_REPO: carlosperate/arm-none-eabi-gdb-wasm
+  GDB_WASM_REF: 89b6b4a0384ebeeb6b0e94a982cd930357d78a13
 
 jobs:
   prepare-wasm-toolchain:
@@ -113,10 +119,41 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  build-gdb-wasm:
+    name: Build arm-none-eabi-gdb (Wasm, manual source rebuild)
+    needs: [prepare-wasm-toolchain]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.build_gdb_wasm == true && (needs.prepare-wasm-toolchain.result == 'success' || needs.prepare-wasm-toolchain.result == 'skipped')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build reproducible gdb.wasm from upstream sources
+        env:
+          GDB_WASM_REPO_SLUG: ${{ env.GDB_WASM_REPO }}
+          GDB_WASM_REF: ${{ env.GDB_WASM_REF }}
+          WORK_DIR: ${{ runner.temp }}/gdb-wasm-build
+        run: |
+          chmod +x tools/mambo-ide/scripts/build_gdb_wasm.sh
+          bash tools/mambo-ide/scripts/build_gdb_wasm.sh --out-dir out-gdb-wasm
+
+      - name: Upload GDB Wasm assets to wasm-toolchain-v1 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ env.WASM_RELEASE_TAG }}" \
+            out-gdb-wasm/gdb.wasm.gz \
+            out-gdb-wasm/gdb.js \
+            out-gdb-wasm/gdb-licenses.tar.gz \
+            out-gdb-wasm/gdb-manifest.json \
+            --repo "${{ github.repository }}" \
+            --clobber
+
   build-board-sdk:
     name: Export Board SDK (${{ matrix.board }})
     needs: [prepare-wasm-toolchain]
-    if: always() && needs.prepare-wasm-toolchain.result == 'success'
+    if: always() && needs.prepare-wasm-toolchain.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.build_gdb_wasm == true && inputs.rebuild_toolchain == false)
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:

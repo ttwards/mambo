@@ -148,3 +148,17 @@ Web IDE 为三块核心板卡提供预构建的三层透明 Board SDK（`robomas
 4. **双时基抗抖动 FFT 分析**：调用 `mambo_plotter_get_fft_report({ channel: "<ch>" })` 对比浏览器到达时间与硬件微秒时间戳下的主频峰值与底噪。若存在显著 USB/JS 调度抖动，优先依据硬件微秒时间戳（6 点非均匀拉格朗日重采样）判断共振频率。
 5. **单变量迭代**：每次基于证据提出一个假设，仅修改一个参数或一行代码，重新执行 `mambo_west_build` -> 用户授权 `mambo_west_flash`（自动刷新 ELF 地址）-> 复测对比。
 6. **保留旧版兼容**：在需要离线复现或无浏览器环境时，仍可使用本 Skill 自带的 `scripts/aresplot_capture.py`（只读、禁止 `SET_VARIABLE`）和 `scripts/render_aresplot_csv.py`。
+
+## 7. 浏览器原生 Web GDB 硬件调试与 CMSIS-SVD 外设视图
+
+在 Chromium 137+（原生支持 WebAssembly JSPI，无需 `SharedArrayBuffer`）中，Mambo Web IDE 内置零本地工具链的 `mambo-gdb` 调试适配器（GNU GDB 17.2 Wasm + 纯 TS ARMv7-M RSP）与 `Mambo: Peripherals (SVD)` 寄存器树视图：
+
+- **调试构建与启动**：
+  - 终端执行 `west build -b <board> --debug <app>` 生成 `-Og -g` 带完整 DWARF 的 `build/zephyr/zephyr.elf`；
+  - 通过 `Mambo Control` 点击 **`Debug (F5)`**、在 `Run and Debug` 点击蓝色 **`Run and Debug`**（弹窗显式选择目标 App）或终端运行 `west debug` 启动真机调试。
+- **物理安全与硬件独占**：
+  - Web GDB 启动属于 **Level 2 物理安全操作**，必须经用户确认已断开 24V 动力电或架空车轮；停核期间自动冻结 STM32 `DBGMCU` 定时器与看门狗防飞车；
+  - 启动时自动暂停 ARES Plotter RTT；退出后左下角状态栏自动切回 `USB: 探针已释放`，点击状态栏项可随时核查打开句柄数或一键彻底释放全部 WebUSB/WebHID 探针给本地 OpenOCD/CubeProgrammer。
+- **CMSIS-SVD 外设视图规范**：
+  - 优先自动扫描工作区 `boards/**/<board>/**/*.svd` 适配自定义板卡，未命中时懒加载同源 `.svd.gz`；
+  - 仅在调试暂停态共享 GDB SWD 通道读写实时寄存器与位域（支持变化 `●` 高亮与写回门禁），退出调试瞬间自动清空全部过期值并恢复 `—`，未调试态绝不私自占用 USB。
