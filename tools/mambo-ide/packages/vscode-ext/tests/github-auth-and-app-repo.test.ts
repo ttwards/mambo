@@ -372,3 +372,68 @@ test('4. buildNewAppScaffoldFiles 生成标准 SPDX 六件套 + createGitHubAppR
   assert.equal(err422.statusCode, 422);
   assert.ok(err422.message.includes('已存在'));
 });
+
+test('5. 侧边栏一级外显区：新建 App、导入 GitHub、本地目录、GitHub 登录与 Commit & PR 绝不折叠进二级菜单', () => {
+  const ctrl = createAuthMockVscode();
+  const sidebarMod = loadBundledModule<typeof import('../src/sidebar-view.ts')>(
+    'packages/vscode-ext/src/sidebar-view.ts',
+    ctrl.mockVscode
+  );
+
+  let renderedHtml = '';
+  const provider = new sidebarMod.MamboSidebarViewProvider({
+    getState: () => ({
+      app: 'template',
+      board: 'robomaster_board_c',
+      runner: 'stlink',
+      swdSpeedKhz: 0,
+      flashVerify: true,
+      flashReset: true,
+      optLevel: 'default',
+      optAll: false,
+      pristine: false,
+      debug: false,
+      verbose: false,
+      tracing: false,
+      extraOverlay: '',
+      extraConf: '',
+      authMode: 'prompt',
+      apps: ['template'],
+      workspaceMode: 'memory',
+      dirtyCount: 0,
+    }),
+    onStateChange: () => {},
+    onAction: async () => {},
+  });
+
+  provider.resolveWebviewView({
+    webview: {
+      cspSource: 'https://ttwards.github.io',
+      options: {},
+      set html(v: string) {
+        renderedHtml = v;
+      },
+      get html() {
+        return renderedHtml;
+      },
+      onDidReceiveMessage: () => ({ dispose() {} }),
+      postMessage: async () => true,
+    },
+  } as unknown as import('vscode').WebviewView);
+
+  const firstDetailsIdx = renderedHtml.indexOf('<details');
+  assert.ok(firstDetailsIdx > 0, '侧边栏应包含折叠二级菜单');
+  const topLevelHtml = renderedHtml.slice(0, firstDetailsIdx);
+  const foldedHtml = renderedHtml.slice(firstDetailsIdx);
+
+  for (const action of ['createAppRepo', 'importRepo', 'openLocalFolder', 'githubAuth', 'createPr']) {
+    assert.ok(
+      topLevelHtml.includes(`data-action="${action}"`),
+      `核心入口 "${action}" 必须位于侧边栏顶部一级外显区（<details> 之前）`
+    );
+    assert.ok(
+      !foldedHtml.includes(`data-action="${action}"`),
+      `核心入口 "${action}" 不应重复夹在 <details> 二级折叠菜单内`
+    );
+  }
+});

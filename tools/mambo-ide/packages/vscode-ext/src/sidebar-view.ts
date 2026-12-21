@@ -267,6 +267,24 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       border-color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
       color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, #cca700));
     }
+    .workspace-quick-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .account-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--vscode-descriptionForeground, #888);
+      opacity: 0.55;
+    }
+    .probe-strip.connected .account-dot {
+      background: var(--vscode-charts-green, #4ec9b0);
+      opacity: 0.95;
+    }
     .btn-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -389,6 +407,23 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
     <label for="app">App (应用目录)</label>
     <select id="app"></select>
 
+    <div class="workspace-quick-grid">
+      <button class="mini-btn" data-action="createAppRepo" title="一键生成标准 Mambo App（带 SPDX 与 west.yml）并可选自动在 GitHub 新建对应独立仓库">新建 App</button>
+      <button class="mini-btn" data-action="importRepo" title="直接挂载外部公开或私有 GitHub 兵种/驱动仓库">导入 GitHub</button>
+      <button class="mini-btn" data-action="openLocalFolder" title="通过浏览器 File System Access API 直挂电脑本地文件夹开发">本地目录</button>
+    </div>
+
+    <div class="probe-strip" id="githubBar">
+      <div class="probe-status">
+        <span class="account-dot" aria-hidden="true"></span>
+        <span class="probe-text" id="githubStatusText">GitHub 未登录</span>
+      </div>
+      <div class="probe-inline-actions">
+        <button class="link-chip" id="githubAuthBtn" data-action="githubAuth" title="登录 GitHub（桌面端支持原生 OAuth，网页端一键打开预填权限的 PAT 创建页并加密存入本地 SecretStorage）">登录</button>
+        <button class="link-chip" data-action="createPr" title="一键提交当前修改并创建 GitHub PR">Commit &amp; PR</button>
+      </div>
+    </div>
+
     <label for="board">Board (目标板卡)</label>
     <select id="board">
       <option value="robomaster_board_c">robomaster_board_c (C板 STM32F407)</option>
@@ -466,18 +501,13 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
   </details>
 
   <details class="diag-box">
-    <summary>工程、协作与赛场工具</summary>
+    <summary>规范检查与赛场工具</summary>
     <div class="diag-grid">
-      <button class="mini-btn" id="githubAuthBtn" data-action="githubAuth" title="登录 GitHub（桌面端支持原生 OAuth，网页端一键打开预填权限的 PAT 创建页并加密存入本地 SecretStorage）">GitHub 登录 (PAT)</button>
-      <button class="mini-btn" data-action="createAppRepo" title="一键生成标准 Mambo App（带 SPDX 与 west.yml）并可选自动在 GitHub 新建对应独立仓库">新建 App / 创仓</button>
       <button class="mini-btn" data-action="precommit" title="运行仓库规范检查（SPDX、换行、尾随空白）">Pre-commit</button>
-      <button class="mini-btn" data-action="createPr" title="一键提交改动并创建 GitHub PR">Commit &amp; PR</button>
-      <button class="mini-btn" data-action="importRepo" title="挂载外部兵种/驱动 GitHub 仓库">导入外部仓库</button>
-      <button class="mini-btn" data-action="openLocalFolder" title="打开本地磁盘文件夹进行开发">打开本地文件夹</button>
+      <button class="mini-btn" data-action="openTargetConsole" title="独立无波形 RTT 彩色日志控制台（已连 Plotter 时请优先使用 Plotter 内置终端）">Target Console</button>
       <button class="mini-btn" data-action="exportReproBundle" title="将当前代码修改、配置与诊断上下文打包为可分享的现场复现包">分享现场包</button>
       <button class="mini-btn" data-action="importReproBundle" title="从分享链接或现场包恢复代码、板卡与构建配置">导入现场包</button>
-      <button class="mini-btn" data-action="precacheOfflinePwa" title="预下载工具链、Board SDK 与封装索引以支持赛场断网离线编译烧录">离线 PWA 预缓存</button>
-      <button class="mini-btn" data-action="openTargetConsole" title="独立无波形 RTT 彩色日志控制台（已连 Plotter 时请优先使用 Plotter 内置终端）">Target Console</button>
+      <button class="mini-btn full-span" data-action="precacheOfflinePwa" title="预下载工具链、Board SDK 与封装索引以支持赛场断网离线编译烧录">离线 PWA 预缓存</button>
     </div>
   </details>
 
@@ -554,6 +584,8 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
       probeHolderText: document.getElementById('probeHolderText'),
       probePwaText: document.getElementById('probePwaText'),
       sdkOverrideBadge: document.getElementById('sdkOverrideBadge'),
+      githubBar: document.getElementById('githubBar'),
+      githubStatusText: document.getElementById('githubStatusText'),
       githubAuthBtn: document.getElementById('githubAuthBtn'),
     };
 
@@ -690,17 +722,25 @@ export class MamboSidebarViewProvider implements vscode.WebviewViewProvider {
         els.sdkOverrideBadge.textContent = '';
         els.sdkOverrideBadge.hidden = true;
       }
-      if (els.githubAuthBtn) {
+      if (els.githubBar && els.githubStatusText && els.githubAuthBtn) {
         const ghLogin = typeof st.githubLogin === 'string' ? st.githubLogin.trim() : '';
+        const isLoggedIn = Boolean(ghLogin || st.githubAuthSource === 'pat' || st.githubAuthSource === 'vscode-oauth');
+        els.githubBar.classList.toggle('connected', isLoggedIn);
         if (ghLogin) {
           const srcHint = st.githubAuthSource === 'vscode-oauth' ? 'VS Code 账号' : '本地 PAT';
-          els.githubAuthBtn.textContent = '@' + ghLogin;
+          els.githubStatusText.textContent = 'GitHub @' + ghLogin;
+          els.githubStatusText.title = '已登录 @' + ghLogin + '（' + srcHint + '）';
+          els.githubAuthBtn.textContent = '管理';
           els.githubAuthBtn.title = '已登录 @' + ghLogin + '（' + srcHint + '）；点击校验权限、更换 Token 或退出登录';
-        } else if (st.githubAuthSource === 'pat') {
-          els.githubAuthBtn.textContent = 'GitHub: 已登录';
-          els.githubAuthBtn.title = '已在本地 SecretStorage 保存 GitHub PAT；点击校验账号或退出登录';
+        } else if (isLoggedIn) {
+          els.githubStatusText.textContent = 'GitHub 已配置 PAT';
+          els.githubStatusText.title = '已在本地 SecretStorage 保存 GitHub PAT';
+          els.githubAuthBtn.textContent = '管理';
+          els.githubAuthBtn.title = '点击校验账号、更换 Token 或退出登录';
         } else {
-          els.githubAuthBtn.textContent = 'GitHub 登录 (PAT)';
+          els.githubStatusText.textContent = 'GitHub 未登录';
+          els.githubStatusText.title = '未登录 GitHub（提 PR、建仓或导入私有仓时按向导配置）';
+          els.githubAuthBtn.textContent = '登录';
           els.githubAuthBtn.title = '登录 GitHub（桌面端支持原生 OAuth，网页端一键打开预填权限的 PAT 创建页并加密存入本地 SecretStorage）';
         }
       }

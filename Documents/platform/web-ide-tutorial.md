@@ -76,7 +76,7 @@ Mambo Web IDE 支持 **三种工作模式**，按你的使用场景任选其一�
 
 ### 方式 A：一键新建 App 并可选自动创建 GitHub 仓库（推荐新手）
 
-在左侧 `Mambo Control` →「工程、协作与赛场工具」中点击 **`新建 App / 创仓`**（或在终端执行 `west new my_first_motor`）：
+在左侧 `Mambo Control` 顶部 `App` 下方的一级快捷按钮区直接点击 **`新建 App`**（或在终端执行 `west new my_first_motor`）：
 
 1. 输入应用名（如 `my_first_motor`），向导会自动在 `apps/my_first_motor/` 生成开箱即可编译且满足仓库规范（带 SPDX 头与 `west.yml`）的标准六件套：`CMakeLists.txt`、`prj.conf`、`app.overlay`、`src/main.c`、`west.yml`、`README.md`；
 2. 可一键选择 **「同时在 GitHub 自动新建公开/私有独立仓库」**（会自动初始化并推送模板，且生成一条队友点开即用的 `?repo=<你的账号>/<仓库名>` Web IDE 直达链接，后续 `Commit & PR` 会自动路由回你的独立仓）或 **「仅在本地工作区新建」**。
@@ -126,7 +126,7 @@ west build -b robomaster_board_c apps/my_first_motor
 
 实际备赛时，每个兵种（步兵、英雄、哨兵、工程）通常有独立的 GitHub 仓库。你不需要把代码强行塞进 Mambo 主仓：
 
-1. **私有仓先登录一次 GitHub**：点击左侧 `Mambo Control` 的 **`GitHub 登录 (PAT)`**（或运行 `gh auth login`），选择 **「前往 GitHub 生成完整仓库 PAT（自动勾选 repo）」**，打开预填好的 GitHub 页面点底部 `Generate token` 复制粘贴即可（仅加密保存在本地 `SecretStorage`，不经过任何第三方服务器；桌面版 VS Code 优先支持原生 OAuth 一键登录）。公开仓可跳过此步。
+1. **私有仓先登录一次 GitHub**：点击左侧 `Mambo Control` 顶部 GitHub 状态条右侧的 **`登录`**（或运行 `gh auth login`），选择 **「前往 GitHub 生成完整仓库 PAT（自动勾选 repo）」**，打开预填好的 GitHub 页面点底部 `Generate token` 复制粘贴即可（仅加密保存在本地 `SecretStorage`，不经过任何第三方服务器；桌面版 VS Code 优先支持原生 OAuth 一键登录）。公开仓可跳过此步。
 2. **一行命令导入兵种仓**：
    ```shell
    west import <你的用户名或组织>/<兵种仓库名> --ref main
@@ -406,7 +406,7 @@ git diff
 ### 7.2 配置 GitHub 令牌并一键提交 Commit & PR
 
 1. **首次登录 GitHub**（纯静态零后端，Token 仅加密保存在本地 `SecretStorage`，绝不上传第三方服务器）：
-   - 点击左侧 `Mambo Control` 的 **`GitHub 登录 (PAT)`**，或在终端运行 `gh auth login`；
+   - 点击左侧 `Mambo Control` 顶部 GitHub 状态条右侧的 **`登录`**，或在终端运行 `gh auth login`；
    - **网页端（GitHub Pages）**：按弹窗向导点 **「前往 GitHub 生成公开仓 PAT（推荐 · 自动勾选 `public_repo`）」**（如需导入/创建私有仓则选自动勾选 `repo`）→ 浏览器自动打开已填好名称与权限的 GitHub 创建页 → 滑到底部点绿色 `Generate token` → 复制并粘贴回输入框，IDE 会立即联网校验并显示 `@你的用户名`；
    - **桌面端（VS Code VSIX）**：向导首选项支持直接调用 **VS Code 原生 GitHub 账号一键 OAuth 登录**，免手填 Token；
    - > 提示：由于 GitHub 限制 Fine-grained PAT 跨仓 Fork 外部公开仓或自动建仓，向 `ttwards/mambo` 提 PR 或一键自动建仓请优先选择向导自动预填的 Classic PAT（`public_repo` / `repo`）。
@@ -442,9 +442,10 @@ git diff
 
 | 你想做什么 | 快捷面板入口 | `Mambo West` 终端命令 |
 | :--- | :--- | :--- |
-| 从模板新建 App（可选自动建 GitHub 仓） | `新建 App / 创仓` | `west new <name> [--public\|--private\|--local]` |
-| GitHub 登录与令牌管理 | `GitHub 登录 (PAT)` | `gh auth login\|status\|logout` |
-| 导入外部兵种 GitHub 仓 | `导入外部仓库` | `west import <owner/repo> [--ref <branch>]` |
+| 从模板新建 App（可选自动建 GitHub 仓） | 顶部 **`新建 App`** | `west new <name> [--public\|--private\|--local]` |
+| 导入外部兵种 GitHub 仓 | 顶部 **`导入 GitHub`** | `west import <owner/repo> [--ref <branch>]` |
+| 直挂本地文件夹 | 顶部 **`本地目录`** | — |
+| GitHub 登录与令牌管理 | 顶部 GitHub 条 **`登录` / `管理`** | `gh auth login\|status\|logout` |
 | 增量编译 / 带调试 / 带追踪 | `West Build` + 复选框 | `west build -b <board> [--debug\|--tracing] <app>` |
 | 看 Flash/RAM 占用与大符号 | `Build Analyzer` | `west analyze` / `nm -S --size-sort build/zephyr/zephyr.elf` |
 | 查芯片引脚与 DMA 冲突 | `Pinout & DTS` | `west pinout` |
