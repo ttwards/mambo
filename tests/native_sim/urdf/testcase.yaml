@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
+common:
+  tags:
+    - ares
+    - native_sim
+  platform_allow:
+    - native_sim/native/64
+  integration_platforms:
+    - native_sim/native/64
+
 tests:
   ares.native_sim.urdf:
-    tags:
-      - ares
-      - native_sim
-    platform_allow:
-      - native_sim/native/64
-    integration_platforms:
-      - native_sim/native/64
+    extra_args:
+      - EXTRA_DTC_OVERLAY_FILE=bound.overlay
+  ares.native_sim.chassis_dts:
+    extra_configs:
+      - CONFIG_MAMBO_URDF=n

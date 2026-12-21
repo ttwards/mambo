@@ -35,9 +35,13 @@ ZTEST(urdf, test_chassis_feedback_and_recovery)
 	const float rpm = RADPS_TO_RPM / 0.05f;
 
 	zassert_true(device_is_ready(chassis));
+#ifdef CONFIG_MAMBO_URDF
 	/* FL at +90 degrees rolls along -X. Reverse it for pure forward motion. */
 	FEEDBACK(sfl)->angle = 90.0f;
 	FEEDBACK(dfl)->rpm = -rpm;
+#else
+	FEEDBACK(dfl)->rpm = rpm;
+#endif
 	FEEDBACK(dfr)->rpm = rpm;
 	FEEDBACK(drl)->rpm = rpm;
 	FEEDBACK(drr)->rpm = rpm;
@@ -75,32 +79,62 @@ ZTEST(urdf, test_forward_kinematics)
 	}
 }
 
-ZTEST(urdf, test_rolling_basis_after_fixed_rotation)
+ZTEST(urdf, test_shared_geometry)
+{
+	const chassis_cfg_t *cfg = DEVICE_DT_GET(BASE)->config;
+	const float right[] = {0.2f, -0.2f, 0.2f, -0.2f};
+	const float forward[] = {-0.25f, 0.25f, 0.25f, -0.25f};
+
+	for (int i = 0; i < CHASSIS_WHEEL_COUNT; i++) {
+		zassert_within(cfg->pos_X_offset[i], right[i], 1e-6f);
+		zassert_within(cfg->pos_Y_offset[i], forward[i], 1e-6f);
+	}
+}
+
+ZTEST(urdf, test_rolling_basis)
 {
 	static const float rolling[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, rolling_fk);
 
+#ifdef CONFIG_MAMBO_URDF
 	/* FL is second. Its axle is -X, so zero steer rolls along +Y. */
 	for (int r = 0; r < 3; r++) {
 		zassert_within(rolling[r][2], fk[r][3], 1e-5f);
 		zassert_within(rolling[r][3], -fk[r][2], 1e-5f);
 	}
+#else
+	/* Legacy positive steer points right at 90 degrees. */
+	for (int r = 0; r < 3; r++) {
+		for (int i = 0; i < CHASSIS_WHEEL_COUNT; i++) {
+			zassert_within(rolling[r][2 * i], fk[r][2 * i], 1e-5f);
+			zassert_within(rolling[r][2 * i + 1], -fk[r][2 * i + 1], 1e-5f);
+		}
+	}
+#endif
 }
 
 ZTEST(urdf, test_motor_axis_after_fixed_rotation)
 {
+#ifdef CONFIG_MAMBO_URDF
 	static const float axis[3] = MAMBO_URDF(DT_NODELABEL(dfl), axis);
 
 	zassert_within(axis[0], -1.0f, 1e-5f);
 	zassert_within(axis[1], 0.0f, 1e-5f);
 	zassert_within(axis[2], 0.0f, 1e-5f);
+#else
+	zassert_false(MAMBO_URDF_HAS(DT_NODELABEL(dfl), axis));
+#endif
 }
 
 ZTEST(urdf, test_wheel_position)
 {
+#ifdef CONFIG_MAMBO_URDF
 	static const float position[2] = MAMBO_URDF(DT_NODELABEL(fl), position);
 
 	zassert_within(position[0], 0.25f, 1e-5f);
 	zassert_within(position[1], 0.20f, 1e-5f);
+#else
+	zassert_false(MAMBO_URDF_HAS(DT_NODELABEL(fl), position));
+#endif
 }
 
 ZTEST_SUITE(urdf, NULL, NULL, NULL, NULL, NULL);

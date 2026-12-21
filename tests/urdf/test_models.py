@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "urdf"))
 
 import generate
+import numpy as np
 from frames import Frames
 
 
@@ -126,7 +127,10 @@ class Chassis(unittest.TestCase):
         )
 
     def chassis(self, name, ordinal, wheels):
-        refs = [SimpleNamespace(controller=w) for w in wheels]
+        refs = [
+            SimpleNamespace(controller=w, data={"offset_x": 0, "offset_y": 0})
+            for w in wheels
+        ]
         root = node(name, "chassis/ares,chassis.yaml", wheels=refs)
         root.dep_ordinal = ordinal
         return root
@@ -137,13 +141,13 @@ class Chassis(unittest.TestCase):
         b = self.chassis("b", 5, [fr, fl])
         self.ctx.edt.nodes = [a, b]
         text = self.ctx.render()
-        self.assertEqual(text.count("#define MAMBO_URDF_"), 4)
+        self.assertEqual(text.count("#define MAMBO_URDF_"), 8)
         self.assertIn("MAMBO_URDF_17_rolling_fk ", text)
         self.assertIn("MAMBO_URDF_17_fk ", text)
         self.assertIn("MAMBO_URDF_5_fk ", text)
-        self.assertAlmostEqual(self.ctx.resolve(a)[2][0], -2.5)
-        self.assertAlmostEqual(self.ctx.resolve(b)[2][0], 2.5)
-        self.assertAlmostEqual(self.ctx.resolve(a)[1][0], 0.625)
+        self.assertAlmostEqual(self.ctx.resolve(a).fk[2][0], -2.5)
+        self.assertAlmostEqual(self.ctx.resolve(b).fk[2][0], 2.5)
+        self.assertAlmostEqual(self.ctx.resolve(a).fk[1][0], 0.625)
 
     def test_device_exports_are_independent_of_discovery_order(self):
         fl, fr = self.wheel("fl"), self.wheel("fr")
@@ -163,14 +167,60 @@ class Chassis(unittest.TestCase):
         second = generate.GeneratorContext(self.ctx.edt, self.ctx.frames)
         self.assertCountEqual(fields, second.render().splitlines())
 
-    def test_unbound_devices_are_skipped_and_partial_bindings_fail(self):
+    def test_dts_only_matches_numpy_on_asymmetric_layout(self):
+        ctx = generate.GeneratorContext(SimpleNamespace(), None)
+        wheels = [self.wheel(name) for name in ("rr", "fl", "fr")]
+        base = self.chassis("base", 1, wheels)
+        refs = base.props["wheels"].val
+        points = [(0.0, 0.0), (0.32, 0.19), (-0.13, -0.26)]
+        for ref, (x, y) in zip(refs, points):
+            ref.data = {
+                "offset_x": round(-y * 10000) & 0xFFFFFFFF,
+                "offset_y": round(x * 10000) & 0xFFFFFFFF,
+            }
+        model = ctx.resolve(base)
+        self.assertEqual(model.positions, points)
+        jac = np.vstack([[[1, 0, -y], [0, 1, x]] for x, y in points])
+        expected = np.linalg.pinv(jac)
+        np.testing.assert_allclose(model.fk, expected, atol=1e-12)
+        np.testing.assert_allclose(
+            model.rolling_fk, expected * np.tile([1, -1], 3), atol=1e-12
+        )
+
+    def test_dts_requires_real_offsets_and_distinct_references(self):
+        ctx = generate.GeneratorContext(SimpleNamespace(), None)
+        fl, fr = self.wheel("fl"), self.wheel("fr")
+        base = self.chassis("base", 1, [fl, fr])
+        with self.assertRaisesRegex(ValueError, "degenerate"):
+            ctx.resolve(base)
+        base.props["wheels"].val[0].data = dict.fromkeys(
+            ("offset_x", "offset_y"), 0x80000000
+        )
+        with self.assertRaisesRegex(ValueError, "URDF_WHEEL"):
+            ctx.resolve(base)
+        with self.assertRaisesRegex(ValueError, "repeated wheel"):
+            ctx.resolve(self.chassis("duplicate", 2, [fl, fl]))
+
+    def test_urdf_overrides_legacy_offsets_for_both_solvers(self):
+        base = self.chassis("base", 1, [self.wheel("fl"), self.wheel("fr")])
+        self.ctx.edt.nodes = [base]
+        fields = {key: value for _, key, value in self.ctx.exports()}
+        np.testing.assert_allclose(fields["offset_x"], [-0.2, 0.2])
+        np.testing.assert_allclose(fields["offset_y"], [0.25, 0.25])
+        np.testing.assert_allclose(fields["fk"][2], [-2.5, 0, 2.5, 0], atol=1e-12)
+
+    def test_unbound_wheels_use_dts_and_partial_bindings_fail(self):
         wheel = self.wheel("fl")
         motors = [p.val for p in wheel.props.values()]
         for motor in motors:
             del motor.props["urdf-joint"]
-        chassis = self.chassis("unbound", 1, [wheel])
+        other = self.wheel("rl")
+        for prop in other.props.values():
+            del prop.val.props["urdf-joint"]
+        chassis = self.chassis("unbound", 1, [wheel, other])
+        chassis.props["wheels"].val[0].data["offset_x"] = 1500
         self.ctx.edt.nodes = [chassis, wheel, *motors]
-        self.assertNotIn("#define", self.ctx.render())
+        self.assertIn("MAMBO_URDF_1_rolling_fk", self.ctx.render())
         with self.assertRaisesRegex(ValueError, "missing URDF bindings"):
             self.ctx.resolve(self.chassis("partial", 2, [wheel, self.wheel("fr")]))
         partial = self.wheel("rr")
@@ -208,7 +258,7 @@ class Chassis(unittest.TestCase):
             wheel_motor=motor,
         )
         other = node("other", "test/wheel.yaml")
-        self.assertIsNone(self.ctx.resolve(self.chassis("base", 3, [wheel, other])))
+        self.assertFalse(self.ctx.resolve(self.chassis("base", 3, [wheel, other])).fk)
         with self.assertRaisesRegex(ValueError, "/other: no generator"):
             self.ctx.resolve(other)
 
