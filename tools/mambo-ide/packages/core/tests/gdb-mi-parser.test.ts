@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
 import {
   escapeMiString,
+  extractCEvaluatableExpression,
   miArray,
   miGet,
   miListItems,
@@ -807,4 +808,31 @@ test('MamboGdbDebugAdapter: 缺失的 Zephyr 内核文件分配 sourceReference 
   const missResp = await sendSource(srcMiss.sourceReference);
   assert.equal(missResp.success, true);
   assert.match(String((missResp.body as { content: string }).content), /Open Disassembly View/);
+});
+
+test('extractCEvaluatableExpression: 提取结构体成员、指针箭头与数组下标链并忽略 C 关键字', () => {
+  const line = '  float v = motors[idx]->pid.out + INS.q[0] + count;';
+  // 光标在 out 上 -> 提取 motors[idx]->pid.out
+  const hitOut = extractCEvaluatableExpression(line, line.indexOf('out') + 1);
+  assert.ok(hitOut);
+  assert.equal(hitOut.expression, 'motors[idx]->pid.out');
+
+  // 光标在 pid 上 -> 提取 motors[idx]->pid
+  const hitPid = extractCEvaluatableExpression(line, line.indexOf('pid') + 1);
+  assert.ok(hitPid);
+  assert.equal(hitPid.expression, 'motors[idx]->pid');
+
+  // 光标在 INS.q 的 q 上 -> 提取 INS.q
+  const hitQ = extractCEvaluatableExpression(line, line.indexOf('.q') + 1);
+  assert.ok(hitQ);
+  assert.equal(hitQ.expression, 'INS.q');
+
+  // 光标在普通变量 count 上 -> 提取 count
+  const hitCount = extractCEvaluatableExpression(line, line.indexOf('count') + 2);
+  assert.ok(hitCount);
+  assert.equal(hitCount.expression, 'count');
+
+  // 光标在 C 关键字 float 或数字 0 上 -> 返回 null
+  assert.equal(extractCEvaluatableExpression(line, line.indexOf('float') + 1), null);
+  assert.equal(extractCEvaluatableExpression(line, line.indexOf('[0]') + 1), null);
 });

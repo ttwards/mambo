@@ -175,12 +175,166 @@ export async function decodeGzipAndValidate(
 
 export type DownloadProgressCallback = (loadedBytes: number, totalBytes: number | null) => void;
 
+export interface PersistentAssetCacheBackend {
+  get(cacheKey: string): Promise<Uint8Array | null>;
+  put(cacheKey: string, rawBytes: Uint8Array, baseUrl: string): Promise<void>;
+}
+
 export interface FetchGzipOptions {
   expected: MagicExpectedKind;
   fetchImpl?: typeof fetch;
   headers?: Record<string, string>;
   onProgress?: DownloadProgressCallback;
+  /** 可选内容 SHA-256：传入后启用浏览器持久化本地缓存（Cache API / IndexedDB），同哈希零网络下载 */
+  contentHash?: string;
+  /** 命中本地持久化缓存时的回调（入参为缓存原始字节大小） */
+  onCacheHit?: (cachedBytes: number) => void;
+  /** 可选自定义持久化缓存后端（默认自动使用浏览器 Cache API -> IndexedDB） */
+  persistentCache?: PersistentAssetCacheBackend;
 }
+
+const ASSET_CACHE_NAME = 'mambo-assets-v1';
+const IDB_NAME = 'mambo-assets-cache-v1';
+const IDB_STORE = 'blobs';
+
+function buildVersionedCacheUrl(url: string, contentHash: string): string {
+  try {
+    const u = new URL(url, 'https://mambo.local/');
+    u.searchParams.set('mambo_sha256', contentHash);
+    return u.toString();
+  } catch {
+    return `${url}${url.includes('?') ? '&' : '?'}mambo_sha256=${encodeURIComponent(contentHash)}`;
+  }
+}
+
+function stripCacheQuery(url: string): string {
+  try {
+    const u = new URL(url, 'https://mambo.local/');
+    u.searchParams.delete('mambo_sha256');
+    return u.toString();
+  } catch {
+    return url.split('?')[0] ?? url;
+  }
+}
+
+function openAssetIdb(): Promise<IDBDatabase | null> {
+  const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+  if (!idb) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = idb.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGetBytes(key: string): Promise<Uint8Array | null> {
+  const db = await openAssetIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => {
+        const val = req.result;
+        if (val instanceof Uint8Array) resolve(val);
+        else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
+        else resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+async function idbPutBytes(key: string, bytes: Uint8Array, baseUrl: string): Promise<void> {
+  const db = await openAssetIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      // 顺手清理同 URL 的旧哈希条目，防止反复升级后膨胀磁盘
+      const keysReq = store.getAllKeys();
+      keysReq.onsuccess = () => {
+        const baseClean = stripCacheQuery(baseUrl);
+        for (const k of keysReq.result) {
+          if (typeof k === 'string' && k !== key && stripCacheQuery(k) === baseClean) {
+            store.delete(k);
+          }
+        }
+        store.put(new Uint8Array(bytes), key);
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    } finally {
+      db.close();
+    }
+  });
+}
+
+const defaultBrowserAssetCache: PersistentAssetCacheBackend = {
+  async get(cacheKey: string): Promise<Uint8Array | null> {
+    const cacheStorage = (globalThis as { caches?: CacheStorage }).caches;
+    if (cacheStorage && typeof cacheStorage.open === 'function') {
+      try {
+        const cache = await cacheStorage.open(ASSET_CACHE_NAME);
+        const matched = await cache.match(cacheKey);
+        if (matched && matched.ok) {
+          return new Uint8Array(await matched.arrayBuffer());
+        }
+      } catch {
+        // Fallback to IndexedDB below
+      }
+    }
+    return idbGetBytes(cacheKey);
+  },
+  async put(cacheKey: string, rawBytes: Uint8Array, baseUrl: string): Promise<void> {
+    const cacheStorage = (globalThis as { caches?: CacheStorage }).caches;
+    if (cacheStorage && typeof cacheStorage.open === 'function') {
+      try {
+        const cache = await cacheStorage.open(ASSET_CACHE_NAME);
+        const baseClean = stripCacheQuery(baseUrl);
+        const existingKeys = await cache.keys();
+        for (const req of existingKeys) {
+          if (req.url !== cacheKey && stripCacheQuery(req.url) === baseClean) {
+            await cache.delete(req);
+          }
+        }
+        const copy = new Uint8Array(rawBytes.byteLength);
+        copy.set(rawBytes);
+        await cache.put(
+          cacheKey,
+          new Response(copy, {
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Mambo-Cached': '1',
+            },
+          })
+        );
+        return;
+      } catch {
+        // Fallback to IndexedDB below
+      }
+    }
+    await idbPutBytes(cacheKey, rawBytes, baseUrl);
+  },
+};
 
 async function readResponseWithProgress(
   res: Response,
@@ -226,12 +380,30 @@ async function readResponseWithProgress(
 }
 
 /**
- * 流式拉取资源（支持 `.gz` 或已被服务器自动解压的透明响应），并强制执行魔数硬校验
+ * 流式拉取资源（支持 `.gz` 或已被服务器自动解压的透明响应），并强制执行魔数硬校验。
+ * 若提供 `contentHash`，优先命中浏览器持久化 Cache API / IndexedDB 本地缓存，同哈希零网络下载。
  */
 export async function fetchGzipAndValidate(
   url: string,
   options: FetchGzipOptions
 ): Promise<Uint8Array> {
+  const cacheBackend = options.persistentCache ?? defaultBrowserAssetCache;
+  const cacheKey = options.contentHash ? buildVersionedCacheUrl(url, options.contentHash) : null;
+
+  if (cacheKey) {
+    try {
+      const cachedRaw = await cacheBackend.get(cacheKey);
+      if (cachedRaw && cachedRaw.byteLength > 0) {
+        const decoded = await decodeGzipAndValidate(cachedRaw, options.expected, `${url} (cached)`);
+        options.onCacheHit?.(cachedRaw.byteLength);
+        options.onProgress?.(cachedRaw.byteLength, cachedRaw.byteLength);
+        return decoded;
+      }
+    } catch {
+      // 缓存损坏或不可用时自动降级回源拉取
+    }
+  }
+
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchFn !== 'function') {
     throw new Error(`当前环境不支持 fetch，无法加载资源: ${url}`);
@@ -246,27 +418,80 @@ export async function fetchGzipAndValidate(
     assertMagicBytes(sample, options.expected, url);
   }
   const raw = await readResponseWithProgress(res, options.onProgress);
-  return decodeGzipAndValidate(raw, options.expected, url);
+  const decoded = await decodeGzipAndValidate(raw, options.expected, url);
+
+  if (cacheKey) {
+    void cacheBackend.put(cacheKey, raw, url).catch(() => {});
+  }
+  return decoded;
 }
 
 /** 快捷加载并校验 JSON 资源 */
 export async function fetchGzipJson<T = unknown>(
   url: string,
   fetchImpl?: typeof fetch,
-  onProgress?: DownloadProgressCallback
+  onProgress?: DownloadProgressCallback,
+  cacheOpts?: { contentHash?: string; onCacheHit?: (cachedBytes: number) => void }
 ): Promise<T> {
-  const bytes = await fetchGzipAndValidate(url, { expected: 'json', fetchImpl, onProgress });
+  const bytes = await fetchGzipAndValidate(url, {
+    expected: 'json',
+    fetchImpl,
+    onProgress,
+    contentHash: cacheOpts?.contentHash,
+    onCacheHit: cacheOpts?.onCacheHit,
+  });
   const text = textDecoder.decode(bytes);
   return JSON.parse(text) as T;
+}
+
+/** 清理浏览器持久化工具链/SDK 资产缓存（Cache API + IndexedDB） */
+export async function clearPersistentAssetCache(): Promise<{
+  cacheDeleted: boolean;
+  idbDeleted: boolean;
+}> {
+  let cacheDeleted = false;
+  let idbDeleted = false;
+
+  const cacheStorage = (globalThis as { caches?: CacheStorage }).caches;
+  if (cacheStorage && typeof cacheStorage.delete === 'function') {
+    try {
+      cacheDeleted = await cacheStorage.delete(ASSET_CACHE_NAME);
+    } catch {
+      cacheDeleted = false;
+    }
+  }
+
+  const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+  if (idb && typeof idb.deleteDatabase === 'function') {
+    idbDeleted = await new Promise<boolean>((resolve) => {
+      try {
+        const req = idb.deleteDatabase(IDB_NAME);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        req.onblocked = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  return { cacheDeleted, idbDeleted };
 }
 
 /** 快捷加载、校验并编译 WebAssembly.Module */
 export async function fetchGzipWasmModule(
   url: string,
   fetchImpl?: typeof fetch,
-  onProgress?: DownloadProgressCallback
+  onProgress?: DownloadProgressCallback,
+  cacheOpts?: { contentHash?: string; onCacheHit?: (cachedBytes: number) => void }
 ): Promise<WebAssembly.Module> {
-  const bytes = await fetchGzipAndValidate(url, { expected: 'wasm', fetchImpl, onProgress });
+  const bytes = await fetchGzipAndValidate(url, {
+    expected: 'wasm',
+    fetchImpl,
+    onProgress,
+    contentHash: cacheOpts?.contentHash,
+    onCacheHit: cacheOpts?.onCacheHit,
+  });
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return WebAssembly.compile(copy);

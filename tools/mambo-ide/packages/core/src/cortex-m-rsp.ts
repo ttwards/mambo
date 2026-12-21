@@ -15,11 +15,17 @@
  * - 共享 SWD 串行互斥锁，供 SVD 外设视图安全并发读取外设寄存器
  */
 
+import {
+  decodeZephyrThreadState,
+  resolveZephyrKernelLayout,
+  type ZephyrKernelLayout,
+} from './swd-profiler.ts';
 import { BOARD_SPECS, textDecoder, textEncoder, type BoardSpec, type SupportedBoardId } from './types.ts';
 import type { WebHidCmsisDapDriver } from './webhid-cmsis-dap.ts';
 import {
   CORTEX_M_FAULT_REGS,
   decodeCortexMFaults,
+  stlinkKhzToSwdDivisor,
   type CortexMFaultReport,
   type WebUsbStLinkDriver,
 } from './webusb-stlink.ts';
@@ -136,22 +142,38 @@ export interface CortexMSwdTransport {
   close?(): Promise<void>;
 }
 
-/** 将 WebUSB ST-Link 驱动适配为统一 SWD 调试传输层 */
-export function createStLinkDebugTransport(driver: WebUsbStLinkDriver): CortexMSwdTransport {
+/** 将 WebUSB ST-Link 驱动适配为统一 SWD 调试传输层（支持按需透传 SWD 频率） */
+export function createStLinkDebugTransport(
+  driver: WebUsbStLinkDriver,
+  swdSpeedKhz?: number
+): CortexMSwdTransport {
+  let swdReady = swdSpeedKhz === undefined;
+  const ensureSwd = async (): Promise<void> => {
+    if (swdReady) return;
+    swdReady = true;
+    if (!driver.isDebugMode && typeof driver.enterSwd === 'function') {
+      const explicitKhz = swdSpeedKhz && swdSpeedKhz > 0 ? swdSpeedKhz : undefined;
+      await driver.enterSwd(stlinkKhzToSwdDivisor(explicitKhz), explicitKhz);
+    }
+  };
   return {
     get probeName(): string {
       return driver.probeName;
     },
-    readU32(addr: number): Promise<number> {
+    async readU32(addr: number): Promise<number> {
+      await ensureSwd();
       return driver.readU32(addr >>> 0);
     },
-    writeU32(addr: number, value: number): Promise<void> {
+    async writeU32(addr: number, value: number): Promise<void> {
+      await ensureSwd();
       return driver.writeU32(addr >>> 0, value >>> 0);
     },
-    readMem32(addr: number, length: number): Promise<Uint8Array> {
+    async readMem32(addr: number, length: number): Promise<Uint8Array> {
+      await ensureSwd();
       return driver.readMem32(addr >>> 0, length);
     },
-    writeMem32(addr: number, data: Uint8Array): Promise<void> {
+    async writeMem32(addr: number, data: Uint8Array): Promise<void> {
+      await ensureSwd();
       return driver.writeMem32(addr >>> 0, data);
     },
     close(): Promise<void> {
@@ -160,22 +182,38 @@ export function createStLinkDebugTransport(driver: WebUsbStLinkDriver): CortexMS
   };
 }
 
-/** 将 WebHID CMSIS-DAP 驱动适配为统一 SWD 调试传输层 */
-export function createCmsisDapDebugTransport(driver: WebHidCmsisDapDriver): CortexMSwdTransport {
+/** 将 WebHID CMSIS-DAP 驱动适配为统一 SWD 调试传输层（支持按需透传 SWD 频率） */
+export function createCmsisDapDebugTransport(
+  driver: WebHidCmsisDapDriver,
+  swdSpeedKhz?: number
+): CortexMSwdTransport {
+  let swdReady = swdSpeedKhz === undefined;
+  const ensureSwd = async (): Promise<void> => {
+    if (swdReady) return;
+    swdReady = true;
+    if (!driver.isConnected && typeof driver.connectSwd === 'function') {
+      const clockHz = swdSpeedKhz && swdSpeedKhz > 0 ? Math.round(swdSpeedKhz * 1000) : 4_000_000;
+      await driver.connectSwd(clockHz);
+    }
+  };
   return {
     get probeName(): string {
       return driver.probeName;
     },
-    readU32(addr: number): Promise<number> {
+    async readU32(addr: number): Promise<number> {
+      await ensureSwd();
       return driver.readMemU32(addr >>> 0);
     },
-    writeU32(addr: number, value: number): Promise<void> {
+    async writeU32(addr: number, value: number): Promise<void> {
+      await ensureSwd();
       return driver.writeMemU32(addr >>> 0, value >>> 0);
     },
-    readMem32(addr: number, length: number): Promise<Uint8Array> {
+    async readMem32(addr: number, length: number): Promise<Uint8Array> {
+      await ensureSwd();
       return driver.readMem32Block(addr >>> 0, length);
     },
-    writeMem32(addr: number, data: Uint8Array): Promise<void> {
+    async writeMem32(addr: number, data: Uint8Array): Promise<void> {
+      await ensureSwd();
       return driver.writeMem32Block(addr >>> 0, data);
     },
     close(): Promise<void> {
@@ -215,6 +253,31 @@ export interface CortexMHaltEvent {
   readonly watchAddr?: number;
 }
 
+export interface ZephyrRtosSymbol {
+  name: string;
+  address: number;
+  size: number;
+  type?: string;
+}
+
+export interface ZephyrRtosOptions {
+  symbols: ReadonlyArray<ZephyrRtosSymbol>;
+  dotConfig?: string;
+  offsetsH?: string;
+}
+
+export interface ZephyrRtosThreadInfo {
+  readonly tid: number;
+  readonly addr: number;
+  readonly name: string;
+  readonly state: string;
+  readonly priority: number;
+  readonly isCurrent: boolean;
+  readonly stackStart: number;
+  readonly stackSize: number;
+  readonly stackUsed: number;
+}
+
 export interface CortexMRspServerOptions {
   transport: CortexMSwdTransport;
   board: SupportedBoardId | BoardSpec;
@@ -223,6 +286,8 @@ export interface CortexMRspServerOptions {
   onLog?: (message: string) => void;
   /** 运行中轮询 DHCSR.S_HALT 的间隔毫秒数（默认 40ms） */
   pollIntervalMs?: number;
+  /** 可选 Zephyr RTOS 多线程感知元数据（传入 ELF 符号与 offsets.h/.config 后自动启用） */
+  zephyrRtos?: ZephyrRtosOptions;
 }
 
 // ==================== 内部编解码辅助函数 ====================
@@ -977,6 +1042,43 @@ type RspQueueItem =
   | { readonly kind: 'packet'; readonly rawPayload: Uint8Array; readonly checksumValid: boolean }
   | { readonly kind: 'nack' };
 
+interface CachedZephyrThread {
+  tid: number;
+  addr: number;
+  name: string;
+  state: string;
+  priority: number;
+  isCurrent: boolean;
+  stackStart: number;
+  stackSize: number;
+  stackUsed: number;
+  regs?: Uint32Array;
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function formatRspThreadId(tid: number): string {
+  return Math.max(1, tid).toString(16).padStart(2, '0');
+}
+
+function parseRspThreadId(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed === '-1' || trimmed === '0' || trimmed.length === 0) return 0;
+  // 兼容 multiprocess 形式 `p<pid>.<tid>`
+  const dotIdx = trimmed.indexOf('.');
+  const tidHex = dotIdx >= 0 ? trimmed.slice(dotIdx + 1) : trimmed;
+  if (tidHex === '-1' || tidHex === '0') return 0;
+  const parsed = Number.parseInt(tidHex, 16);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 export class CortexMRspServer {
   public readonly hw: CortexMHardwareDebug;
   private readonly onReply: (bytes: Uint8Array) => void;
@@ -985,6 +1087,18 @@ export class CortexMRspServer {
   private readonly pollIntervalMs: number;
   private readonly targetXmlBytes: Uint8Array;
   private readonly memoryMapXmlBytes: Uint8Array;
+
+  // Zephyr RTOS 多线程感知状态
+  private readonly rtosKernelAddr: number | null;
+  private readonly rtosLayout: ZephyrKernelLayout | null;
+  private readonly rtosFnSymbols: Array<{ name: string; start: number; end: number }>;
+  private readonly rtosTidByAddr = new Map<number, number>();
+  private rtosNextTid = 1;
+  private rtosCalibratedThreadsOffset: number | null = null;
+  private rtosThreads: CachedZephyrThread[] = [];
+  private rtosThreadsValid = false;
+  private rtosCurrentTid = 1;
+  private selectedGenTid = 0; // 0 表示当前硬件活动线程
 
   private noAckMode = false;
   private lastSentPacket: Uint8Array | null = null;
@@ -1010,6 +1124,27 @@ export class CortexMRspServer {
     this.pollIntervalMs = options.pollIntervalMs ?? 40;
     this.targetXmlBytes = textEncoder.encode(buildArmMProfileTargetXml());
     this.memoryMapXmlBytes = textEncoder.encode(buildBoardMemoryMapXml(this.hw.board));
+
+    const kernelSym = options.zephyrRtos?.symbols.find((s) => s.name === '_kernel');
+    if (options.zephyrRtos && kernelSym && kernelSym.address > 0) {
+      this.rtosKernelAddr = kernelSym.address >>> 0;
+      this.rtosLayout = resolveZephyrKernelLayout({
+        dotConfig: options.zephyrRtos.dotConfig,
+        offsetsH: options.zephyrRtos.offsetsH,
+      });
+      this.rtosFnSymbols = options.zephyrRtos.symbols
+        .filter((s) => s.address > 0 && (!s.type || s.type === 'function'))
+        .map((s) => {
+          const start = (s.address & ~1) >>> 0;
+          const end = (start + Math.max(2, s.size >>> 0)) >>> 0;
+          return { name: s.name, start, end };
+        })
+        .sort((a, b) => a.start - b.start);
+    } else {
+      this.rtosKernelAddr = null;
+      this.rtosLayout = null;
+      this.rtosFnSymbols = [];
+    }
   }
 
   /** 是否已协商开启 QStartNoAckMode */
@@ -1158,13 +1293,19 @@ export class CortexMRspServer {
 
   private async handleInterrupt(): Promise<void> {
     this.stopPolling();
+    this.invalidateRtosCache();
     const haltInfo = await this.hw.withLock(async () => {
       await this.hw.haltCore();
       const pc = await this.hw.readCoreRegister(15);
       const xpsr = await this.hw.readCoreRegister(16);
       return { signal: 2, reason: 'interrupt' as const, pc, xpsr };
     });
-    this.sendPacket('S02');
+    await this.ensureRtosThreadsLoaded();
+    if (this.rtosThreads.length > 0) {
+      this.sendPacket(`T02thread:${formatRspThreadId(this.rtosCurrentTid)};`);
+    } else {
+      this.sendPacket('S02');
+    }
     this.onHalted?.(haltInfo);
   }
 
@@ -1223,6 +1364,9 @@ export class CortexMRspServer {
 
     if (!haltEvent || !this.running) return;
     this.stopPolling();
+    this.invalidateRtosCache();
+    await this.ensureRtosThreadsLoaded();
+    const tidHex = formatRspThreadId(this.rtosCurrentTid);
 
     if (haltEvent.reason === 'watchpoint' && haltEvent.watchAddr !== undefined) {
       const tag =
@@ -1231,13 +1375,343 @@ export class CortexMRspServer {
           : haltEvent.watchType === 'access'
             ? 'awatch'
             : 'watch';
-      this.sendPacket(`T05${tag}:${haltEvent.watchAddr.toString(16)};thread:01;`);
+      this.sendPacket(`T05${tag}:${haltEvent.watchAddr.toString(16)};thread:${tidHex};`);
     } else if (haltEvent.reason === 'hwbreak') {
-      this.sendPacket('T05hwbreak:;thread:01;');
+      this.sendPacket(`T05hwbreak:;thread:${tidHex};`);
     } else {
-      this.sendPacket('T05thread:01;');
+      this.sendPacket(`T05thread:${tidHex};`);
     }
     this.onHalted?.(haltEvent);
+  }
+
+  private invalidateRtosCache(): void {
+    this.rtosThreadsValid = false;
+    this.selectedGenTid = 0;
+  }
+
+  private isValidBoardSramAddr(addr: number, minSpan = 4): boolean {
+    const a = addr >>> 0;
+    if (a === 0 || (a & 3) !== 0) return false;
+    for (const r of this.hw.board.validSramRegions) {
+      if (a >= r.base && a + minSpan <= r.base + r.sizeBytes) return true;
+    }
+    return false;
+  }
+
+  private resolveSymbolName(addr: number): string | null {
+    const clean = (addr & ~1) >>> 0;
+    if (clean === 0 || this.rtosFnSymbols.length === 0) return null;
+    let lo = 0;
+    let hi = this.rtosFnSymbols.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const sym = this.rtosFnSymbols[mid];
+      if (clean < sym.start) {
+        hi = mid - 1;
+      } else if (clean >= sym.end) {
+        lo = mid + 1;
+      } else {
+        return sym.name;
+      }
+    }
+    return null;
+  }
+
+  private allocateRtosTid(addr: number): number {
+    const existing = this.rtosTidByAddr.get(addr);
+    if (existing !== undefined) return existing;
+    const tid = this.rtosNextTid++;
+    this.rtosTidByAddr.set(addr, tid);
+    return tid;
+  }
+
+  private formatThreadExtraSummary(th: CachedZephyrThread): string {
+    const parts: string[] = [th.state, `prio=${th.priority}`];
+    if (th.stackSize > 0) {
+      const pct = Math.min(100, Math.round((th.stackUsed / th.stackSize) * 100));
+      parts.push(`stack=${th.stackUsed}/${th.stackSize}B (${pct}%)`);
+    }
+    return parts.join(', ');
+  }
+
+  private buildThreadsXmlBytes(): Uint8Array {
+    const lines = ['<?xml version="1.0"?>', '<threads>'];
+    if (this.rtosThreads.length > 0) {
+      for (const th of this.rtosThreads) {
+        const idHex = formatRspThreadId(th.tid);
+        const summary = this.formatThreadExtraSummary(th);
+        lines.push(
+          `  <thread id="${idHex}" name="${escapeXmlAttr(th.name)}">${escapeXmlAttr(summary)}</thread>`
+        );
+      }
+    } else {
+      lines.push('  <thread id="1" name="Cortex-M Main">RUNNING</thread>');
+    }
+    lines.push('</threads>');
+    return textEncoder.encode(lines.join('\n'));
+  }
+
+  /**
+   * 停核后按需扫描 Zephyr `_kernel.threads` 链表与 `_kernel.cpus[0].current`，刷新线程视图快照。
+   * 未传入 `zephyrRtos` 或目标尚未初始化内核链表时静默回退到单线程，确保零回归。
+   */
+  public async ensureRtosThreadsLoaded(): Promise<readonly ZephyrRtosThreadInfo[]> {
+    if (this.rtosThreadsValid) {
+      return this.rtosThreads;
+    }
+    this.rtosThreadsValid = true;
+    this.rtosThreads = [];
+    this.rtosCurrentTid = 1;
+
+    if (this.rtosKernelAddr === null || this.rtosLayout === null) {
+      return this.rtosThreads;
+    }
+
+    const kernelAddr = this.rtosKernelAddr;
+    const layout = this.rtosLayout;
+
+    try {
+      await this.hw.withLock(async () => {
+        const curAddr = (await this.hw.transport.readU32((kernelAddr + layout.cpuCurrentOffset) >>> 0)) >>> 0;
+        const idleAddr = (await this.hw.transport.readU32((kernelAddr + layout.cpuIdleThreadOffset) >>> 0)) >>> 0;
+        if (!this.isValidBoardSramAddr(curAddr, 0x40)) {
+          return;
+        }
+
+        const walkList = async (headOffset: number): Promise<number[]> => {
+          const list: number[] = [];
+          const seen = new Set<number>();
+          let ptr = (await this.hw.transport.readU32((kernelAddr + headOffset) >>> 0)) >>> 0;
+          while (this.isValidBoardSramAddr(ptr, 0x40) && !seen.has(ptr) && list.length < 48) {
+            seen.add(ptr);
+            list.push(ptr);
+            ptr = (await this.hw.transport.readU32((ptr + layout.threadNextOffset) >>> 0)) >>> 0;
+          }
+          return list;
+        };
+
+        let threadAddrs: number[] = [];
+        if (this.rtosCalibratedThreadsOffset !== null) {
+          threadAddrs = await walkList(this.rtosCalibratedThreadsOffset);
+        } else {
+          // 始终扫描 _kernel 偏移候选区间并选择包含 curAddr 且节点数最多的链表，
+          // 防止提前命中仅含 1~2 个就绪节点的 ready_q.cache 而遗漏休眠/等待线程。
+          let bestOffset = layout.kernelThreadsOffset;
+          let bestList = await walkList(layout.kernelThreadsOffset);
+          let bestHasCur = bestList.includes(curAddr);
+
+          for (let off = 0x18; off <= 0x60; off += 4) {
+            if (off === layout.kernelThreadsOffset) continue;
+            const cand = await walkList(off);
+            const hasCur = cand.includes(curAddr);
+            if (!hasCur) continue;
+            if (!bestHasCur || cand.length > bestList.length) {
+              bestOffset = off;
+              bestList = cand;
+              bestHasCur = true;
+            }
+          }
+          threadAddrs = bestList;
+          if (bestHasCur) {
+            this.rtosCalibratedThreadsOffset = bestOffset;
+          }
+        }
+
+        if (!threadAddrs.includes(curAddr)) {
+          threadAddrs.unshift(curAddr);
+        }
+
+        let currentHardwareSp = 0;
+        try {
+          currentHardwareSp = await this.hw.readCoreRegister(13);
+        } catch {
+          currentHardwareSp = 0;
+        }
+
+        const readSpan = Math.min(
+          0x160,
+          Math.max(
+            layout.threadCalleeSavedOffset + 0x24,
+            layout.threadEntryOffset + 8,
+            layout.threadNextOffset + 4,
+            layout.threadNameOffset !== null ? layout.threadNameOffset + layout.threadNameMaxLen : 0,
+            layout.threadStackInfoOffset !== null ? layout.threadStackInfoOffset + 12 : 0,
+            layout.threadArchModeExcReturnOffset !== null ? layout.threadArchModeExcReturnOffset + 4 : 0
+          )
+        );
+        const alignedSpan = Math.ceil(readSpan / 4) * 4;
+
+        const snapshots: CachedZephyrThread[] = [];
+        for (const addr of threadAddrs) {
+          let raw: Uint8Array;
+          try {
+            raw = await this.hw.readMemory(addr, alignedSpan);
+          } catch {
+            continue;
+          }
+          const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+          const isCurrent = addr === curAddr;
+          const prio = layout.threadPrioOffset < raw.byteLength ? dv.getInt8(layout.threadPrioOffset) : 0;
+          const stateRaw =
+            layout.threadStateOffset < raw.byteLength ? raw[layout.threadStateOffset] : 0;
+          const state = decodeZephyrThreadState(stateRaw, isCurrent);
+
+          let name = '';
+          if (layout.threadNameOffset !== null && layout.threadNameOffset < raw.byteLength) {
+            const maxLen = Math.min(layout.threadNameMaxLen, raw.byteLength - layout.threadNameOffset);
+            let end = 0;
+            while (end < maxLen && raw[layout.threadNameOffset + end] !== 0) {
+              const ch = raw[layout.threadNameOffset + end];
+              if (ch < 0x20 || ch > 0x7e) {
+                end = 0;
+                break;
+              }
+              end++;
+            }
+            if (end > 0) {
+              name = textDecoder.decode(
+                raw.subarray(layout.threadNameOffset, layout.threadNameOffset + end)
+              ).trim();
+            }
+          }
+          if (!name && addr === idleAddr) {
+            name = 'idle';
+          }
+          if (!name && layout.threadEntryOffset + 4 <= raw.byteLength) {
+            const entryPtr = dv.getUint32(layout.threadEntryOffset, true);
+            const symName = this.resolveSymbolName(entryPtr);
+            if (symName) {
+              name = symName === 'bg_thread_main' ? 'main' : symName;
+            }
+          }
+          if (!name) {
+            name = `thread_${addr.toString(16)}`;
+          }
+
+          let stackStart = 0;
+          let stackSize = 0;
+          let stackUsed = 0;
+          if (layout.threadStackInfoOffset !== null && layout.threadStackInfoOffset + 8 <= raw.byteLength) {
+            const stStart = dv.getUint32(layout.threadStackInfoOffset, true);
+            const stSize = dv.getUint32(layout.threadStackInfoOffset + 4, true);
+            if (this.isValidBoardSramAddr(stStart, 4) && stSize >= 64 && stSize <= 256 * 1024) {
+              stackStart = stStart;
+              stackSize = stSize;
+              const sp = isCurrent
+                ? currentHardwareSp
+                : layout.threadCalleeSavedOffset + 0x24 <= raw.byteLength
+                  ? dv.getUint32(layout.threadCalleeSavedOffset + 0x20, true)
+                  : 0;
+              const stackTop = (stStart + stSize) >>> 0;
+              if (sp >= stStart && sp <= stackTop) {
+                stackUsed = (stackTop - sp) >>> 0;
+              }
+            }
+          }
+
+          const tid = this.allocateRtosTid(addr);
+          if (isCurrent) {
+            this.rtosCurrentTid = tid;
+          }
+          snapshots.push({
+            tid,
+            addr,
+            name,
+            state,
+            priority: prio,
+            isCurrent,
+            stackStart,
+            stackSize,
+            stackUsed,
+          });
+        }
+
+        // 将当前运行线程排在列表首位，其余按优先级升序（数值越小越优先）排列，提升 CALL STACK 可读性
+        snapshots.sort((a, b) => {
+          if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+          if (a.priority !== b.priority) return a.priority - b.priority;
+          return a.tid - b.tid;
+        });
+        this.rtosThreads = snapshots;
+      });
+    } catch (err) {
+      this.onLog?.(
+        `[Zephyr RTOS] 线程扫描降级单线程: ${err instanceof Error ? err.message : String(err)}`
+      );
+      this.rtosThreads = [];
+      this.rtosCurrentTid = 1;
+    }
+
+    return this.rtosThreads;
+  }
+
+  /**
+   * 从 Zephyr 挂起/就绪线程的 `k_thread.callee_saved` (r4..r11, psp) 与 `psp` 指向的
+   * ARMv7-M 硬件异常栈帧 (r0..r3, r12, lr, pc, xpsr) 还原完整 17 个核心寄存器。
+   */
+  private async readSuspendedThreadRegs17(thread: CachedZephyrThread): Promise<Uint32Array> {
+    if (thread.regs) return thread.regs;
+    const layout = this.rtosLayout;
+    if (!layout) {
+      return this.hw.withLock(() => this.hw.readCoreRegisters17());
+    }
+
+    const regs = new Uint32Array(17);
+    await this.hw.withLock(async () => {
+      const csBytes = await this.hw.readMemory(
+        (thread.addr + layout.threadCalleeSavedOffset) >>> 0,
+        36
+      );
+      const csDv = new DataView(csBytes.buffer, csBytes.byteOffset, csBytes.byteLength);
+      // struct _callee_saved: v1..v8 (r4..r11), psp
+      for (let i = 0; i < 8; i++) {
+        regs[4 + i] = csDv.getUint32(i * 4, true);
+      }
+      const psp = csDv.getUint32(32, true);
+      if (!this.isValidBoardSramAddr(psp, 32)) {
+        regs[13] = psp;
+        return;
+      }
+
+      // ARMv7-M 硬件压栈顺序：r0, r1, r2, r3, r12, lr, pc, xpsr
+      const esfBytes = await this.hw.readMemory(psp, 32);
+      const esfDv = new DataView(esfBytes.buffer, esfBytes.byteOffset, esfBytes.byteLength);
+      regs[0] = esfDv.getUint32(0, true);
+      regs[1] = esfDv.getUint32(4, true);
+      regs[2] = esfDv.getUint32(8, true);
+      regs[3] = esfDv.getUint32(12, true);
+      regs[12] = esfDv.getUint32(16, true);
+      regs[14] = esfDv.getUint32(20, true); // LR
+      regs[15] = esfDv.getUint32(24, true); // PC
+      regs[16] = esfDv.getUint32(28, true); // xPSR
+
+      let esfSize = 0x20;
+      if (layout.threadArchModeExcReturnOffset !== null) {
+        try {
+          const excByte = await this.hw.readMemory(
+            (thread.addr + layout.threadArchModeExcReturnOffset) >>> 0,
+            1
+          );
+          // EXC_RETURN bit 4 == 0 表示存在扩展 FPU 栈帧 (+72B => 总计 0x68 字节)
+          if ((excByte[0] & 0x10) === 0) {
+            esfSize = 0x68;
+          }
+        } catch {
+          // 忽略，保留基础 32B ESF
+        }
+      }
+      const alignPad = (regs[16] & 0x200) !== 0 ? 4 : 0;
+      regs[13] = (psp + esfSize + alignPad) >>> 0;
+    });
+
+    thread.regs = regs;
+    return regs;
+  }
+
+  private getSelectedNonCurrentThread(): CachedZephyrThread | null {
+    if (this.rtosThreads.length === 0) return null;
+    if (this.selectedGenTid === 0 || this.selectedGenTid === this.rtosCurrentTid) return null;
+    return this.rtosThreads.find((t) => t.tid === this.selectedGenTid && !t.isCurrent) ?? null;
   }
 
   private async dispatchCommand(cmd: string): Promise<string | Uint8Array | null> {
@@ -1251,7 +1725,8 @@ export class CortexMRspServer {
 
     // 2. 能力探测
     if (cmd.startsWith('qSupported')) {
-      return 'PacketSize=1000;hwbreak+;swbreak+;QStartNoAckMode+;qXfer:features:read+;qXfer:memory-map:read+;vContSupported+';
+      const threadsFeature = this.rtosKernelAddr !== null ? ';qXfer:threads:read+' : '';
+      return `PacketSize=1000;hwbreak+;swbreak+;QStartNoAckMode+;qXfer:features:read+;qXfer:memory-map:read+${threadsFeature};vContSupported+`;
     }
 
     // 3. qXfer XML 读取
@@ -1261,24 +1736,55 @@ export class CortexMRspServer {
     if (cmd.startsWith('qXfer:memory-map:read:')) {
       return this.handleQXferRead(cmd.slice('qXfer:memory-map:read:'.length), '', this.memoryMapXmlBytes);
     }
+    if (cmd.startsWith('qXfer:threads:read:')) {
+      await this.ensureRtosThreadsLoaded();
+      return this.handleQXferRead(cmd.slice('qXfer:threads:read:'.length), '', this.buildThreadsXmlBytes());
+    }
 
-    // 4. 停止原因与线程查询
+    // 4. 停止原因与线程查询（支持 Zephyr RTOS 多线程视图）
     if (cmd === '?') {
-      return 'T05thread:01;';
+      await this.ensureRtosThreadsLoaded();
+      return `T05thread:${formatRspThreadId(this.rtosCurrentTid)};`;
     }
     if (cmd === 'qAttached' || cmd.startsWith('qAttached:')) {
       return '1';
     }
     if (cmd === 'qC') {
-      return 'QC01';
+      await this.ensureRtosThreadsLoaded();
+      return `QC${formatRspThreadId(this.rtosCurrentTid)}`;
     }
     if (cmd === 'qfThreadInfo') {
+      await this.ensureRtosThreadsLoaded();
+      if (this.rtosThreads.length > 0) {
+        return `m${this.rtosThreads.map((t) => formatRspThreadId(t.tid)).join(',')}`;
+      }
       return 'm01';
     }
     if (cmd === 'qsThreadInfo') {
       return 'l';
     }
-    if (cmd.startsWith('Hg') || cmd.startsWith('Hc')) {
+    if (cmd.startsWith('qThreadExtraInfo,')) {
+      await this.ensureRtosThreadsLoaded();
+      const tid = parseRspThreadId(cmd.slice('qThreadExtraInfo,'.length));
+      const found = this.rtosThreads.find((t) => t.tid === tid);
+      if (found) {
+        return stringToHex(`${found.name} [${this.formatThreadExtraSummary(found)}]`);
+      }
+      return '';
+    }
+    if (cmd.startsWith('T') && cmd.length > 1) {
+      await this.ensureRtosThreadsLoaded();
+      const tid = parseRspThreadId(cmd.slice(1));
+      if (this.rtosThreads.length === 0) {
+        return tid === 1 ? 'OK' : 'E01';
+      }
+      return this.rtosThreads.some((t) => t.tid === tid) ? 'OK' : 'E01';
+    }
+    if (cmd.startsWith('Hg')) {
+      this.selectedGenTid = parseRspThreadId(cmd.slice(2));
+      return 'OK';
+    }
+    if (cmd.startsWith('Hc')) {
       return 'OK';
     }
     if (cmd === 'vMustReplyEmpty' || cmd === 'qTStatus' || cmd === 'qOffsets') {
@@ -1291,9 +1797,13 @@ export class CortexMRspServer {
       return 'vCont;c;C;s;S;t';
     }
 
-    // 5. 寄存器批量与单个读写
+    // 5. 寄存器批量与单个读写（非当前挂起线程透明还原 Zephyr 上下文）
     if (cmd === 'g') {
-      const regs = await this.hw.withLock(() => this.hw.readCoreRegisters17());
+      await this.ensureRtosThreadsLoaded();
+      const suspended = this.getSelectedNonCurrentThread();
+      const regs = suspended
+        ? await this.readSuspendedThreadRegs17(suspended)
+        : await this.hw.withLock(() => this.hw.readCoreRegisters17());
       let hex = '';
       for (let i = 0; i < 17; i++) {
         hex += u32ToLeHex(regs[i]);
@@ -1301,6 +1811,10 @@ export class CortexMRspServer {
       return hex;
     }
     if (cmd.startsWith('G')) {
+      await this.ensureRtosThreadsLoaded();
+      if (this.getSelectedNonCurrentThread()) {
+        return 'E01';
+      }
       const body = cmd.slice(1);
       if (body.length < 8 || body.length % 8 !== 0) return 'E01';
       const count = Math.min(17, body.length / 8);
@@ -1314,10 +1828,23 @@ export class CortexMRspServer {
     if (cmd.startsWith('p')) {
       const regNum = Number.parseInt(cmd.slice(1), 16);
       if (!VALID_SINGLE_REG_SELS.has(regNum)) return '';
+      await this.ensureRtosThreadsLoaded();
+      const suspended = this.getSelectedNonCurrentThread();
+      if (suspended) {
+        const regs = await this.readSuspendedThreadRegs17(suspended);
+        if (regNum >= 0 && regNum < 17) {
+          return u32ToLeHex(regs[regNum]);
+        }
+        return u32ToLeHex(0);
+      }
       const val = await this.hw.withLock(() => this.hw.readCoreRegister(regNum));
       return u32ToLeHex(val);
     }
     if (cmd.startsWith('P')) {
+      await this.ensureRtosThreadsLoaded();
+      if (this.getSelectedNonCurrentThread()) {
+        return 'E01';
+      }
       const eq = cmd.indexOf('=');
       if (eq < 2) return 'E01';
       const regNum = Number.parseInt(cmd.slice(1, eq), 16);
@@ -1386,8 +1913,10 @@ export class CortexMRspServer {
       }
       if (op === 't') {
         this.stopPolling();
+        this.invalidateRtosCache();
         await this.hw.withLock(() => this.hw.haltCore());
-        return 'T05thread:01;';
+        await this.ensureRtosThreadsLoaded();
+        return `T05thread:${formatRspThreadId(this.rtosCurrentTid)};`;
       }
       return '';
     }
@@ -1506,6 +2035,7 @@ export class CortexMRspServer {
   }
 
   private async continueTarget(addr?: number): Promise<void> {
+    this.invalidateRtosCache();
     await this.hw.withLock(async () => {
       if (addr !== undefined) {
         await this.hw.writeCoreRegister(15, addr);
@@ -1517,6 +2047,7 @@ export class CortexMRspServer {
 
   private async stepTarget(addr?: number): Promise<string> {
     this.stopPolling();
+    this.invalidateRtosCache();
     const haltEvent = await this.hw.withLock(async () => {
       if (addr !== undefined) {
         await this.hw.writeCoreRegister(15, addr);
@@ -1526,8 +2057,9 @@ export class CortexMRspServer {
       const xpsr = await this.hw.readCoreRegister(16);
       return { signal: 5, reason: 'step' as const, pc, xpsr };
     });
+    await this.ensureRtosThreadsLoaded();
     this.onHalted?.(haltEvent);
-    return 'T05thread:01;';
+    return `T05thread:${formatRspThreadId(this.rtosCurrentTid)};`;
   }
 
   private async handleMonitorCommand(hexCmd: string): Promise<string> {
@@ -1542,16 +2074,38 @@ export class CortexMRspServer {
 
     if (normalized === 'reset halt' || normalized === 'reset_halt') {
       this.stopPolling();
+      this.invalidateRtosCache();
       await this.hw.withLock(() => this.hw.resetHalt());
       output = `Target ${this.hw.board.mcu} reset and halted.\n`;
     } else if (normalized === 'reset' || normalized === 'reset run') {
       this.stopPolling();
+      this.invalidateRtosCache();
       await this.hw.withLock(() => this.hw.resetRun());
       output = `Target ${this.hw.board.mcu} reset.\n`;
     } else if (normalized === 'halt') {
       this.stopPolling();
+      this.invalidateRtosCache();
       await this.hw.withLock(() => this.hw.haltCore());
       output = `Target ${this.hw.board.mcu} halted.\n`;
+    } else if (normalized === 'threads') {
+      this.invalidateRtosCache();
+      await this.ensureRtosThreadsLoaded();
+      if (this.rtosThreads.length === 0) {
+        output = 'No Zephyr RTOS threads detected (bare-metal or kernel not initialized).\n';
+      } else {
+        const lines = ['TID  NAME                  STATE       PRIO  STACK             TCB'];
+        for (const th of this.rtosThreads) {
+          const mark = th.isCurrent ? '*' : ' ';
+          const stackStr =
+            th.stackSize > 0
+              ? `${th.stackUsed}/${th.stackSize}B (${Math.min(100, Math.round((th.stackUsed / th.stackSize) * 100))}%)`
+              : '-';
+          lines.push(
+            `${mark}${String(th.tid).padEnd(3)} ${th.name.slice(0, 20).padEnd(21)} ${th.state.padEnd(11)} ${String(th.priority).padStart(4)}  ${stackStr.padEnd(17)} ${formatHex32(th.addr)}`
+          );
+        }
+        output = lines.join('\n') + '\n';
+      }
     } else if (normalized === 'fault') {
       const report = await this.hw.withLock(() => this.hw.readFaultReport());
       output = [
@@ -1587,7 +2141,7 @@ export class CortexMRspServer {
       );
       output = lines.join('\n') + '\n';
     } else {
-      output = `Unknown monitor command: ${textCmd}\nSupported: reset halt | reset | halt | fault | regs\n`;
+      output = `Unknown monitor command: ${textCmd}\nSupported: reset halt | reset | halt | threads | fault | regs\n`;
     }
 
     // GDB qRcmd 标准响应：先发一条 O<hex> 控制台输出，再返回 OK

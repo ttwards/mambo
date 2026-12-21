@@ -17,12 +17,17 @@ on:
         description: 'Force compile arm-none-eabi-gdb Wasm from upstream source instead of using verified prebuilt npm package'
         type: boolean
         default: false
+      build_tracing_sdks:
+        description: 'Also build optional -tracing Board SDK variants with CONFIG_SEGGER_SYSTEMVIEW=y'
+        type: boolean
+        default: true
   push:
     branches: [master]
     paths:
       - 'west.yml'
       - 'boards/**'
       - 'tools/mambo-ide/upstream-pins.json'
+      - 'tools/mambo-ide/configs/**'
       - 'tools/mambo-ide/scripts/export_board_sdk.mjs'
       - '.github/workflows/release-wasm-sdk.yml'
 
@@ -53,12 +58,22 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Fetch verified upstream LLVM + GDB Wasm packages (fast path)
+      - name: Fetch verified upstream LLVM + GDB Wasm & Perfetto UI packages (fast path)
         if: github.event_name != 'workflow_dispatch' || inputs.rebuild_toolchain != true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir -p "${{ runner.temp }}/release-cache"
+          gh release download "${{ env.WASM_RELEASE_TAG }}" \
+            --repo "${{ github.repository }}" \
+            --dir "${{ runner.temp }}/release-cache" \
+            --clobber || true
           node tools/mambo-ide/scripts/fetch_upstream_toolchains.mjs \
             --pins tools/mambo-ide/upstream-pins.json \
-            --out-dir "${{ runner.temp }}/wasm-out"
+            --out-dir "${{ runner.temp }}/wasm-out" \
+            --perfetto-out-dir "${{ runner.temp }}/perfetto-ui" \
+            --release-cache-dir "${{ runner.temp }}/release-cache" \
+            --mirror-perfetto-archive
 
       - name: Install source build dependencies (manual rebuild only)
         if: github.event_name == 'workflow_dispatch' && inputs.rebuild_toolchain == true
@@ -113,7 +128,7 @@ jobs:
           tag_name: ${{ env.WASM_RELEASE_TAG }}
           name: Mambo Wasm Toolchain v1
           body: |
-            Verified ARM LLVM (Clang + LLD + binutils) & GDB Wasm toolchain assets pinned in `tools/mambo-ide/upstream-pins.json`.
+            Verified ARM LLVM (Clang + LLD + binutils), GDB Wasm toolchain, and Perfetto UI static archive mirror pinned in `tools/mambo-ide/upstream-pins.json`.
           files: |
             ${{ runner.temp }}/wasm-out/*
         env:
@@ -255,10 +270,117 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-board-sdk-tracing:
+    name: Export Board SDK (${{ matrix.board }}-tracing)
+    needs: [prepare-wasm-toolchain]
+    if: always() && needs.prepare-wasm-toolchain.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.build_tracing_sdks != false) && !(github.event_name == 'workflow_dispatch' && inputs.build_gdb_wasm == true && inputs.rebuild_toolchain == false)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: robomaster_board_c
+            sample: samples/motor/dji_m3508_demo
+          - board: robomaster_board_a
+            sample: samples/motor/dji_m3508_demo
+          - board: dm_mc02
+            sample: samples/motor/dm_demo
+    steps:
+      - name: Checkout Mambo repository
+        uses: actions/checkout@v4
+        with:
+          path: mambo
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Zephyr host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git cmake ninja-build gperf ccache dfu-util \
+            device-tree-compiler wget python3-dev python3-pip \
+            python3-setuptools python3-wheel xz-utils file make \
+            gcc gcc-multilib g++-multilib libsdl2-dev libmagic1 gzip
+
+      - name: Install West
+        run: |
+          pip install --upgrade pip
+          pip install west
+
+      - name: Cache Zephyr SDK and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ~/.local/share/zephyr-sdk
+          key: ${{ runner.os }}-zephyr-sdk-${{ hashFiles('mambo/west.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-zephyr-sdk-
+
+      - name: Initialize West workspace
+        run: |
+          west init -l mambo
+          west update
+          west zephyr-export
+          pip install -r zephyr/scripts/requirements.txt
+
+      - name: Install arm-zephyr-eabi SDK
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          west sdk install --install-base ~/.local/share/zephyr-sdk \
+            -t arm-zephyr-eabi \
+            --personal-access-token "$GITHUB_TOKEN"
+
+      - name: Download wasm toolchain artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-toolchain-v1
+          path: ${{ runner.temp }}/wasm-toolchain
+
+      - name: Build board sample with SystemView tracing overlay
+        run: |
+          west build -b "${{ matrix.board }}" "mambo/${{ matrix.sample }}" --pristine -- \
+            -DEXTRA_CONF_FILE="${{ github.workspace }}/mambo/tools/mambo-ide/configs/tracing.conf"
+
+      - name: Export 3-tier transparent Board SDK (-tracing variant)
+        run: |
+          gzip -d -c "${{ runner.temp }}/wasm-toolchain/llvm-arm.wasm.gz" > "${{ runner.temp }}/wasm-toolchain/llvm-arm.wasm"
+          variant_dir="${{ matrix.board }}-tracing"
+          mkdir -p "${{ runner.temp }}/sdk-out/${variant_dir}"
+          node mambo/tools/mambo-ide/scripts/export_board_sdk.mjs \
+            --workspace "${{ github.workspace }}" \
+            --build-dir "${{ github.workspace }}/build" \
+            --board "${{ matrix.board }}" \
+            --out "${{ runner.temp }}/sdk-out/${variant_dir}" \
+            --wasm "${{ runner.temp }}/wasm-toolchain/llvm-arm.wasm" \
+            --clang-res "${{ runner.temp }}/wasm-toolchain/clang-res-bundle.json.gz"
+          tar -czf "${{ runner.temp }}/sdk-${variant_dir}.tar.gz" \
+            -C "${{ runner.temp }}/sdk-out" "${variant_dir}"
+          mv "${{ runner.temp }}/sdk-${variant_dir}.tar.gz" \
+            "${{ runner.temp }}/sdk-out/${variant_dir}/sdk-${variant_dir}.tar.gz"
+
+      - name: Upload per-board tracing SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: board-sdk-${{ matrix.board }}-tracing
+          path: ${{ runner.temp }}/sdk-out/${{ matrix.board }}-tracing/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish-board-sdk-release:
     name: Publish web-sdk-latest release
-    needs: [build-board-sdk]
-    if: always() && needs.build-board-sdk.result == 'success'
+    needs: [build-board-sdk, build-board-sdk-tracing]
+    if: always() && needs.build-board-sdk.result == 'success' && needs.build-board-sdk-tracing.result != 'cancelled'
     runs-on: ubuntu-22.04
     steps:
       - name: Download all board SDK artifacts
@@ -278,6 +400,19 @@ jobs:
                 cp "${src}/${f}" "${{ runner.temp }}/release-assets/${board}-${f}"
               fi
             done
+
+            tracing_board="${board}-tracing"
+            tracing_src="${{ runner.temp }}/all-sdks/board-sdk-${tracing_board}"
+            if [ -f "${tracing_src}/sdk-${tracing_board}.tar.gz" ]; then
+              cp "${tracing_src}/sdk-${tracing_board}.tar.gz" "${{ runner.temp }}/release-assets/"
+              for f in manifest.json isa-runtime.bin.gz sdk-sources.json.gz prewarmed-objs.bin.gz; do
+                if [ -f "${tracing_src}/${f}" ]; then
+                  cp "${tracing_src}/${f}" "${{ runner.temp }}/release-assets/${tracing_board}-${f}"
+                fi
+              done
+            else
+              echo "Optional tracing SDK variant not present for ${board}; skipping."
+            fi
           done
           (cd "${{ runner.temp }}/release-assets" && sha256sum * > SHA256SUMS.txt)
           ls -lh "${{ runner.temp }}/release-assets"
@@ -288,7 +423,8 @@ jobs:
           tag_name: ${{ env.SDK_RELEASE_TAG }}
           name: Mambo Web Board SDK (Latest)
           body: |
-            3-tier transparent Board SDK bundles for `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02`.
+            3-tier transparent Board SDK bundles for `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02`
+            (including optional `-tracing` variants built with `CONFIG_SEGGER_SYSTEMVIEW=y` when available).
             Each compressed tier artifact is kept strictly under 25 MB for Cloudflare Pages and GitHub Pages compatibility.
           files: ${{ runner.temp }}/release-assets/*
         env:

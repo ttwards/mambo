@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
 /**
- * Fetch and verify pinned upstream prebuilt Wasm toolchains from npm:
+ * Fetch and verify pinned upstream prebuilt Wasm toolchains and static UI bundles:
  *  - microbit-clang-wasm -> llvm-arm.wasm.gz (WASI preview1 core) + clang-res-bundle.json.gz
  *  - arm-none-eabi-gdb-wasm -> gdb.wasm.gz + gdb.js + gdb-licenses.tar.gz + gdb-manifest.json
+ *  - google/perfetto (perfetto-ui.zip, optional via --perfetto-out-dir / --perfetto-only) -> static Perfetto UI
  *
  * Every upstream binary is strictly verified against SHA-256 hashes in upstream-pins.json.
+ * Optional `--release-cache-dir <dir>` reuses verified mirror assets from GitHub Releases
+ * when decompressed/raw SHA-256 hashes match upstream-pins.json, falling back to upstream
+ * npm/GitHub downloads whenever an asset is missing or pinned hashes changed.
  * Optional `--smoke-test` compiles Cortex-M4F + Cortex-M7DP code, links with ld.lld, runs
- * llvm-objcopy + llvm-size via our WASI host, and verifies the gdb.wasm magic header.
+ * llvm-objcopy + llvm-size via our WASI host, verifies the gdb.wasm magic header, and
+ * validates extracted Perfetto UI artifacts when enabled.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -21,6 +26,7 @@ import zlib from 'node:zlib';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_PINS_PATH = path.resolve(__dirname, '..', 'upstream-pins.json');
+const MAX_STATIC_FILE_BYTES = 25 * 1024 * 1024;
 
 function parseArgs(argv) {
   const args = {};
@@ -47,6 +53,196 @@ function sha256File(filePath) {
 
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function sameSha256(a, b) {
+  return Boolean(a && b) && String(a).toLowerCase() === String(b).toLowerCase();
+}
+
+function readJsonIfExists(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function tryReuseLlvmFromReleaseCache({ releaseCacheDir, llvmPin, outDir, keepUncompressed }) {
+  if (!releaseCacheDir || !fs.existsSync(releaseCacheDir)) return null;
+
+  const cachedWasmGzPath = path.join(releaseCacheDir, 'llvm-arm.wasm.gz');
+  const cachedResGzPath = path.join(releaseCacheDir, 'clang-res-bundle.json.gz');
+  if (!fs.existsSync(cachedWasmGzPath) || !fs.existsSync(cachedResGzPath)) {
+    return null;
+  }
+
+  const expectedCoreSha = llvmPin.files['gen/llvm.core.wasm']?.sha256;
+  const expectedResTarSha = llvmPin.files['gen/llvm-resources.tar']?.sha256;
+  const llvmSpec = `${llvmPin.package}@${llvmPin.version}`;
+
+  let wasmGz;
+  let wasmRaw;
+  let resGz;
+  let resBundle;
+  try {
+    wasmGz = fs.readFileSync(cachedWasmGzPath);
+    wasmRaw = zlib.gunzipSync(wasmGz);
+    resGz = fs.readFileSync(cachedResGzPath);
+    resBundle = JSON.parse(zlib.gunzipSync(resGz).toString('utf8'));
+  } catch (err) {
+    console.warn(
+      `[fetch_upstream_toolchains] Release cache LLVM archive unreadable (${err instanceof Error ? err.message : err}); falling back to npm.`
+    );
+    return null;
+  }
+
+  const actualCoreSha = sha256Buffer(wasmRaw);
+  if (!sameSha256(actualCoreSha, expectedCoreSha)) {
+    console.log(
+      `[fetch_upstream_toolchains] Release cache llvm-arm.wasm.gz mismatch (got ${actualCoreSha.slice(0, 12)}, expected ${String(expectedCoreSha).slice(0, 12)}); falling back to npm.`
+    );
+    return null;
+  }
+
+  if (resBundle?.source !== `npm:${llvmSpec}`) {
+    console.log(
+      `[fetch_upstream_toolchains] Release cache clang-res-bundle.json.gz source mismatch (got ${resBundle?.source || 'unknown'}, expected npm:${llvmSpec}); falling back to npm.`
+    );
+    return null;
+  }
+  if (!resBundle.resourceDir || !resBundle.files || Object.keys(resBundle.files).length < 50) {
+    console.log('[fetch_upstream_toolchains] Release cache clang-res-bundle.json.gz incomplete; falling back to npm.');
+    return null;
+  }
+  if (resBundle.resourcesTarSha256 && !sameSha256(resBundle.resourcesTarSha256, expectedResTarSha)) {
+    console.log(
+      '[fetch_upstream_toolchains] Release cache clang-res-bundle.json.gz resourcesTarSha256 mismatch; falling back to npm.'
+    );
+    return null;
+  }
+
+  const cachedManifest = readJsonIfExists(path.join(releaseCacheDir, 'toolchain-manifest.json'));
+  const cachedLlvmMeta = cachedManifest?.llvmArm;
+  if (cachedLlvmMeta?.upstreamFiles?.['gen/llvm-resources.tar']) {
+    if (!sameSha256(cachedLlvmMeta.upstreamFiles['gen/llvm-resources.tar'], expectedResTarSha)) {
+      console.log(
+        '[fetch_upstream_toolchains] Release cache toolchain-manifest.json llvm-resources.tar SHA-256 mismatch; falling back to npm.'
+      );
+      return null;
+    }
+  }
+  if (cachedLlvmMeta?.outputs?.['clang-res-bundle.json.gz']) {
+    if (!sameSha256(sha256Buffer(resGz), cachedLlvmMeta.outputs['clang-res-bundle.json.gz'])) {
+      console.log(
+        '[fetch_upstream_toolchains] Release cache clang-res-bundle.json.gz failed manifest integrity check; falling back to npm.'
+      );
+      return null;
+    }
+  }
+
+  if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+    throw new Error(
+      `Cached llvm-arm.wasm.gz exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+    );
+  }
+
+  if (keepUncompressed) {
+    fs.writeFileSync(path.join(outDir, 'llvm-arm.wasm'), wasmRaw);
+  }
+  fs.writeFileSync(path.join(outDir, 'llvm-arm.wasm.gz'), wasmGz);
+  fs.writeFileSync(path.join(outDir, 'clang-res-bundle.json.gz'), resGz);
+
+  const cachedLic = path.join(releaseCacheDir, 'llvm-LICENSES.txt');
+  if (fs.existsSync(cachedLic)) {
+    fs.copyFileSync(cachedLic, path.join(outDir, 'llvm-LICENSES.txt'));
+  }
+
+  const wasmGzSha = sha256Buffer(wasmGz);
+  const resGzSha = sha256Buffer(resGz);
+  console.log(
+    `[fetch_upstream_toolchains] Reused verified release cache for ${llvmSpec} (skipped npm pack): llvm-arm.wasm.gz=${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB, clang-res-bundle.json.gz=${(resGz.byteLength / 1024).toFixed(1)} KB (${resBundle.fileCount || Object.keys(resBundle.files).length} headers, clang ${resBundle.resourceVersion || 'unknown'})`
+  );
+
+  return {
+    source: 'release-cache',
+    wasmGzSha,
+    resGzSha,
+  };
+}
+
+function tryReuseGdbFromReleaseCache({ releaseCacheDir, gdbPin, outDir }) {
+  if (!releaseCacheDir || !fs.existsSync(releaseCacheDir)) return null;
+
+  const cachedWasmGzPath = path.join(releaseCacheDir, 'gdb.wasm.gz');
+  const cachedJsPath = path.join(releaseCacheDir, 'gdb.js');
+  if (!fs.existsSync(cachedWasmGzPath) || !fs.existsSync(cachedJsPath)) {
+    return null;
+  }
+
+  const expectedWasmSha = gdbPin.files['dist/gdb.wasm']?.sha256;
+  const expectedJsSha = gdbPin.files['dist/gdb.js']?.sha256;
+  const gdbSpec = `${gdbPin.package}@${gdbPin.version}`;
+
+  let gdbWasmGz;
+  let gdbWasmRaw;
+  let gdbJsBuf;
+  try {
+    gdbWasmGz = fs.readFileSync(cachedWasmGzPath);
+    gdbWasmRaw = zlib.gunzipSync(gdbWasmGz);
+    gdbJsBuf = fs.readFileSync(cachedJsPath);
+  } catch (err) {
+    console.warn(
+      `[fetch_upstream_toolchains] Release cache GDB archive unreadable (${err instanceof Error ? err.message : err}); falling back to npm.`
+    );
+    return null;
+  }
+
+  const actualWasmSha = sha256Buffer(gdbWasmRaw);
+  const actualJsSha = sha256Buffer(gdbJsBuf);
+  if (!sameSha256(actualWasmSha, expectedWasmSha) || !sameSha256(actualJsSha, expectedJsSha)) {
+    console.log(
+      `[fetch_upstream_toolchains] Release cache GDB SHA-256 mismatch (wasm=${actualWasmSha.slice(0, 12)}, js=${actualJsSha.slice(0, 12)}); falling back to npm.`
+    );
+    return null;
+  }
+
+  fs.writeFileSync(path.join(outDir, 'gdb.wasm.gz'), gdbWasmGz);
+  fs.writeFileSync(path.join(outDir, 'gdb.js'), gdbJsBuf);
+
+  const gdbWasmGzSha = sha256Buffer(gdbWasmGz);
+  const gdbFilesMeta = {
+    'gdb.wasm.gz': { size: gdbWasmGz.byteLength, sha256: gdbWasmGzSha },
+    'gdb.js': { size: gdbJsBuf.byteLength, sha256: actualJsSha },
+  };
+
+  const cachedLicTar = path.join(releaseCacheDir, 'gdb-licenses.tar.gz');
+  if (fs.existsSync(cachedLicTar)) {
+    const outLicTar = path.join(outDir, 'gdb-licenses.tar.gz');
+    fs.copyFileSync(cachedLicTar, outLicTar);
+    gdbFilesMeta['gdb-licenses.tar.gz'] = {
+      size: fs.statSync(outLicTar).size,
+      sha256: sha256File(outLicTar),
+    };
+  }
+
+  const gdbManifest = {
+    schemaVersion: 1,
+    source: `npm:${gdbSpec}`,
+    upstream: gdbPin.upstream,
+    files: gdbFilesMeta,
+  };
+  fs.writeFileSync(path.join(outDir, 'gdb-manifest.json'), JSON.stringify(gdbManifest, null, 2) + '\n', 'utf8');
+
+  console.log(
+    `[fetch_upstream_toolchains] Reused verified release cache for ${gdbSpec} (skipped npm pack): gdb.wasm.gz=${(gdbWasmGz.byteLength / 1024 / 1024).toFixed(2)} MB, gdb.js=${(gdbJsBuf.byteLength / 1024).toFixed(1)} KB`
+  );
+
+  return {
+    source: 'release-cache',
+    gdbWasmGzSha,
+    gdbJsSha: actualJsSha,
+  };
 }
 
 function verifyFileSha256(filePath, expectedSha256, label) {
@@ -80,6 +276,175 @@ function npmPackAndExtract(pkgSpec, workDir) {
     throw new Error(`Extracted tarball for ${pkgSpec} missing package/ directory`);
   }
   return pkgRoot;
+}
+
+function extractZipArchive(zipPath, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+  const extractors = [
+    ['unzip', ['-q', '-o', zipPath, '-d', destDir]],
+    ['python3', ['-m', 'zipfile', '-e', zipPath, destDir]],
+    ['tar', ['-xf', zipPath, '-C', destDir]],
+  ];
+  let lastErr = null;
+  for (const [cmd, cmdArgs] of extractors) {
+    try {
+      execFileSync(cmd, cmdArgs);
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `Failed to extract zip archive ${zipPath}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
+  );
+}
+
+function resolvePerfettoExtractRoot(extractDir) {
+  if (fs.existsSync(path.join(extractDir, 'index.html'))) {
+    return extractDir;
+  }
+  const entries = fs
+    .readdirSync(extractDir, { withFileTypes: true })
+    .filter((ent) => ent.name !== '__MACOSX' && !ent.name.startsWith('.'));
+  if (entries.length === 1 && entries[0].isDirectory()) {
+    const nested = path.join(extractDir, entries[0].name);
+    if (fs.existsSync(path.join(nested, 'index.html'))) {
+      return nested;
+    }
+  }
+  return extractDir;
+}
+
+function verifyPerfettoUiDir(perfettoOutDir) {
+  const indexPath = path.join(perfettoOutDir, 'index.html');
+  if (!fs.existsSync(indexPath) || fs.statSync(indexPath).size === 0) {
+    throw new Error(`Perfetto UI validation failed: missing index.html at ${indexPath}`);
+  }
+
+  let fileCount = 0;
+  let totalBytes = 0;
+  let maxFileBytes = 0;
+  let maxFilePath = '';
+  const traceProcessorWasms = [];
+
+  function walk(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        const stat = fs.statSync(full);
+        const rel = path.relative(perfettoOutDir, full).split(path.sep).join('/');
+        if (stat.size >= MAX_STATIC_FILE_BYTES) {
+          throw new Error(
+            `Perfetto UI file exceeds 25 MB static limit: ${rel} (${(stat.size / 1024 / 1024).toFixed(2)} MB)`
+          );
+        }
+        fileCount++;
+        totalBytes += stat.size;
+        if (stat.size > maxFileBytes) {
+          maxFileBytes = stat.size;
+          maxFilePath = rel;
+        }
+        if (/(?:^|\/)trace_processor[^/]*\.wasm$/i.test(rel)) {
+          const magic = Buffer.alloc(4);
+          const fd = fs.openSync(full, 'r');
+          try {
+            fs.readSync(fd, magic, 0, 4, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
+          if (magic[0] !== 0x00 || magic[1] !== 0x61 || magic[2] !== 0x73 || magic[3] !== 0x6d) {
+            throw new Error(`Perfetto UI validation failed: ${rel} has invalid Wasm magic header`);
+          }
+          traceProcessorWasms.push(rel);
+        }
+      }
+    }
+  }
+
+  walk(perfettoOutDir);
+
+  if (traceProcessorWasms.length === 0) {
+    throw new Error(`Perfetto UI validation failed: no trace_processor*.wasm found in ${perfettoOutDir}`);
+  }
+
+  return {
+    fileCount,
+    totalBytes,
+    maxFileBytes,
+    maxFilePath,
+    traceProcessorWasms: traceProcessorWasms.sort(),
+  };
+}
+
+function fetchAndVerifyPerfettoUi({
+  perfettoPin,
+  perfettoOutDir,
+  perfettoCachePath,
+  releaseCacheDir,
+  mirrorArchiveOutPath,
+  tmpRoot,
+}) {
+  if (!perfettoPin?.url || !perfettoPin?.sha256) {
+    throw new Error('upstream-pins.json perfettoUi entry must specify url and sha256');
+  }
+  const assetName = perfettoPin.asset || 'perfetto-ui.zip';
+  const label = `perfettoUi/${perfettoPin.version || 'pinned'}/${assetName}`;
+
+  let zipPath = null;
+  let source = 'upstream';
+
+  if (perfettoCachePath && fs.existsSync(perfettoCachePath)) {
+    zipPath = perfettoCachePath;
+    source = 'perfetto-cache';
+    console.log(`[fetch_upstream_toolchains] Reusing cached Perfetto UI archive: ${zipPath}`);
+  } else if (releaseCacheDir) {
+    const releaseArchive = path.join(releaseCacheDir, assetName);
+    if (fs.existsSync(releaseArchive)) {
+      const cachedSha = sha256File(releaseArchive);
+      if (sameSha256(cachedSha, perfettoPin.sha256)) {
+        zipPath = releaseArchive;
+        source = 'release-cache';
+        console.log(
+          `[fetch_upstream_toolchains] Reused verified release cache for Perfetto UI ${perfettoPin.version || ''} (${releaseArchive})`
+        );
+      } else {
+        console.log(
+          `[fetch_upstream_toolchains] Release cache ${assetName} SHA-256 mismatch (got ${cachedSha.slice(0, 12)}, expected ${perfettoPin.sha256.slice(0, 12)}); falling back to upstream download.`
+        );
+      }
+    }
+  }
+
+  if (!zipPath) {
+    zipPath = path.join(tmpRoot, assetName);
+    console.log(
+      `[fetch_upstream_toolchains] Fetching Perfetto UI ${perfettoPin.version || ''} from ${perfettoPin.url}...`
+    );
+    execFileSync('curl', ['-fsSL', '--retry', '3', '-o', zipPath, perfettoPin.url]);
+  }
+
+  verifyFileSha256(zipPath, perfettoPin.sha256, label);
+
+  if (mirrorArchiveOutPath && path.resolve(zipPath) !== path.resolve(mirrorArchiveOutPath)) {
+    fs.mkdirSync(path.dirname(mirrorArchiveOutPath), { recursive: true });
+    fs.copyFileSync(zipPath, mirrorArchiveOutPath);
+  }
+
+  const extractDir = path.join(tmpRoot, 'perfetto-extract');
+  extractZipArchive(zipPath, extractDir);
+  const sourceRoot = resolvePerfettoExtractRoot(extractDir);
+
+  fs.rmSync(perfettoOutDir, { recursive: true, force: true });
+  fs.mkdirSync(perfettoOutDir, { recursive: true });
+  fs.cpSync(sourceRoot, perfettoOutDir, { recursive: true });
+
+  const summary = verifyPerfettoUiDir(perfettoOutDir);
+  console.log(
+    `[fetch_upstream_toolchains] Verified Perfetto UI ${perfettoPin.version || ''} (source=${source}): ${summary.fileCount} files (${(summary.totalBytes / 1024 / 1024).toFixed(2)} MB), maxFile=${summary.maxFilePath} (${(summary.maxFileBytes / 1024 / 1024).toFixed(2)} MB), traceProcessorWasm=${summary.traceProcessorWasms.length}`
+  );
+  return { ...summary, source, assetName };
 }
 
 /**
@@ -295,110 +660,243 @@ async function main() {
   const wantSmoke = args['smoke-test'] === 'true';
   const keepUncompressed = args['keep-uncompressed'] === 'true';
   const only = args.only ? new Set(String(args.only).split(',')) : null;
+  const perfettoOnly = args['perfetto-only'] === 'true';
+  const perfettoOutDir = args['perfetto-out-dir'] ? path.resolve(args['perfetto-out-dir']) : null;
+  const perfettoCachePath = args['perfetto-cache'] ? path.resolve(args['perfetto-cache']) : null;
+  const releaseCacheDir = args['release-cache-dir'] ? path.resolve(args['release-cache-dir']) : null;
+  const mirrorPerfettoArchive = args['mirror-perfetto-archive'] === 'true';
+
+  if (perfettoOnly && !perfettoOutDir) {
+    throw new Error('--perfetto-only requires --perfetto-out-dir <dir>');
+  }
 
   const pins = JSON.parse(fs.readFileSync(pinsPath, 'utf8'));
-  fs.mkdirSync(outDir, { recursive: true });
+  const wantLlvm = !perfettoOnly && (!only || only.has('llvm'));
+  const wantGdb = !perfettoOnly && Boolean(pins.gdbWasm && (!only || only.has('gdb')));
+  const wantPerfetto = Boolean(perfettoOutDir && (perfettoOnly || !only || only.has('perfetto')));
+
+  if (perfettoOnly && !pins.perfettoUi) {
+    throw new Error(`--perfetto-only requested but ${pinsPath} has no perfettoUi entry`);
+  }
+
+  if (wantLlvm || wantGdb || mirrorPerfettoArchive) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mambo-upstream-tc-'));
 
   try {
     const checksumLines = [];
+    const toolchainManifest = {
+      schemaVersion: 1,
+    };
 
     // 1. Upstream ARM LLVM/Clang/LLD/binutils WASI binary + Clang builtin headers
-    if (!only || only.has('llvm')) {
+    if (wantLlvm) {
       const llvmSpec = `${pins.llvmArm.package}@${pins.llvmArm.version}`;
-      console.log(`[fetch_upstream_toolchains] Fetching ${llvmSpec}...`);
-      const pkgDir = npmPackAndExtract(llvmSpec, path.join(tmpRoot, 'llvm'));
+      const cachedLlvm = tryReuseLlvmFromReleaseCache({
+        releaseCacheDir,
+        llvmPin: pins.llvmArm,
+        outDir,
+        keepUncompressed,
+      });
 
-      const coreWasmPath = path.join(pkgDir, 'gen', 'llvm.core.wasm');
-      const resTarPath = path.join(pkgDir, 'gen', 'llvm-resources.tar');
-      verifyFileSha256(coreWasmPath, pins.llvmArm.files['gen/llvm.core.wasm'].sha256, 'gen/llvm.core.wasm');
-      verifyFileSha256(
-        resTarPath,
-        pins.llvmArm.files['gen/llvm-resources.tar'].sha256,
-        'gen/llvm-resources.tar'
-      );
+      if (cachedLlvm) {
+        checksumLines.push(`${cachedLlvm.wasmGzSha}  llvm-arm.wasm.gz`);
+        checksumLines.push(`${cachedLlvm.resGzSha}  clang-res-bundle.json.gz`);
+        toolchainManifest.llvmArm = {
+          package: pins.llvmArm.package,
+          version: pins.llvmArm.version,
+          source: cachedLlvm.source,
+          upstreamFiles: {
+            'gen/llvm.core.wasm': pins.llvmArm.files['gen/llvm.core.wasm'].sha256,
+            'gen/llvm-resources.tar': pins.llvmArm.files['gen/llvm-resources.tar'].sha256,
+          },
+          outputs: {
+            'llvm-arm.wasm.gz': cachedLlvm.wasmGzSha,
+            'clang-res-bundle.json.gz': cachedLlvm.resGzSha,
+          },
+        };
+      } else {
+        console.log(`[fetch_upstream_toolchains] Fetching ${llvmSpec}...`);
+        const pkgDir = npmPackAndExtract(llvmSpec, path.join(tmpRoot, 'llvm'));
 
-      const wasmRaw = fs.readFileSync(coreWasmPath);
-      if (keepUncompressed) {
-        fs.writeFileSync(path.join(outDir, 'llvm-arm.wasm'), wasmRaw);
-      }
-      const wasmGz = zlib.gzipSync(wasmRaw, { level: 9, mtime: 0 });
-      const maxPagesBytes = 25 * 1024 * 1024;
-      if (wasmGz.byteLength >= maxPagesBytes) {
-        throw new Error(
-          `Compressed llvm-arm.wasm.gz exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+        const coreWasmPath = path.join(pkgDir, 'gen', 'llvm.core.wasm');
+        const resTarPath = path.join(pkgDir, 'gen', 'llvm-resources.tar');
+        verifyFileSha256(coreWasmPath, pins.llvmArm.files['gen/llvm.core.wasm'].sha256, 'gen/llvm.core.wasm');
+        verifyFileSha256(
+          resTarPath,
+          pins.llvmArm.files['gen/llvm-resources.tar'].sha256,
+          'gen/llvm-resources.tar'
+        );
+
+        const wasmRaw = fs.readFileSync(coreWasmPath);
+        if (keepUncompressed) {
+          fs.writeFileSync(path.join(outDir, 'llvm-arm.wasm'), wasmRaw);
+        }
+        const wasmGz = zlib.gzipSync(wasmRaw, { level: 9, mtime: 0 });
+        if (wasmGz.byteLength >= MAX_STATIC_FILE_BYTES) {
+          throw new Error(
+            `Compressed llvm-arm.wasm.gz exceeds 25 MB static limit (${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB)`
+          );
+        }
+        fs.writeFileSync(path.join(outDir, 'llvm-arm.wasm.gz'), wasmGz);
+        const wasmGzSha = sha256Buffer(wasmGz);
+        checksumLines.push(`${wasmGzSha}  llvm-arm.wasm.gz`);
+
+        const { resourceVersion, files } = extractClangHeadersFromTar(resTarPath);
+        const sortedFiles = {};
+        for (const k of Object.keys(files).sort()) {
+          sortedFiles[k] = files[k];
+        }
+        const resBundle = {
+          schemaVersion: 1,
+          source: `npm:${llvmSpec}`,
+          upstream: pins.llvmArm.upstream,
+          resourcesTarSha256: pins.llvmArm.files['gen/llvm-resources.tar'].sha256,
+          resourceVersion,
+          resourceDir: `/clang/${resourceVersion}`,
+          fileCount: Object.keys(sortedFiles).length,
+          files: sortedFiles,
+        };
+        const resGz = zlib.gzipSync(Buffer.from(JSON.stringify(resBundle), 'utf8'), { level: 9, mtime: 0 });
+        fs.writeFileSync(path.join(outDir, 'clang-res-bundle.json.gz'), resGz);
+        const resGzSha = sha256Buffer(resGz);
+        checksumLines.push(`${resGzSha}  clang-res-bundle.json.gz`);
+
+        const licPath = path.join(pkgDir, 'LICENSES');
+        if (fs.existsSync(licPath)) {
+          fs.copyFileSync(licPath, path.join(outDir, 'llvm-LICENSES.txt'));
+        }
+        toolchainManifest.llvmArm = {
+          package: pins.llvmArm.package,
+          version: pins.llvmArm.version,
+          source: 'npm',
+          upstreamFiles: {
+            'gen/llvm.core.wasm': pins.llvmArm.files['gen/llvm.core.wasm'].sha256,
+            'gen/llvm-resources.tar': pins.llvmArm.files['gen/llvm-resources.tar'].sha256,
+          },
+          outputs: {
+            'llvm-arm.wasm.gz': wasmGzSha,
+            'clang-res-bundle.json.gz': resGzSha,
+          },
+        };
+        console.log(
+          `[fetch_upstream_toolchains] Verified ${llvmSpec}: llvm-arm.wasm.gz=${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB, clang-res-bundle.json.gz=${(resGz.byteLength / 1024).toFixed(1)} KB (${resBundle.fileCount} headers, clang ${resourceVersion})`
         );
       }
-      fs.writeFileSync(path.join(outDir, 'llvm-arm.wasm.gz'), wasmGz);
-      checksumLines.push(`${sha256Buffer(wasmGz)}  llvm-arm.wasm.gz`);
-
-      const { resourceVersion, files } = extractClangHeadersFromTar(resTarPath);
-      const sortedFiles = {};
-      for (const k of Object.keys(files).sort()) {
-        sortedFiles[k] = files[k];
-      }
-      const resBundle = {
-        schemaVersion: 1,
-        source: `npm:${llvmSpec}`,
-        upstream: pins.llvmArm.upstream,
-        resourceVersion,
-        resourceDir: `/clang/${resourceVersion}`,
-        fileCount: Object.keys(sortedFiles).length,
-        files: sortedFiles,
-      };
-      const resGz = zlib.gzipSync(Buffer.from(JSON.stringify(resBundle), 'utf8'), { level: 9, mtime: 0 });
-      fs.writeFileSync(path.join(outDir, 'clang-res-bundle.json.gz'), resGz);
-      checksumLines.push(`${sha256Buffer(resGz)}  clang-res-bundle.json.gz`);
-
-      const licPath = path.join(pkgDir, 'LICENSES');
-      if (fs.existsSync(licPath)) {
-        fs.copyFileSync(licPath, path.join(outDir, 'llvm-LICENSES.txt'));
-      }
-      console.log(
-        `[fetch_upstream_toolchains] Verified ${llvmSpec}: llvm-arm.wasm.gz=${(wasmGz.byteLength / 1024 / 1024).toFixed(2)} MB, clang-res-bundle.json.gz=${(resGz.byteLength / 1024).toFixed(1)} KB (${resBundle.fileCount} headers, clang ${resourceVersion})`
-      );
     }
 
     // 2. Optional upstream arm-none-eabi-gdb-wasm (JSPI) when pinned
-    const hasGdb = Boolean(pins.gdbWasm && (!only || only.has('gdb')));
+    const hasGdb = wantGdb;
     if (hasGdb) {
       const gdbSpec = `${pins.gdbWasm.package}@${pins.gdbWasm.version}`;
-      console.log(`[fetch_upstream_toolchains] Fetching ${gdbSpec}...`);
-      const pkgDir = npmPackAndExtract(gdbSpec, path.join(tmpRoot, 'gdb'));
+      const cachedGdb = tryReuseGdbFromReleaseCache({
+        releaseCacheDir,
+        gdbPin: pins.gdbWasm,
+        outDir,
+      });
 
-      const gdbWasmPath = path.join(pkgDir, 'dist', 'gdb.wasm');
-      const gdbJsPath = path.join(pkgDir, 'dist', 'gdb.js');
-      verifyFileSha256(gdbWasmPath, pins.gdbWasm.files['dist/gdb.wasm'].sha256, 'dist/gdb.wasm');
-      verifyFileSha256(gdbJsPath, pins.gdbWasm.files['dist/gdb.js'].sha256, 'dist/gdb.js');
+      if (cachedGdb) {
+        checksumLines.push(`${cachedGdb.gdbWasmGzSha}  gdb.wasm.gz`);
+        checksumLines.push(`${cachedGdb.gdbJsSha}  gdb.js`);
+        toolchainManifest.gdbWasm = {
+          package: pins.gdbWasm.package,
+          version: pins.gdbWasm.version,
+          source: cachedGdb.source,
+          upstreamFiles: {
+            'dist/gdb.wasm': pins.gdbWasm.files['dist/gdb.wasm'].sha256,
+            'dist/gdb.js': pins.gdbWasm.files['dist/gdb.js'].sha256,
+          },
+          outputs: {
+            'gdb.wasm.gz': cachedGdb.gdbWasmGzSha,
+            'gdb.js': cachedGdb.gdbJsSha,
+          },
+        };
+      } else {
+        console.log(`[fetch_upstream_toolchains] Fetching ${gdbSpec}...`);
+        const pkgDir = npmPackAndExtract(gdbSpec, path.join(tmpRoot, 'gdb'));
 
-      const gdbWasmGz = zlib.gzipSync(fs.readFileSync(gdbWasmPath), { level: 9, mtime: 0 });
-      fs.writeFileSync(path.join(outDir, 'gdb.wasm.gz'), gdbWasmGz);
-      fs.copyFileSync(gdbJsPath, path.join(outDir, 'gdb.js'));
+        const gdbWasmPath = path.join(pkgDir, 'dist', 'gdb.wasm');
+        const gdbJsPath = path.join(pkgDir, 'dist', 'gdb.js');
+        verifyFileSha256(gdbWasmPath, pins.gdbWasm.files['dist/gdb.wasm'].sha256, 'dist/gdb.wasm');
+        verifyFileSha256(gdbJsPath, pins.gdbWasm.files['dist/gdb.js'].sha256, 'dist/gdb.js');
 
-      const gdbFilesMeta = {
-        'gdb.wasm.gz': { size: gdbWasmGz.byteLength, sha256: sha256Buffer(gdbWasmGz) },
-        'gdb.js': { size: fs.statSync(gdbJsPath).size, sha256: sha256File(gdbJsPath) },
-      };
-      const licensesDir = path.join(pkgDir, 'dist', 'licenses');
-      if (fs.existsSync(licensesDir)) {
-        const licTar = path.join(outDir, 'gdb-licenses.tar.gz');
-        execFileSync('tar', ['-czf', licTar, '-C', path.join(pkgDir, 'dist'), 'licenses']);
-        gdbFilesMeta['gdb-licenses.tar.gz'] = {
-          size: fs.statSync(licTar).size,
-          sha256: sha256File(licTar),
+        const gdbWasmGz = zlib.gzipSync(fs.readFileSync(gdbWasmPath), { level: 9, mtime: 0 });
+        fs.writeFileSync(path.join(outDir, 'gdb.wasm.gz'), gdbWasmGz);
+        fs.copyFileSync(gdbJsPath, path.join(outDir, 'gdb.js'));
+
+        const gdbFilesMeta = {
+          'gdb.wasm.gz': { size: gdbWasmGz.byteLength, sha256: sha256Buffer(gdbWasmGz) },
+          'gdb.js': { size: fs.statSync(gdbJsPath).size, sha256: sha256File(gdbJsPath) },
+        };
+        const licensesDir = path.join(pkgDir, 'dist', 'licenses');
+        if (fs.existsSync(licensesDir)) {
+          const licTar = path.join(outDir, 'gdb-licenses.tar.gz');
+          execFileSync('tar', ['-czf', licTar, '-C', path.join(pkgDir, 'dist'), 'licenses']);
+          gdbFilesMeta['gdb-licenses.tar.gz'] = {
+            size: fs.statSync(licTar).size,
+            sha256: sha256File(licTar),
+          };
+        }
+        const gdbManifest = {
+          schemaVersion: 1,
+          source: `npm:${gdbSpec}`,
+          upstream: pins.gdbWasm.upstream,
+          files: gdbFilesMeta,
+        };
+        fs.writeFileSync(path.join(outDir, 'gdb-manifest.json'), JSON.stringify(gdbManifest, null, 2) + '\n', 'utf8');
+        checksumLines.push(`${gdbFilesMeta['gdb.wasm.gz'].sha256}  gdb.wasm.gz`);
+        checksumLines.push(`${gdbFilesMeta['gdb.js'].sha256}  gdb.js`);
+        toolchainManifest.gdbWasm = {
+          package: pins.gdbWasm.package,
+          version: pins.gdbWasm.version,
+          source: 'npm',
+          upstreamFiles: {
+            'dist/gdb.wasm': pins.gdbWasm.files['dist/gdb.wasm'].sha256,
+            'dist/gdb.js': pins.gdbWasm.files['dist/gdb.js'].sha256,
+          },
+          outputs: {
+            'gdb.wasm.gz': gdbFilesMeta['gdb.wasm.gz'].sha256,
+            'gdb.js': gdbFilesMeta['gdb.js'].sha256,
+          },
+        };
+        console.log(
+          `[fetch_upstream_toolchains] Verified ${gdbSpec}: gdb.wasm.gz=${(gdbWasmGz.byteLength / 1024 / 1024).toFixed(2)} MB, gdb.js=${(gdbFilesMeta['gdb.js'].size / 1024).toFixed(1)} KB`
+        );
+      }
+    }
+
+    // 3. Optional upstream Perfetto UI static release bundle (same-origin /perfetto/)
+    let perfettoSummary = null;
+    if (wantPerfetto && pins.perfettoUi) {
+      const mirrorArchiveOutPath = mirrorPerfettoArchive
+        ? path.join(outDir, pins.perfettoUi.asset || 'perfetto-ui.zip')
+        : null;
+      perfettoSummary = fetchAndVerifyPerfettoUi({
+        perfettoPin: pins.perfettoUi,
+        perfettoOutDir,
+        perfettoCachePath,
+        releaseCacheDir,
+        mirrorArchiveOutPath,
+        tmpRoot,
+      });
+      if (mirrorArchiveOutPath) {
+        checksumLines.push(`${pins.perfettoUi.sha256}  ${perfettoSummary.assetName}`);
+        toolchainManifest.perfettoUi = {
+          repo: pins.perfettoUi.repo,
+          version: pins.perfettoUi.version,
+          asset: perfettoSummary.assetName,
+          source: perfettoSummary.source,
+          sha256: pins.perfettoUi.sha256,
         };
       }
-      const gdbManifest = {
-        schemaVersion: 1,
-        source: `npm:${gdbSpec}`,
-        upstream: pins.gdbWasm.upstream,
-        files: gdbFilesMeta,
-      };
-      fs.writeFileSync(path.join(outDir, 'gdb-manifest.json'), JSON.stringify(gdbManifest, null, 2) + '\n', 'utf8');
-      checksumLines.push(`${gdbFilesMeta['gdb.wasm.gz'].sha256}  gdb.wasm.gz`);
-      checksumLines.push(`${gdbFilesMeta['gdb.js'].sha256}  gdb.js`);
-      console.log(
-        `[fetch_upstream_toolchains] Verified ${gdbSpec}: gdb.wasm.gz=${(gdbWasmGz.byteLength / 1024 / 1024).toFixed(2)} MB, gdb.js=${(gdbFilesMeta['gdb.js'].size / 1024).toFixed(1)} KB`
+    }
+
+    if (wantLlvm || wantGdb || mirrorPerfettoArchive) {
+      fs.writeFileSync(
+        path.join(outDir, 'toolchain-manifest.json'),
+        JSON.stringify(toolchainManifest, null, 2) + '\n',
+        'utf8'
       );
     }
 
@@ -407,8 +905,15 @@ async function main() {
     }
 
     if (wantSmoke) {
-      const coreDistPath = path.resolve(__dirname, '..', 'packages', 'core', 'dist', 'index.js');
-      await runSmokeTest({ outDir, coreDistPath, hasGdb });
+      if (wantLlvm) {
+        const coreDistPath = path.resolve(__dirname, '..', 'packages', 'core', 'dist', 'index.js');
+        await runSmokeTest({ outDir, coreDistPath, hasGdb });
+      }
+      if (perfettoSummary) {
+        console.log(
+          `[fetch_upstream_toolchains] Perfetto UI smoke test PASSED: files=${perfettoSummary.fileCount}, maxFile=${perfettoSummary.maxFilePath} (${(perfettoSummary.maxFileBytes / 1024 / 1024).toFixed(2)} MB < 25 MB), traceProcessor=[${perfettoSummary.traceProcessorWasms.join(', ')}]`
+        );
+      }
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

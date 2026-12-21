@@ -90,6 +90,8 @@ export interface PipelineToolchainRunner {
   runSize(args: string[], files: Record<string, Uint8Array>): Promise<ToolchainExecResult>;
 }
 
+export type CompilerOptLevel = 'default' | 'Og' | 'O0' | 'O2' | 'Os';
+
 export interface PipelineProjectInput {
   board: SupportedBoardId;
   appFiles: Record<string, string | Uint8Array>;
@@ -98,6 +100,10 @@ export interface PipelineProjectInput {
   sdkOverrides?: Record<string, string | Uint8Array>;
   /** 可选：Debug 调试构建模式（用户源码优化标志降为 -Og 并确保携带 -g DWARF 调试信息） */
   debug?: boolean;
+  /** 可选：显式指定用户源码优化等级（非 default 时覆盖已有 -O[0123sgz] 或追加） */
+  optLevel?: CompilerOptLevel;
+  /** 可选：是否连同底层 Zephyr / HAL / Mambo 驱动 (tier2-sdk) 一并按 optLevel 全源码重编并缓存 */
+  optAll?: boolean;
   /** 可选：详细回显每条 clang / ld.lld / objcopy / size 命令行 */
   verbose?: boolean;
   /** 可选：强制清空 ObjectCache 后全量重编 */
@@ -413,6 +419,33 @@ export function applyUserDebugFlags(flags: readonly string[], debugMode = false)
   return out;
 }
 
+/**
+ * 为用户源码显式覆盖编译器优化等级（`optLevel` 非 `'default'` 时生效）：
+ * - 替换已有 `-O[0123sgz]` 为 `-${optLevel}`
+ * - 若未包含任何 `-O*` 优化标志则追加 `-${optLevel}`
+ */
+export function applyUserOptLevelFlag(
+  flags: readonly string[],
+  optLevel?: CompilerOptLevel
+): string[] {
+  if (!optLevel || optLevel === 'default') {
+    return [...flags];
+  }
+  const targetFlag = `-${optLevel}`;
+  let replaced = false;
+  const out = flags.map((flag) => {
+    if (/^-O[0123sgz]$/.test(flag)) {
+      replaced = true;
+      return targetFlag;
+    }
+    return flag;
+  });
+  if (!replaced) {
+    out.push(targetFlag);
+  }
+  return out;
+}
+
 function isRuleEnabled(unit: BuildSourceUnit, kconfig: KconfigMap): boolean {
   const check = (key: string) => {
     const val = kconfig[key];
@@ -611,7 +644,22 @@ export class MamboCompilerPipeline {
       BUILD_OUTPUT_PATHS.autoconfH,
     ];
 
-    const configHash = cfgRes.fingerprint;
+    const effectiveOptLevel: CompilerOptLevel =
+      project.optLevel && project.optLevel !== 'default' ? project.optLevel : 'default';
+    const effectiveOptAll = Boolean(project.optAll) && effectiveOptLevel !== 'default';
+    const configHash =
+      effectiveOptLevel === 'default'
+        ? cfgRes.fingerprint
+        : await sha256Hex([
+            cfgRes.fingerprint,
+            `optLevel=${effectiveOptLevel}`,
+            `optAll=${effectiveOptAll ? '1' : '0'}`,
+          ]);
+    if (effectiveOptAll) {
+      log(
+        `[opt-all] 已启用全源码优化重编 (-${effectiveOptLevel})：将连同底层 Zephyr / HAL / Mambo 驱动一起编译并写入本地 IndexedDB 缓存（首次约需 1.5~2.5 分钟，后续修改应用代码仍可秒级增量构建）。`
+      );
+    }
     const enabledUnits: Array<{
       srcPath: string;
       objPath: string;
@@ -661,10 +709,16 @@ export class MamboCompilerPipeline {
       });
     }
 
-    // 为用户源码统一应用默认 -g（0 字节 Flash 增量）与按需 debug: true (-Og)
+    // 为用户源码统一应用默认 -g（0 字节 Flash 增量）、按需 debug: true (-Og) 及显式 optLevel 覆盖；
+    // 当启用 optAll 且 optLevel 非 default 时，连同底层 tier2-sdk 与 override 单元一并按 optLevel 重编
     for (const u of enabledUnits) {
       if (u.tier === 'user') {
         u.flags = applyUserDebugFlags(u.flags, Boolean(project.debug));
+        u.flags = applyUserOptLevelFlag(u.flags, effectiveOptLevel);
+      } else if (u.tier === 'override' && effectiveOptLevel !== 'default') {
+        u.flags = applyUserOptLevelFlag(u.flags, effectiveOptLevel);
+      } else if (effectiveOptAll && u.tier === 'tier2-sdk') {
+        u.flags = applyUserOptLevelFlag(u.flags, effectiveOptLevel);
       }
     }
 
@@ -711,6 +765,8 @@ export class MamboCompilerPipeline {
         externalRepoInfo: project.externalRepoInfo ?? null,
         dryRun: Boolean(project.dryRun),
         debug: Boolean(project.debug),
+        optLevel: effectiveOptLevel,
+        optAll: effectiveOptAll,
         verbose: Boolean(project.verbose),
         pristine: Boolean(project.pristine),
         configFingerprint: configHash,
@@ -778,19 +834,23 @@ export class MamboCompilerPipeline {
     let stepCursor = 0;
     const totalUnits = enabledUnits.length;
     const objectPaths: string[] = [];
-    const failedMessages: string[] = [];
+    const failedMessages: Array<{ file: string; hasParsedError: boolean; message: string }> = [];
 
     await runWithConcurrency(enabledUnits, effectiveConcurrency, async (job) => {
       const idx = ++stepCursor;
       const srcBytes = workspace[job.srcPath];
       if (!srcBytes) {
-        failedMessages.push(`找不到源文件: ${job.srcPath}`);
+        failedMessages.push({
+          file: job.srcPath,
+          hasParsedError: false,
+          message: `找不到源文件: ${job.srcPath}`,
+        });
         return;
       }
       const cacheKey = await sha256Hex([job.srcPath, srcBytes, job.flags.join('\0'), configHash]);
       let cachedObj = await this.objectCache.get(cacheKey);
       let cacheSource = 'sha256';
-      if (!cachedObj && job.tier === 'tier2-sdk' && !overrideSet.has(job.srcPath)) {
+      if (!cachedObj && !effectiveOptAll && job.tier === 'tier2-sdk' && !overrideSet.has(job.srcPath)) {
         cachedObj = await this.objectCache.get(`prewarm:${job.srcPath}`);
         cacheSource = 'prewarm';
       }
@@ -812,9 +872,27 @@ export class MamboCompilerPipeline {
         log(`[${idx}/${totalUnits}] [WASI CLANG] clang ${clangArgs.join(' ')}`);
       }
       const res = await this.toolchain.runClang(clangArgs, workspace);
-      if (res.stderr) diagnostics.push(...parseCompilerDiagnostics(res.stderr, 'compile'));
+      const parsedUnitDiags = res.stderr ? parseCompilerDiagnostics(res.stderr, 'compile') : [];
+      if (parsedUnitDiags.length > 0) {
+        diagnostics.push(...parsedUnitDiags);
+      }
+      if (res.stderr && (res.exitCode !== 0 || project.verbose || parsedUnitDiags.some((d) => d.severity === 'error'))) {
+        const rawLines = res.stderr.trimEnd().split(/\r?\n/);
+        const maxLines = 80;
+        const snippet =
+          rawLines.length > maxLines
+            ? `${rawLines.slice(0, maxLines).join('\n')}\n... (已省略其余 ${rawLines.length - maxLines} 行，详见完整构建日志)`
+            : rawLines.join('\n');
+        log(`[CLANG ${res.exitCode !== 0 ? 'ERROR' : 'DIAG'} ${job.srcPath}]\n${snippet}`);
+      }
       if (res.exitCode !== 0 || !res.files[job.objPath]) {
-        failedMessages.push(`编译失败: ${job.srcPath} (exit=${res.exitCode})`);
+        const hasUnitError = parsedUnitDiags.some((d) => d.severity === 'error');
+        const detail = !hasUnitError && res.stderr ? `: ${res.stderr.trim().slice(0, 400)}` : '';
+        failedMessages.push({
+          file: job.srcPath,
+          hasParsedError: hasUnitError,
+          message: `编译失败: ${job.srcPath} (exit=${res.exitCode})${detail}`,
+        });
         return;
       }
       const objBytes = res.files[job.objPath];
@@ -826,10 +904,19 @@ export class MamboCompilerPipeline {
     stageTimesMs.compile = Number((performance.now() - tCompile).toFixed(2));
 
     if (failedMessages.length > 0) {
-      for (const msg of failedMessages) {
-        diagnostics.push({ stage: 'compile', file: '', line: 1, column: 1, severity: 'error', message: msg });
+      for (const fail of failedMessages) {
+        if (!fail.hasParsedError) {
+          diagnostics.push({
+            stage: 'compile',
+            file: fail.file,
+            line: 1,
+            column: 1,
+            severity: 'error',
+            message: fail.message,
+          });
+        }
       }
-      writeTrace({ compiledCount, cachedCount, success: false, failedMessages });
+      writeTrace({ compiledCount, cachedCount, success: false, failedMessages: failedMessages.map((f) => f.message) });
       return {
         success: false,
         board: project.board,

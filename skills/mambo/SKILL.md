@@ -1,6 +1,6 @@
 ---
 name: mambo
-description: "Configure, build, and debug small robots with the Mambo Zephyr embedded framework across robomaster_board_c, robomaster_board_a, and dm_mc02 using either local west workflows or the Mambo Web IDE (27 MCP tools, WebUSB/WebHID flashing, and AresPlot/ARES Plotter)."
+description: "Configure, build, and debug small robots with the Mambo Zephyr embedded framework across robomaster_board_c, robomaster_board_a, and dm_mc02 using either local west workflows or the Mambo Web IDE (28 MCP tools, WebUSB/WebHID flashing, Web GDB + CMSIS-SVD debugging, Perfetto / SystemView real-time tracing, and AresPlot/ARES Plotter)."
 ---
 
 # Mambo
@@ -18,11 +18,12 @@ Guide a user from evidence to one small, working Mambo robot increment at a time
 ## Route The Work
 
 1. Establish facts first: environment path (zero-install [Mambo Web IDE](https://ttwards.github.io/Mambo/) vs local `west` workspace), repository root, board target (`robomaster_board_c` / `robomaster_board_a` / `dm_mc02`), application, toolchain, and exact physical connection. Read [environment.md](references/environment.md) for both Web IDE and native host checks.
-2. When operating inside Mambo Web IDE, desktop VS Code with `ttwards.mambo-vscode`, or via `npx @mambo/cli mcp`, read [web-ide-mcp.md](references/web-ide-mcp.md) for the exact 6-domain, 27-tool MCP contract, Level 0/1/2 safety gates, Web Shell ARM `binutils` diagnostics, and 3-tier Board SDK boundaries.
+2. When operating inside Mambo Web IDE, desktop VS Code with `ttwards.mambo-vscode`, or via `npx @mambo/cli mcp`, read [web-ide-mcp.md](references/web-ide-mcp.md) for the exact 6-domain, 28-tool MCP contract, Level 0/1/2 safety gates, Web Shell ARM `binutils` diagnostics, 3-tier Board SDK boundaries, Web GDB + CMSIS-SVD debugging, and Perfetto / SystemView real-time tracing.
 3. For DM-MC02, read [dm-mc02-wiring.md](references/dm-mc02-wiring.md) before proposing a cable. Treat its unresolved items as blockers, not guesses. The original manual is [dm-mc02-manual-v1.1.pdf](references/dm-mc02-manual-v1.1.pdf).
 4. Make the smallest app change that demonstrates one behavior. Inspect the existing sample, board DTS, overlays, Kconfig, and generated build artifacts before editing. Keep motor outputs and controlled XT30 power off during bring-up unless authorized.
 5. Build before diagnosing runtime behavior. Report the exact command and result; distinguish a successful build from a flashed image and from an observed board behavior.
 6. Use AresPlot or ARES Plotter only on a trusted debug target. Read [aresplot.md](references/aresplot.md) and [aresplot-config.md](references/aresplot-config.md) before configuring it.
+7. For CPU profiling, thread scheduling latency, stack watermarks, or hardware IRQ (EXTI / SPI / DMA / CAN) to thread wake-up causal chains, read [web-ide-mcp.md](references/web-ide-mcp.md) and use non-halting tracing (`mambo_trace_capture` / `west trace`), or use Web GDB + CMSIS-SVD when halting register/breakpoint inspection is explicitly authorized.
 
 ## AresPlot Loop
 
@@ -38,7 +39,7 @@ Use this fixed loop: baseline build; add minimal observables; build; obtain flas
 - Read [beginner.md](references/beginner.md) for guided setup and a first program.
 - Read [expert.md](references/expert.md) for concise diagnostics and evidence batching.
 - Read [environment.md](references/environment.md) for Mambo Web IDE zero-install quick start plus Linux, macOS, Windows, `west`, Python, and serial/USB permissions.
-- Read [web-ide-mcp.md](references/web-ide-mcp.md) for WebMCP / `vscode.lm` / `@mambo/cli` MCP setup, all 27 real tools, ARM `binutils` diagnostics, and 3-tier SDK boundaries.
+- Read [web-ide-mcp.md](references/web-ide-mcp.md) for WebMCP / `vscode.lm` / `@mambo/cli` MCP setup, all 28 real tools, ARM `binutils` diagnostics, 3-tier SDK boundaries, Web GDB + CMSIS-SVD debugging, and Perfetto / SystemView three-mode tracing (profiling, scheduling latency, stack watermarks, and IRQ-to-thread wake-up causal chains).
 - Read [dm-mc02-wiring.md](references/dm-mc02-wiring.md) for the board-side UART and SWD facts and their limits.
 - Read [aresplot.md](references/aresplot.md) for protocol, devicetree, Kconfig, ELF, sampling, bandwidth, and ARES Plotter RTT/FFT details.
 - Read [aresplot-config.md](references/aresplot-config.md) for capture JSON fields, address windows, types, and CLI use.

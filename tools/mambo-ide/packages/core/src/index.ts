@@ -16,3 +16,6 @@ export * from './cortex-m-rsp.ts';
 export * from './gdb-wasm-host.ts';
 export * from './svd-parser.ts';
 export * from './precommit-checker.ts';
+export * from './perfetto-encoder.ts';
+export * from './sysview-decoder.ts';
+export * from './swd-profiler.ts';

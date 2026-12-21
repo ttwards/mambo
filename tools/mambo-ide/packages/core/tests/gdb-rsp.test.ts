@@ -955,3 +955,192 @@ test('集成测试: 真实 arm-none-eabi-gdb-wasm + CortexMRspServer (target rem
     await rspServer.dispose();
   }
 });
+
+// ==================== 6. Zephyr RTOS 多线程视图 (qXfer:threads / qThreadExtraInfo / 休眠上下文恢复) ====================
+
+test('Zephyr RTOS 多线程视图: 枚举链表、qXfer:threads:read、Hg 休眠线程寄存器还原 (基本/FPU 栈帧) 与 monitor threads', async () => {
+  const target = new MockCortexMSwdTarget({ fpbRev: 0, fpbNumCode: 6, dwtNumComp: 4 });
+  const sram = new Uint8Array(0x8000);
+  const sramView = new DataView(sram.buffer);
+  const SRAM_BASE = 0x20000000;
+  const writeU32 = (addr: number, val: number) => sramView.setUint32(addr - SRAM_BASE, val >>> 0, true);
+  const writeI8 = (addr: number, val: number) => sramView.setInt8(addr - SRAM_BASE, val);
+  const writeU8 = (addr: number, val: number) => sram[addr - SRAM_BASE] = val & 0xff;
+  const writeStr = (addr: number, text: string) => {
+    for (let i = 0; i < text.length; i++) sram[addr - SRAM_BASE + i] = text.charCodeAt(i);
+    sram[addr - SRAM_BASE + text.length] = 0;
+  };
+
+  const KERNEL_ADDR = 0x20000100;
+  const TH_IMU = 0x20001000;  // 当前运行线程
+  const TH_MAIN = 0x20001200; // 休眠线程 (基础 32B ESF + xPSR bit9 对齐填充)
+  const TH_IDLE = 0x20001400; // 就绪线程 (FPU 扩展 0x68 ESF)
+  const STACK_IMU = 0x20002000;
+  const STACK_MAIN = 0x20003000;
+  const STACK_IDLE = 0x20004000;
+
+  // _kernel: cpu.current (+0x8)=TH_IMU, cpu.idle_thread (+0xc)=TH_IDLE, _kernel.threads (+0x28)=TH_MAIN -> TH_IMU -> TH_IDLE
+  writeU32(KERNEL_ADDR + 0x8, TH_IMU);
+  writeU32(KERNEL_ADDR + 0xc, TH_IDLE);
+  writeU32(KERNEL_ADDR + 0x28, TH_MAIN);
+
+  // 设置硬件当前 SP 处于 IMU 栈内
+  target.regs.set(13, STACK_IMU + 2048 - 320);
+  target.regs.set(15, 0x08002222);
+
+  const offsetsH = `
+#define ___cpu_t_current_OFFSET 0x8
+#define ___cpu_t_idle_thread_OFFSET 0xc
+#define ___kernel_t_threads_OFFSET 0x28
+#define ___thread_base_t_prio_OFFSET 0xe
+#define ___thread_base_t_thread_state_OFFSET 0x10
+#define ___thread_t_callee_saved_OFFSET 0x40
+#define ___thread_t_next_thread_OFFSET 0x88
+#define ___thread_t_name_OFFSET 0x8c
+#define ___thread_t_stack_info_OFFSET 0xac
+#define ___thread_t_arch_OFFSET 0xc0
+#define ___thread_arch_t_mode_exc_return_OFFSET 0x0
+`;
+  const dotConfig = `
+CONFIG_THREAD_NAME=y
+CONFIG_THREAD_MAX_NAME_LEN=32
+CONFIG_THREAD_STACK_INFO=y
+CONFIG_FPU_SHARING=y
+`;
+
+  // TH_IMU (running, prio=-14)
+  writeI8(TH_IMU + 0xe, -14);
+  writeU8(TH_IMU + 0x10, 0x00);
+  writeU32(TH_IMU + 0x88, TH_IDLE);
+  writeStr(TH_IMU + 0x8c, 'imu_thread');
+  writeU32(TH_IMU + 0xac, STACK_IMU);
+  writeU32(TH_IMU + 0xb0, 2048);
+
+  // TH_MAIN (pending, prio=0, basic ESF + bit9 pad)
+  const MAIN_PSP = STACK_MAIN + 1024 - 160;
+  writeI8(TH_MAIN + 0xe, 0);
+  writeU8(TH_MAIN + 0x10, 0x02); // PENDING
+  writeU32(TH_MAIN + 0x88, TH_IMU);
+  writeStr(TH_MAIN + 0x8c, 'main');
+  writeU32(TH_MAIN + 0xac, STACK_MAIN);
+  writeU32(TH_MAIN + 0xb0, 1024);
+  writeU8(TH_MAIN + 0xc0, 0xfd); // bit4=1 => basic 32B ESF
+  // callee_saved: r4..r11, psp
+  for (let i = 0; i < 8; i++) writeU32(TH_MAIN + 0x40 + i * 4, 0x44000000 + i);
+  writeU32(TH_MAIN + 0x40 + 32, MAIN_PSP);
+  // ESF @ MAIN_PSP: r0, r1, r2, r3, r12, lr, pc, xpsr (bit9=1)
+  writeU32(MAIN_PSP + 0, 0xaaaa0000);
+  writeU32(MAIN_PSP + 4, 0xaaaa0001);
+  writeU32(MAIN_PSP + 8, 0xaaaa0002);
+  writeU32(MAIN_PSP + 12, 0xaaaa0003);
+  writeU32(MAIN_PSP + 16, 0xaaaa0012);
+  writeU32(MAIN_PSP + 20, 0x08003001); // LR
+  writeU32(MAIN_PSP + 24, 0x08003100); // PC
+  writeU32(MAIN_PSP + 28, 0x01000200); // xPSR with bit9 align pad
+
+  // TH_IDLE (ready, prio=15, FPU extended ESF 0x68)
+  const IDLE_PSP = STACK_IDLE + 512 - 192;
+  writeI8(TH_IDLE + 0xe, 15);
+  writeU8(TH_IDLE + 0x10, 0x80); // READY
+  writeU32(TH_IDLE + 0x88, 0);
+  writeStr(TH_IDLE + 0x8c, 'idle');
+  writeU32(TH_IDLE + 0xac, STACK_IDLE);
+  writeU32(TH_IDLE + 0xb0, 512);
+  writeU8(TH_IDLE + 0xc0, 0xed); // bit4=0 => FPU extended 0x68 ESF
+  writeU32(TH_IDLE + 0x40 + 32, IDLE_PSP);
+  writeU32(IDLE_PSP + 24, 0x08004444); // PC
+  writeU32(IDLE_PSP + 28, 0x01000000); // xPSR (no bit9 pad)
+
+  target.seedMemory(SRAM_BASE, sram);
+
+  let replyLog = '';
+  const server = new CortexMRspServer({
+    transport: target,
+    board: 'robomaster_board_c',
+    pollIntervalMs: 10,
+    onReply: (bytes) => {
+      replyLog += decoder.decode(bytes);
+    },
+    zephyrRtos: {
+      symbols: [{ name: '_kernel', address: KERNEL_ADDR, size: 128, type: 'object' }],
+      offsetsH,
+      dotConfig,
+    },
+  });
+
+  const send = async (payload: string) => {
+    replyLog = '';
+    server.feedBytes(encodeRspPacket(payload));
+    await server.flush();
+    return parseRspStream(replyLog).packets;
+  };
+
+  await server.attach();
+
+  // 1) qSupported 声明 qXfer:threads:read+
+  const sup = await send('qSupported:multiprocess+');
+  assert.ok(sup[0].includes('qXfer:threads:read+'));
+
+  // 2) qfThreadInfo 返回 3 个线程，且 qC 指向当前运行线程 imu_thread
+  const qf = await send('qfThreadInfo');
+  assert.ok(qf[0].startsWith('m'));
+  const tids = qf[0].slice(1).split(',');
+  assert.equal(tids.length, 3);
+  const qc = await send('qC');
+  const curTidHex = qc[0].slice(2);
+  assert.equal(curTidHex, tids[0], '当前运行线程应排首位并与 qC 一致');
+
+  // 3) qXfer:threads:read XML 包含全部 3 个线程名、状态、优先级与栈使用
+  const xmlRes = await send('qXfer:threads:read::0,1000');
+  assert.equal(xmlRes[0][0], 'l');
+  const xml = xmlRes[0].slice(1);
+  assert.ok(xml.includes('name="imu_thread"'));
+  assert.ok(xml.includes('RUNNING, prio=-14, stack=320/2048B'));
+  assert.ok(xml.includes('name="main"'));
+  assert.ok(xml.includes('PENDING, prio=0, stack=160/1024B'));
+  assert.ok(xml.includes('name="idle"'));
+
+  // 4) 切到休眠线程 main (tids[1])，读取 g 寄存器应还原 callee_saved + ESF 且 SP 含 32B + 4B 对齐修正
+  const mainTidHex = tids[1];
+  const idleTidHex = tids[2];
+  assert.equal((await send(`Hg${mainTidHex}`))[0], 'OK');
+  const mainRegsHex = (await send('g'))[0];
+  assert.equal(mainRegsHex.length, 17 * 8);
+  const readReg = (idx: number) => {
+    const h = mainRegsHex.slice(idx * 8, idx * 8 + 8);
+    return (
+      (parseInt(h.slice(0, 2), 16) |
+        (parseInt(h.slice(2, 4), 16) << 8) |
+        (parseInt(h.slice(4, 6), 16) << 16) |
+        (parseInt(h.slice(6, 8), 16) << 24)) >>>
+      0
+    );
+  };
+  assert.equal(readReg(0), 0xaaaa0000);
+  assert.equal(readReg(4), 0x44000000);
+  assert.equal(readReg(11), 0x44000007);
+  assert.equal(readReg(13), (MAIN_PSP + 0x20 + 4) >>> 0, '基础 ESF + xPSR[9] 应自动 +0x24 还原真实 SP');
+  assert.equal(readReg(14), 0x08003001);
+  assert.equal(readReg(15), 0x08003100);
+  // 写非当前线程寄存器应安全拒绝
+  assert.equal((await send('P0=11223344'))[0], 'E01');
+
+  // 5) 切到 FPU 线程 idle (tids[2])，SP 应自动 +0x68 跳过 FPU 扩展栈帧
+  assert.equal((await send(`Hg${idleTidHex}`))[0], 'OK');
+  const idleSpHex = (await send('pd'))[0];
+  const idleSp =
+    (parseInt(idleSpHex.slice(0, 2), 16) |
+      (parseInt(idleSpHex.slice(2, 4), 16) << 8) |
+      (parseInt(idleSpHex.slice(4, 6), 16) << 16) |
+      (parseInt(idleSpHex.slice(6, 8), 16) << 24)) >>>
+    0;
+  assert.equal(idleSp, (IDLE_PSP + 0x68) >>> 0);
+
+  // 6) monitor threads 输出完整线程表
+  const monHex = Buffer.from('threads', 'utf8').toString('hex');
+  const monRes = await send(`qRcmd,${monHex}`);
+  const monText = Buffer.from(monRes[0].slice(1), 'hex').toString('utf8');
+  assert.ok(monText.includes('imu_thread') && monText.includes('main') && monText.includes('idle'));
+
+  await server.dispose();
+});

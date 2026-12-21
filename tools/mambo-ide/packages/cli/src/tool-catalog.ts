@@ -151,7 +151,7 @@ export const MAMBO_CLI_TOOLS: readonly CliMcpToolDefinition[] = [
   },
   {
     name: 'mambo_west_build',
-    description: '在 Mambo West 终端回显并执行真实 west build 构建。',
+    description: '在 Mambo West 终端回显并执行真实 west build 构建（支持 --debug、--opt/--opt-all 与 --tracing）。',
     safetyLevel: 0,
     inputSchema: {
       type: 'object',
@@ -159,6 +159,10 @@ export const MAMBO_CLI_TOOLS: readonly CliMcpToolDefinition[] = [
         app: { type: 'string' },
         board: { type: 'string', enum: ['robomaster_board_c', 'dm_mc02', 'robomaster_board_a'] },
         pristine: { type: 'boolean' },
+        debug: { type: 'boolean' },
+        optLevel: { type: 'string', enum: ['default', 'Og', 'O0', 'O2', 'Os'] },
+        optAll: { type: 'boolean' },
+        tracing: { type: 'boolean' },
         verbose: { type: 'boolean' },
         extraOverlay: { type: 'string' },
         extraConf: { type: 'string' },
@@ -185,13 +189,16 @@ export const MAMBO_CLI_TOOLS: readonly CliMcpToolDefinition[] = [
   },
   {
     name: 'mambo_west_flash',
-    description: '原子化执行 west flash（suspend -> 擦写校验复位 -> loadElf -> resume，Level 1）。',
+    description: '原子化执行 west flash（suspend -> 擦写校验复位 -> loadElf -> resume，支持 SWD 频率、回读校验与复位开关，Level 1）。',
     safetyLevel: 1,
     inputSchema: {
       type: 'object',
       properties: {
         board: { type: 'string', enum: ['robomaster_board_c', 'dm_mc02', 'robomaster_board_a'] },
         runner: { type: 'string', enum: ['stlink', 'cmsis-dap'] },
+        swdSpeedKhz: { type: 'number' },
+        verify: { type: 'boolean' },
+        reset: { type: 'boolean' },
       },
     },
   },
@@ -296,12 +303,28 @@ export const MAMBO_CLI_TOOLS: readonly CliMcpToolDefinition[] = [
     },
   },
 
-  // 域 6: 诊断与协作 (3)
+  // 域 6: 诊断与协作 (4)
   {
     name: 'mambo_diagnose_fault',
     description: '读取并解码 Cortex-M Fault 寄存器 (CFSR/HFSR/MMFAR/BFAR) 输出排障建议。',
     safetyLevel: 0,
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'mambo_trace_capture',
+    description:
+      '非停核采集 Cortex-M 实时追踪（Mode A 零改动 SWD、Mode B mambo_trace.h 纳秒埋点、Mode C SystemView RTT），自动注入 Perfetto UI 并返回结构化诊断摘要（Level 0 只读）。',
+    safetyLevel: 0,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        app: { type: 'string' },
+        mode: { type: 'string', enum: ['swd-kernel', 'mambo-ring', 'sysview-rtt'] },
+        durationMs: { type: 'number' },
+        watchSymbols: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['app'],
+    },
   },
   {
     name: 'mambo_run_precommit',

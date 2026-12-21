@@ -58,10 +58,35 @@ const DEBUG_APIV2_ENTER = 0x30;
 const DEBUG_ENTER_SWD = 0xa3;
 const DEBUG_APIV2_GETLASTRWSTATUS2 = 0x3e;
 const DEBUG_APIV2_SWD_SET_FREQ = 0x43;
+const DEBUG_APIV3_SET_COM_FREQ = 0x62;
 const DEBUG_STATUS_OK = 0x80;
 // OpenOCD stlink_khz_to_speed_map: 0=4000kHz, 1=1800kHz(默认稳健值), 3=950kHz(降频兜底)
 const SWD_DIVISOR_DEFAULT_1800KHZ = 1;
 const SWD_DIVISOR_FALLBACK_950KHZ = 3;
+
+/** OpenOCD 标准 ST-Link V2 SWD 频率 (kHz) -> 分频系数映射 */
+export function stlinkKhzToSwdDivisor(khz?: number): number {
+  if (khz === undefined || !Number.isFinite(khz) || khz <= 0) {
+    return SWD_DIVISOR_DEFAULT_1800KHZ;
+  }
+  if (khz >= 4000) return 0;
+  if (khz >= 1800) return 1;
+  if (khz >= 950) return 3;
+  if (khz >= 480) return 7;
+  if (khz >= 240) return 15;
+  if (khz >= 125) return 31;
+  return 63;
+}
+
+function formatSwdSpeedLabel(khz?: number, fallbackLabel = '1.8 MHz (Auto)'): string {
+  if (khz === undefined || !Number.isFinite(khz) || khz <= 0) {
+    return fallbackLabel;
+  }
+  if (khz >= 1000) {
+    return `${Number((khz / 1000).toFixed(2))} MHz`;
+  }
+  return `${Math.round(khz)} kHz`;
+}
 
 function isTransientSwdErrorStatus(status: number): boolean {
   return (
@@ -489,6 +514,8 @@ export class WebUsbStLinkDriver {
   private version: StLinkVersionInfo = { stlink: 2, jtag: 0, swim: 0, apiV3: false };
   private claimed = false;
   private inDebug = false;
+  private currentSwdDivisor = SWD_DIVISOR_DEFAULT_1800KHZ;
+  private currentExplicitKhz?: number;
 
   constructor(device: UsbDeviceLike) {
     this.device = device;
@@ -496,6 +523,10 @@ export class WebUsbStLinkDriver {
 
   public get probeName(): string {
     return this.device.productName?.trim() || `ST-LINK (0x${this.device.productId.toString(16)})`;
+  }
+
+  public get isDebugMode(): boolean {
+    return this.inDebug;
   }
 
   public async open(): Promise<void> {
@@ -636,9 +667,29 @@ export class WebUsbStLinkDriver {
     return Number(((2 * adc * 1.2) / factor).toFixed(3));
   }
 
-  public async enterSwd(speedDivisor = SWD_DIVISOR_DEFAULT_1800KHZ): Promise<void> {
-    // 默认采用 OpenOCD 推荐的 1.8MHz 稳健时钟（divisor=1），避免 4MHz 下飞线或 WFI 睡眠触发 DP_WAIT
-    if (!this.version.apiV3 && this.version.jtag >= 22) {
+  public async enterSwd(
+    speedDivisor = SWD_DIVISOR_DEFAULT_1800KHZ,
+    explicitKhz?: number
+  ): Promise<void> {
+    this.currentSwdDivisor = speedDivisor;
+    this.currentExplicitKhz = explicitKhz && explicitKhz > 0 ? explicitKhz : undefined;
+    // ST-Link V3 支持直接按 kHz 设置 SWD 通信频率 (SET_COM_FREQ)；V2 走标准分频系数
+    if (this.version.apiV3 && this.currentExplicitKhz) {
+      const khz = Math.round(this.currentExplicitKhz) >>> 0;
+      await this.xfer(
+        new Uint8Array([
+          CMD_DEBUG,
+          DEBUG_APIV3_SET_COM_FREQ,
+          0x01,
+          0x00,
+          khz & 0xff,
+          (khz >> 8) & 0xff,
+          (khz >> 16) & 0xff,
+          (khz >> 24) & 0xff,
+        ]),
+        8
+      ).catch(() => {});
+    } else if (!this.version.apiV3 && this.version.jtag >= 22) {
       await this.xfer(
         new Uint8Array([CMD_DEBUG, DEBUG_APIV2_SWD_SET_FREQ, speedDivisor & 0xff, (speedDivisor >> 8) & 0xff]),
         2
@@ -669,7 +720,9 @@ export class WebUsbStLinkDriver {
     if (attempt >= 3) {
       await this.exitDebugMode().catch(() => {});
       await sleep(25);
-      await this.enterSwd(SWD_DIVISOR_FALLBACK_950KHZ).catch(() => {});
+      const fallbackDivisor = Math.max(this.currentSwdDivisor, SWD_DIVISOR_FALLBACK_950KHZ);
+      const fallbackKhz = this.currentExplicitKhz ? Math.min(this.currentExplicitKhz, 950) : undefined;
+      await this.enterSwd(fallbackDivisor, fallbackKhz).catch(() => {});
       await this.forceDebugWake();
     }
   }
@@ -1148,26 +1201,36 @@ export class WebUsbStLinkDriver {
     }
   }
 
-  /** 完整烧录：TVCC & IDCODE 校验 -> Halt -> 擦除 -> 写入 -> 100% 字节级回读校验 -> 复位 -> 退出 Debug */
+  /** 完整烧录：TVCC & IDCODE 校验 -> Halt -> 擦除 -> 写入 -> 按需 100% 字节级回读校验 -> 按需复位 -> 退出 Debug */
   public async flashBinary(
     board: BoardSpec,
     bin: Uint8Array,
-    onProgress?: (ev: FlashProgressEvent) => void
+    onProgress?: (ev: FlashProgressEvent) => void,
+    options?: { swdSpeedKhz?: number; verify?: boolean; reset?: boolean }
   ): Promise<void> {
     if (bin.byteLength === 0) throw new Error('待烧录固件镜像为空');
     if (bin.byteLength > board.flashSizeBytes) {
       throw new Error(`固件大小 (${bin.byteLength}B) 超出 ${board.mcu} Flash 容量 (${board.flashSizeBytes}B)`);
     }
 
-    onProgress?.({ phase: 'connecting', percent: 0, message: `正在连接 ${this.probeName}...` });
+    const explicitKhz =
+      options?.swdSpeedKhz !== undefined && Number.isFinite(options.swdSpeedKhz) && options.swdSpeedKhz > 0
+        ? options.swdSpeedKhz
+        : undefined;
+    const swdDivisor = stlinkKhzToSwdDivisor(explicitKhz);
+    const verify = options?.verify !== false;
+    const reset = options?.reset !== false;
+    const speedLabel = formatSwdSpeedLabel(explicitKhz, '1.8 MHz');
+
+    onProgress?.({ phase: 'connecting', percent: 0, message: `正在连接 ${this.probeName} (SWD ${speedLabel})...` });
     await this.open();
     try {
-      onProgress?.({ phase: 'checking_id', percent: 5, message: '校验 TVCC 与 DBGMCU_IDCODE...' });
+      onProgress?.({ phase: 'checking_id', percent: 5, message: `校验 TVCC 与 DBGMCU_IDCODE (SWD ${speedLabel})...` });
       const tvcc = await this.getTargetVoltage();
       if (tvcc < 1.8) {
         throw new Error(`目标板供电异常 (TVCC=${tvcc.toFixed(2)}V < 1.8V)`);
       }
-      await this.enterSwd();
+      await this.enterSwd(swdDivisor, explicitKhz);
       let idcodeRaw = await this.readU32(board.dbgmcuIdcodeAddr);
       let devId = idcodeRaw & 0x0fff;
       if (devId !== board.expectedDevId) {
@@ -1191,12 +1254,29 @@ export class WebUsbStLinkDriver {
         await this.programH7(board, bin, onProgress);
       }
 
-      await this.verifyFlashBytes(board, bin, onProgress);
+      if (verify) {
+        await this.verifyFlashBytes(board, bin, onProgress);
+      } else {
+        onProgress?.({ phase: 'verifying', percent: 95, message: '已跳过回读校验 (--no-verify)' });
+      }
 
-      onProgress?.({ phase: 'resetting', percent: 96, message: '校验通过，正在复位运行新固件...' });
-      await this.resetSystem();
+      if (reset) {
+        onProgress?.({
+          phase: 'resetting',
+          percent: 96,
+          message: verify ? '校验通过，正在复位运行新固件...' : '写入完成，正在复位运行新固件...',
+        });
+        await this.resetSystem();
+      } else {
+        onProgress?.({ phase: 'resetting', percent: 96, message: '已保持停核未复位 (--no-reset)' });
+      }
+
       await this.exitDebugMode().catch(() => {});
-      onProgress?.({ phase: 'done', percent: 100, message: `烧录与 100% 校验完成 (${bin.byteLength} 字节)` });
+      const doneSuffix = [
+        verify ? '100% 校验' : '已跳过校验',
+        reset ? '已复位运行' : '保持停核',
+      ].join(' / ');
+      onProgress?.({ phase: 'done', percent: 100, message: `烧录完成 (${bin.byteLength} 字节，${doneSuffix})` });
     } finally {
       await this.close();
     }

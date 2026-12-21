@@ -305,6 +305,10 @@ export class WebHidCmsisDapDriver {
     );
   }
 
+  public get isConnected(): boolean {
+    return this.connected;
+  }
+
   public async open(): Promise<void> {
     this.closed = false;
     if (!this.device.opened) {
@@ -653,23 +657,37 @@ export class WebHidCmsisDapDriver {
   }
 
   /**
-   * 通过 SWD MEM-AP 直接操纵 RM0090 / RM0468 公开寄存器擦写并 100% 校验
+   * 通过 SWD MEM-AP 直接操纵 RM0090 / RM0468 公开寄存器擦写并按需 100% 校验与复位
    */
   public async flashBinary(
     board: BoardSpec,
     bin: Uint8Array,
-    onProgress?: (ev: FlashProgressEvent) => void
+    onProgress?: (ev: FlashProgressEvent) => void,
+    options?: { swdSpeedKhz?: number; verify?: boolean; reset?: boolean }
   ): Promise<void> {
     if (bin.byteLength === 0) throw new Error('待烧录固件镜像为空');
     if (bin.byteLength > board.flashSizeBytes) {
       throw new Error(`固件大小 (${bin.byteLength}B) 超出 ${board.mcu} Flash 容量 (${board.flashSizeBytes}B)`);
     }
 
-    onProgress?.({ phase: 'connecting', percent: 0, message: `连接 ${this.probeName}...` });
+    const explicitKhz =
+      options?.swdSpeedKhz !== undefined && Number.isFinite(options.swdSpeedKhz) && options.swdSpeedKhz > 0
+        ? options.swdSpeedKhz
+        : undefined;
+    const clockHz = explicitKhz ? Math.round(explicitKhz * 1000) : 4_000_000;
+    const verify = options?.verify !== false;
+    const reset = options?.reset !== false;
+    const speedLabel = explicitKhz
+      ? explicitKhz >= 1000
+        ? `${Number((explicitKhz / 1000).toFixed(2))} MHz`
+        : `${Math.round(explicitKhz)} kHz`
+      : '4 MHz';
+
+    onProgress?.({ phase: 'connecting', percent: 0, message: `连接 ${this.probeName} (SWD ${speedLabel})...` });
     await this.open();
     try {
-      await this.connectSwd();
-      onProgress?.({ phase: 'checking_id', percent: 5, message: '校验 DBGMCU_IDCODE...' });
+      await this.connectSwd(clockHz);
+      onProgress?.({ phase: 'checking_id', percent: 5, message: `校验 DBGMCU_IDCODE (SWD ${speedLabel})...` });
       const idcodeRaw = await this.readMemU32(board.dbgmcuIdcodeAddr);
       const devId = idcodeRaw & 0x0fff;
       if (devId !== board.expectedDevId) {
@@ -685,28 +703,45 @@ export class WebHidCmsisDapDriver {
         await this.programH7(board, bin, onProgress);
       }
 
-      const verifyLen = (bin.byteLength + 3) & ~3;
-      const readBack = await this.readMem32Block(board.flashBase, verifyLen);
-      for (let i = 0; i < bin.byteLength; i++) {
-        if (readBack[i] !== bin[i]) {
-          throw new Error(`CMSIS-DAP 回读校验失败 @ 0x${(board.flashBase + i).toString(16)}`);
+      if (verify) {
+        const verifyLen = (bin.byteLength + 3) & ~3;
+        const readBack = await this.readMem32Block(board.flashBase, verifyLen);
+        for (let i = 0; i < bin.byteLength; i++) {
+          if (readBack[i] !== bin[i]) {
+            throw new Error(`CMSIS-DAP 回读校验失败 @ 0x${(board.flashBase + i).toString(16)}`);
+          }
         }
+        onProgress?.({ phase: 'verifying', percent: 95, message: `100% 回读校验通过 (${bin.byteLength}B)` });
+      } else {
+        onProgress?.({ phase: 'verifying', percent: 95, message: '已跳过回读校验 (--no-verify)' });
       }
-      onProgress?.({ phase: 'verifying', percent: 95, message: `100% 回读校验通过 (${bin.byteLength}B)` });
 
-      onProgress?.({ phase: 'resetting', percent: 97, message: '软复位目标板...' });
-      await this.writeMemU32(AIRCR_ADDR, AIRCR_SYSRESETREQ);
-      onProgress?.({ phase: 'done', percent: 100, message: `烧录成功 (${bin.byteLength} 字节)` });
+      if (reset) {
+        onProgress?.({ phase: 'resetting', percent: 97, message: '软复位目标板...' });
+        await this.writeMemU32(AIRCR_ADDR, AIRCR_SYSRESETREQ);
+      } else {
+        onProgress?.({ phase: 'resetting', percent: 97, message: '已保持停核未复位 (--no-reset)' });
+      }
+
+      const doneSuffix = [
+        verify ? '100% 校验' : '已跳过校验',
+        reset ? '已复位运行' : '保持停核',
+      ].join(' / ');
+      onProgress?.({ phase: 'done', percent: 100, message: `烧录成功 (${bin.byteLength} 字节，${doneSuffix})` });
     } finally {
       await this.close();
     }
   }
 
   /** 读取并解码 Cortex-M4/M7 CFSR / HFSR / MMFAR / BFAR 异常寄存器 */
-  public async readFaultDiagnostics(): Promise<CortexMFaultReport> {
+  public async readFaultDiagnostics(swdSpeedKhz?: number): Promise<CortexMFaultReport> {
+    const clockHz =
+      swdSpeedKhz !== undefined && Number.isFinite(swdSpeedKhz) && swdSpeedKhz > 0
+        ? Math.round(swdSpeedKhz * 1000)
+        : 4_000_000;
     await this.open();
     try {
-      await this.connectSwd();
+      await this.connectSwd(clockHz);
       const cfsr = await this.readMemU32(CORTEX_M_FAULT_REGS.CFSR);
       const hfsr = await this.readMemU32(CORTEX_M_FAULT_REGS.HFSR);
       const mmfar = await this.readMemU32(CORTEX_M_FAULT_REGS.MMFAR);

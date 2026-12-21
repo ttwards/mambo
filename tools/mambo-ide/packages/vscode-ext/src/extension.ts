@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import {
   MAMBO_FS_SCHEME,
   MamboFsProvider,
+  normalizeMamboPath,
   parseDeepLinkParams,
 } from './mambo-fs-provider';
 import { HardwareArbiter } from './hardware-arbiter';
@@ -13,7 +14,9 @@ import { CSymbolIndexer } from './c-symbol-indexer';
 import { MAMBO_MCP_TOOLS, MamboMcpRouter } from './agent-bridge';
 import { DefaultMamboCoreAdapter } from './default-core-adapter';
 import { MamboDebugAdapterFactory } from './gdb-debug-adapter';
+import { extractCEvaluatableExpression } from './gdb-mi-parser';
 import { SvdPeripheralViewProvider, type SvdTreeNode } from './svd-peripheral-view';
+import { PerfettoTraceViewProvider } from './perfetto-view';
 import {
   RepoWorkspaceManager,
   compareWestManifestWithSdk,
@@ -34,6 +37,7 @@ export interface MamboExtensionExports {
   terminal: MamboWestTerminal;
   indexer: CSymbolIndexer;
   mcpRouter: MamboMcpRouter;
+  perfettoView: PerfettoTraceViewProvider;
   toolCount: number;
   setCoreAdapter(adapter: MamboCoreAdapter): void;
 }
@@ -51,9 +55,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     app: deepLink.app ?? 'template',
     board: deepLink.board ?? cfg.get<SupportedBoardId>('defaultBoard', 'robomaster_board_c'),
     runner: cfg.get<FlashRunnerId>('defaultRunner', 'stlink'),
+    swdSpeedKhz: 0,
+    flashVerify: true,
+    flashReset: true,
+    optLevel: 'default',
+    optAll: false,
     pristine: false,
     debug: false,
     verbose: false,
+    tracing: false,
     extraOverlay: '',
     extraConf: '',
     authMode: cfg.get<HardwareAuthMode>('agent.hardwareAuthMode', 'prompt'),
@@ -62,6 +72,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     dirtyCount: 0,
     mountedRepos: [],
   };
+
+  const formatSwdSpeedArg = (khz: number): string =>
+    khz >= 1000 ? `${Number((khz / 1000).toFixed(2))}M` : `${Math.round(khz)}k`;
 
   // 1. mambo-fs 虚拟文件系统（基于站点根路径解析同源 assets/workspace-seed.json.gz）
   const assetsBaseUri = vscode.Uri.joinPath(context.extensionUri, '..', '..', 'assets');
@@ -93,9 +106,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const arbiter = new HardwareArbiter(getCoreAdapter);
   arbiter.setAuthMode(state.authMode);
 
-  // 3. 开放式多仓库管理器 + 原生 Pseudoterminal (`Mambo West`)
+  // 3. 开放式多仓库管理器 + 原生 Pseudoterminal (`Mambo West`) + 按 App 隔离的最近构建 ELF 缓存
   const repoManager = new RepoWorkspaceManager();
   let sidebarRef: MamboSidebarViewProvider | undefined;
+  let perfettoViewRef: PerfettoTraceViewProvider | undefined;
+  const lastBuiltElfByApp = new Map<
+    string,
+    { elfBytes: Uint8Array; app: string; board: SupportedBoardId }
+  >();
   const syncWorkspaceState = () => {
     state.apps = fs.listApps();
     if (state.apps.length > 0 && !state.apps.includes(state.app)) {
@@ -112,16 +130,122 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     sidebarRef?.pushState();
   };
 
-  const createWestTerminalPty = (): MamboWestTerminal =>
-    new MamboWestTerminal(
+  const buildDiagnostics = vscode.languages.createDiagnosticCollection('mambo-build');
+  context.subscriptions.push(buildDiagnostics);
+
+  const resolveDiagnosticUri = (rawFile: string, fallbackApp: string): vscode.Uri | undefined => {
+    const cleaned = rawFile.replace(/\\/g, '/').trim();
+    const candidates: string[] = [];
+    if (cleaned) {
+      const stripped = cleaned.replace(/^\/+/, '');
+      if (stripped.startsWith('workspace/mambo/')) {
+        candidates.push(stripped.slice('workspace/mambo/'.length));
+      } else if (stripped.startsWith('workspace/')) {
+        candidates.push(stripped.slice('workspace/'.length));
+      }
+      candidates.push(stripped);
+    } else if (fallbackApp) {
+      candidates.push(`${fallbackApp.replace(/^\/+|\/+$/g, '')}/src/main.c`);
+    }
+    for (const c of candidates) {
+      if (fs.hasFile(c)) {
+        return vscode.Uri.parse(`${MAMBO_FS_SCHEME}:/${c}`);
+      }
+    }
+    if (candidates[0]) {
+      return vscode.Uri.parse(`${MAMBO_FS_SCHEME}:/${candidates[0]}`);
+    }
+    return undefined;
+  };
+
+  const publishBuildDiagnostics = (res: import('./types').BuildArtifactResult): void => {
+    buildDiagnostics.clear();
+    if (!Array.isArray(res.diagnostics) || res.diagnostics.length === 0) return;
+    const grouped = new Map<string, { uri: vscode.Uri; list: vscode.Diagnostic[] }>();
+    for (const d of res.diagnostics) {
+      const uri = resolveDiagnosticUri(d.file, res.app);
+      if (!uri) continue;
+      const line = Math.max(0, (d.line || 1) - 1);
+      const col = Math.max(0, (d.column || 1) - 1);
+      const range = new vscode.Range(line, col, line, col + 1);
+      const sev =
+        d.severity === 'error'
+          ? vscode.DiagnosticSeverity.Error
+          : d.severity === 'warning'
+            ? vscode.DiagnosticSeverity.Warning
+            : vscode.DiagnosticSeverity.Information;
+      const diag = new vscode.Diagnostic(range, d.message, sev);
+      diag.source = d.stage === 'link' ? 'mambo-lld' : 'mambo-west-build';
+      if (Array.isArray(d.notes) && d.notes.length > 0 && typeof vscode.DiagnosticRelatedInformation === 'function') {
+        const related: vscode.DiagnosticRelatedInformation[] = [];
+        for (const n of d.notes) {
+          const nUri = resolveDiagnosticUri(n.file, res.app);
+          if (!nUri) continue;
+          const nLine = Math.max(0, (n.line || 1) - 1);
+          const nCol = Math.max(0, (n.column || 1) - 1);
+          related.push(
+            new vscode.DiagnosticRelatedInformation(
+              new vscode.Location(nUri, new vscode.Range(nLine, nCol, nLine, nCol + 1)),
+              n.message
+            )
+          );
+        }
+        if (related.length > 0) diag.relatedInformation = related;
+      }
+      const key = uri.toString();
+      let bucket = grouped.get(key);
+      if (!bucket) {
+        bucket = { uri, list: [] };
+        grouped.set(key, bucket);
+      }
+      bucket.list.push(diag);
+    }
+    for (const { uri, list } of grouped.values()) {
+      buildDiagnostics.set(uri, list);
+    }
+  };
+
+  const createWestTerminalPty = (): MamboWestTerminal => {
+    const pty = new MamboWestTerminal(
       context,
       fs,
       arbiter,
       getCoreAdapter,
-      () => ({ app: state.app, board: state.board, runner: state.runner }),
+      () => ({
+        app: state.app,
+        board: state.board,
+        runner: state.runner,
+        tracing: state.tracing,
+        swdSpeedKhz: state.swdSpeedKhz,
+        flashVerify: state.flashVerify,
+        flashReset: state.flashReset,
+        optLevel: state.optLevel,
+        optAll: state.optAll,
+      }),
       repoManager,
       () => syncWorkspaceState()
     );
+    pty.setPerfettoTraceHost(perfettoViewRef);
+    pty.setStateHooks({
+      onTracingFlagChange: (tracing) => {
+        if (state.tracing !== tracing) {
+          state.tracing = tracing;
+          sidebarRef?.pushState();
+        }
+      },
+      onBuildArtifact: (entry) => {
+        lastBuiltElfByApp.set(entry.app, entry);
+      },
+      onBuildDiagnostics: (res) => {
+        publishBuildDiagnostics(res);
+      },
+      onCleanArtifacts: () => {
+        lastBuiltElfByApp.clear();
+        buildDiagnostics.clear();
+      },
+    });
+    return pty;
+  };
 
   let terminalSeq = 1;
   const terminal = createWestTerminalPty();
@@ -217,14 +341,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     const parts = ['west', 'build', '-b', state.board];
     if (state.pristine) parts.push('--pristine');
     if (state.debug) parts.push('--debug');
+    if (state.optLevel && state.optLevel !== 'default') {
+      parts.push('--opt', state.optLevel);
+      if (state.optAll) parts.push('--opt-all');
+    }
     if (state.verbose) parts.push('-v');
+    if (state.tracing) parts.push('--tracing');
     if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
     if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
     parts.push(state.app);
     return parts.join(' ');
   };
 
-  const buildFlashCommand = (): string => `west flash --board ${state.board} -r ${state.runner}`;
+  const buildFlashCommand = (): string => {
+    const parts = ['west', 'flash', '--board', state.board, '-r', state.runner];
+    if (state.swdSpeedKhz > 0) parts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+    if (!state.flashVerify) parts.push('--no-verify');
+    if (!state.flashReset) parts.push('--no-reset');
+    return parts.join(' ');
+  };
 
   const runAction = async (
     action:
@@ -234,12 +369,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       | 'buildAndFlash'
       | 'debug'
       | 'openPlotter'
+      | 'openPerfettoTrace'
       | 'faultDump'
       | 'precommit'
       | 'createPr'
       | 'importRepo'
       | 'openLocalFolder'
       | 'exportPatch'
+      | 'releaseUsb'
+      | 'clearAssetCache'
   ): Promise<void> => {
     ensurePrimaryTerminal();
     switch (action) {
@@ -266,8 +404,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       case 'openPlotter':
         await terminal.runCommand('west rtt', true);
         break;
-      case 'faultDump':
-        await terminal.runCommand('west fault-dump', true);
+      case 'openPerfettoTrace':
+        await vscode.commands.executeCommand('mambo.openPerfettoTrace');
+        break;
+      case 'faultDump': {
+        const parts = ['west', 'fault-dump', '-r', state.runner];
+        if (state.swdSpeedKhz > 0) parts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+        await terminal.runCommand(parts.join(' '), true);
+        break;
+      }
+      case 'releaseUsb': {
+        const msg = await releaseAllUsbProbes();
+        void vscode.window.showInformationMessage(msg);
+        break;
+      }
+      case 'clearAssetCache':
+        await vscode.commands.executeCommand('mambo.clearAssetCache');
         break;
       case 'precommit':
         await terminal.runCommand('pre-commit run --all-files', true);
@@ -334,10 +486,35 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   };
 
   // 4.5 Web GDB 内联调试适配器 (mambo-gdb) + CMSIS-SVD 外设寄存器树视图 (mambo.peripherals)
-  //     + 常驻底部状态栏 USB 探针占用/释放指示器
+  //     + Perfetto 实时性能追踪面板 + 常驻底部状态栏 USB 探针占用/释放指示器
   let svdViewRef: SvdPeripheralViewProvider | undefined;
   let probeStatusItem: vscode.StatusBarItem | undefined;
   let debugSessionActive = false;
+  let tracingSessionActive = false;
+
+  const isPlotterHardwareConnected = async (): Promise<boolean> => {
+    const plotter = arbiter.getPlotterApi();
+    if (!plotter?.getStatus) return false;
+    try {
+      const st = (await plotter.getStatus()) as
+        | {
+            connected?: boolean;
+            hardwareConnected?: boolean;
+            transport?: string;
+            probeConnected?: boolean;
+          }
+        | undefined;
+      const isHardwareTransport =
+        typeof st?.transport === 'string'
+          ? st.transport.toLowerCase() !== 'sim' && st.transport.toLowerCase() !== 'none'
+          : true;
+      return Boolean(
+        (st?.hardwareConnected || st?.probeConnected || st?.connected) && isHardwareTransport
+      );
+    } catch {
+      return false;
+    }
+  };
 
   const inspectOpenedWebProbes = async (): Promise<{
     authorizedCount: number;
@@ -372,12 +549,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     return { authorizedCount, openedNames };
   };
 
-  const updateProbeStatusBar = (mode: 'idle' | 'flashing' | 'debugging' | 'released', detail?: string): void => {
+  const updateProbeStatusBar = (
+    mode: 'idle' | 'flashing' | 'debugging' | 'tracing' | 'released',
+    detail?: string
+  ): void => {
     if (!probeStatusItem) return;
     if (mode === 'debugging') {
       probeStatusItem.text = `$(debug-alt) USB: Web GDB 占用中 (${state.runner})`;
       probeStatusItem.tooltip =
         detail ?? 'Web GDB 正在独占硬件调试探针；点击可停止调试并彻底释放 USB 给其他工具。';
+      probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    } else if (mode === 'tracing') {
+      probeStatusItem.text = `$(pulse) USB: Perfetto 采集中 (${state.runner})`;
+      probeStatusItem.tooltip =
+        detail ?? 'Perfetto Trace 正在通过非停核 SWD 采集性能数据；点击可停止采集并彻底释放 USB 探针。';
       probeStatusItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else if (mode === 'flashing') {
       probeStatusItem.text = `$(sync~spin) USB: 正在烧录 (${state.runner})...`;
@@ -418,11 +603,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       debugFactory.getActiveAdapter()?.dispose();
       actions.push('已停止 Web GDB 会话');
     }
-    // 2. 若 ARES Plotter 持有 RTT 探针，通知其暂停释放
+    // 1.5 若 Perfetto 正在实时采集，先优雅停止
+    if (tracingSessionActive) {
+      perfettoViewRef?.stopCapture();
+      tracingSessionActive = false;
+      actions.push('已停止 Perfetto 采集');
+    }
+    // 2. 若 ARES Plotter 真实处于硬件连接活跃态，通知其暂停释放
     const plotter = arbiter.getPlotterApi();
+    const plotterHwActive = await isPlotterHardwareConnected();
     if (plotter?.suspendHardwareProbe) {
       await plotter.suspendHardwareProbe().catch(() => undefined);
-      actions.push('已通知 ARES Plotter 暂停探针');
+      if (plotterHwActive) {
+        actions.push('已通知 ARES Plotter 暂停探针');
+      }
     }
     // 3. 兜底关闭当前页面所有仍处于 opened 状态的 ST-Link/CMSIS-DAP WebUSB/WebHID 句柄
     const nav = globalThis.navigator as {
@@ -454,8 +648,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       actions.push(`关闭了 ${closedCount} 个活动 USB/HID 句柄`);
     }
     debugSessionActive = false;
+    tracingSessionActive = false;
     svdViewRef?.setDebugSessionActive(false);
-    updateProbeStatusBar('released');
+    const postReleaseProbe = await inspectOpenedWebProbes();
+    updateProbeStatusBar(
+      'released',
+      `USB 探针已彻底释放（当前 ${postReleaseProbe.openedNames.length} 个打开句柄），本地工具或其他网页现可直接使用。`
+    );
     const summary =
       actions.length > 0
         ? `USB 调试探针已彻底释放（${actions.join('，')}），其他网页或本地工具现可直接使用。`
@@ -466,12 +665,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const debugFactory = new MamboDebugAdapterFactory({
     fs,
     arbiter,
-    getDefaults: () => ({ app: state.app, board: state.board, runner: state.runner }),
+    getDefaults: () => ({
+      app: state.app,
+      board: state.board,
+      runner: state.runner,
+      swdSpeedKhz: state.swdSpeedKhz,
+    }),
     hasJspi: () => getCoreAdapter()?.hasGdbJspi?.() ?? false,
     ensureBuiltElf: async (opts) => {
       ensurePrimaryTerminal();
       const parts = ['west', 'build', '-b', opts.board];
       if (opts.debug) parts.push('--debug');
+      if (state.optLevel && state.optLevel !== 'default') {
+        parts.push('--opt', state.optLevel);
+        if (state.optAll) parts.push('--opt-all');
+      }
       if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
       if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
       parts.push(opts.app);
@@ -482,9 +690,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       if (opts.flashBeforeDebug) {
         updateProbeStatusBar('flashing');
         try {
-          const flashRes = await terminal.runCommand(
-            `west flash --board ${opts.board} -r ${opts.runner}`,
-            true
+          const flashParts = ['west', 'flash', '--board', opts.board, '-r', opts.runner];
+          if (state.swdSpeedKhz > 0) flashParts.push('--speed', formatSwdSpeedArg(state.swdSpeedKhz));
+          // Web GDB Launch 前置门禁已弹出断电确认模态框，此处免重复弹出第二次
+          const flashRes = await arbiter.withPowerDisconnectedConfirmed(() =>
+            terminal.runCommand(flashParts.join(' '), true)
           );
           if (flashRes.exitCode !== 0) {
             const detail = (flashRes.output || '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ');
@@ -500,6 +710,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       }
       const elfPath = 'build/zephyr/zephyr.elf';
       const elfBytes = terminal.getLastBuild()?.elfBytes ?? fs.readBinaryFile(elfPath);
+      if (elfBytes && elfBytes.byteLength > 0) {
+        const normApp = normalizeMamboPath(opts.app);
+        lastBuiltElfByApp.set(normApp, { elfBytes, app: normApp, board: opts.board });
+      }
       return { elfBytes, elfPath };
     },
     openRspSession: async (opts) => {
@@ -507,7 +721,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       if (!core?.openGdbRspSession) {
         throw new Error('当前运行时未启用 @mambo/core Web GDB 硬件探针驱动。');
       }
-      const session = await core.openGdbRspSession(opts);
+      const swdSpeedKhz =
+        opts.swdSpeedKhz && opts.swdSpeedKhz > 0
+          ? opts.swdSpeedKhz
+          : state.swdSpeedKhz > 0
+            ? state.swdSpeedKhz
+            : undefined;
+      const session = await core.openGdbRspSession({ ...opts, swdSpeedKhz });
       debugSessionActive = true;
       updateProbeStatusBar('debugging');
       return session;
@@ -531,9 +751,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         updateProbeStatusBar('debugging');
       } else {
         updateProbeStatusBar('released');
-        if (typeof vscode.window.setStatusBarMessage === 'function') {
-          vscode.window.setStatusBarMessage('$(plug) Mambo: Web GDB 已退出，USB 调试探针已释放', 6000);
-        }
+        void (async () => {
+          const [plotterActive, probeState] = await Promise.all([
+            isPlotterHardwareConnected(),
+            inspectOpenedWebProbes(),
+          ]);
+          if (debugSessionActive || tracingSessionActive) return;
+          if (plotterActive) {
+            updateProbeStatusBar(
+              'idle',
+              `Web GDB 已退出，USB 探针已交还给 ARES Plotter RTT（当前打开句柄: ${probeState.openedNames.length}）。点击可彻底释放给本地工具。`
+            );
+            if (typeof vscode.window.setStatusBarMessage === 'function') {
+              vscode.window.setStatusBarMessage(
+                '$(plug) Mambo: Web GDB 已退出，USB 探针已交还给 ARES Plotter RTT',
+                6000
+              );
+            }
+          } else {
+            updateProbeStatusBar(
+              'released',
+              `Web GDB 已退出，USB 探针已彻底释放（当前 ${probeState.openedNames.length} 个打开句柄，本地工具或其他网页现可直接使用）。`
+            );
+            if (typeof vscode.window.setStatusBarMessage === 'function') {
+              vscode.window.setStatusBarMessage(
+                '$(plug) Mambo: Web GDB 已退出，USB 探针已彻底释放',
+                6000
+              );
+            }
+          }
+        })();
       }
     },
   });
@@ -541,6 +788,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   if (typeof vscode.debug?.registerDebugAdapterDescriptorFactory === 'function') {
     context.subscriptions.push(
       vscode.debug.registerDebugAdapterDescriptorFactory('mambo-gdb', debugFactory)
+    );
+  }
+  if (typeof vscode.languages?.registerEvaluatableExpressionProvider === 'function') {
+    context.subscriptions.push(
+      vscode.languages.registerEvaluatableExpressionProvider([{ language: 'c' }, { language: 'cpp' }], {
+        provideEvaluatableExpression(document, position) {
+          const lineText = document.lineAt(position.line).text;
+          const hit = extractCEvaluatableExpression(lineText, position.character);
+          if (!hit) return undefined;
+          return new vscode.EvaluatableExpression(
+            new vscode.Range(position.line, hit.start, position.line, hit.end),
+            hit.expression
+          );
+        },
+      })
     );
   }
 
@@ -554,6 +816,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           board: state.board,
           app: state.app,
           runner: state.runner,
+          ...(state.swdSpeedKhz > 0 ? { swdSpeedKhz: state.swdSpeedKhz } : {}),
           elfPath: 'build/zephyr/zephyr.elf',
         }
       : {
@@ -563,6 +826,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           board: state.board,
           app: state.app,
           runner: state.runner,
+          ...(state.swdSpeedKhz > 0 ? { swdSpeedKhz: state.swdSpeedKhz } : {}),
           elfPath: 'build/zephyr/zephyr.elf',
           buildBeforeDebug: true,
           flashBeforeDebug: true,
@@ -630,7 +894,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         if (session.type === 'mambo-gdb') {
           debugSessionActive = false;
           svdViewRef?.setDebugSessionActive(false);
-          updateProbeStatusBar('released');
+          if (!tracingSessionActive) {
+            void Promise.all([isPlotterHardwareConnected(), inspectOpenedWebProbes()]).then(
+              ([plotterActive, probeState]) => {
+                if (debugSessionActive || tracingSessionActive) return;
+                if (plotterActive) {
+                  updateProbeStatusBar(
+                    'idle',
+                    `Web GDB 已退出，USB 探针已交还给 ARES Plotter RTT（当前打开句柄: ${probeState.openedNames.length}）。`
+                  );
+                } else {
+                  updateProbeStatusBar(
+                    'released',
+                    `Web GDB 已退出，USB 探针已彻底释放（当前 ${probeState.openedNames.length} 个打开句柄）。`
+                  );
+                }
+              }
+            );
+          }
         }
       })
     );
@@ -682,6 +963,108 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   }
   void svdView.loadForBoard(state.board);
 
+  // 4.55 Perfetto 实时追踪视图提供器（严格显式 App/ELF 校验 + USB 探针状态栏联动）
+  const getLastBuiltElf = (
+    app?: string
+  ): { elfBytes: Uint8Array; app: string; board: SupportedBoardId } | undefined => {
+    const targetApp = app !== undefined ? normalizeMamboPath(app) : normalizeMamboPath(state.app);
+    if (!targetApp) return undefined;
+    const hit = lastBuiltElfByApp.get(targetApp);
+    if (hit && hit.elfBytes.byteLength > 0) return hit;
+    return terminal.getLastBuiltElf(targetApp);
+  };
+
+  const buildAppIfNeeded = async (
+    app: string,
+    board: SupportedBoardId
+  ): Promise<{ elfBytes: Uint8Array; app: string; board: SupportedBoardId } | undefined> => {
+    const normApp = normalizeMamboPath(app);
+    if (!normApp) return undefined;
+    const existing = getLastBuiltElf(normApp);
+    if (existing && existing.board === board) return existing;
+
+    const confirmBtn = '立即编译';
+    const choice = await vscode.window.showInformationMessage(
+      `尚未找到应用 "${normApp}" (${board}) 的已编译 ELF，是否立即执行 west build 编译？`,
+      { modal: true },
+      confirmBtn
+    );
+    if (choice !== confirmBtn) {
+      return undefined;
+    }
+
+    ensurePrimaryTerminal();
+    const parts = ['west', 'build', '-b', board];
+    if (state.tracing) parts.push('--tracing');
+    if (state.extraOverlay.trim()) parts.push('--extra-dtc-overlay', state.extraOverlay.trim());
+    if (state.extraConf.trim()) parts.push('--extra-conf', state.extraConf.trim());
+    parts.push(normApp);
+    const buildRes = await terminal.runCommand(parts.join(' '), true);
+    if (buildRes.exitCode !== 0) {
+      void vscode.window.showErrorMessage(`应用 "${normApp}" 编译失败，请查看 Mambo West 终端输出。`);
+      return undefined;
+    }
+
+    const built = getLastBuiltElf(normApp);
+    if (built) return built;
+    if (fs.hasFile('build/zephyr/zephyr.elf')) {
+      const entry = {
+        elfBytes: fs.readBinaryFile('build/zephyr/zephyr.elf'),
+        app: normApp,
+        board,
+      };
+      lastBuiltElfByApp.set(normApp, entry);
+      return entry;
+    }
+    return undefined;
+  };
+
+  const perfettoView = new PerfettoTraceViewProvider({
+    context,
+    arbiter,
+    getCoreAdapter,
+    getBuildState: () => ({
+      ...state,
+      apps: fs.listApps(),
+      workspaceMode: fs.getWorkspaceMode(),
+      dirtyCount: fs.getDirtyFiles().length,
+    }),
+    getApps: () => fs.listApps(),
+    getLastBuiltElf,
+    buildAppIfNeeded,
+    onProbeStateChange: (probeState, detail) => {
+      if (probeState === 'tracing') {
+        tracingSessionActive = true;
+        updateProbeStatusBar('tracing', detail);
+      } else if (probeState === 'released') {
+        tracingSessionActive = false;
+        updateProbeStatusBar('released', detail);
+        void inspectOpenedWebProbes().then((latest) => {
+          if (debugSessionActive || tracingSessionActive) return;
+          if (latest.openedNames.length > 0) {
+            updateProbeStatusBar(
+              'idle',
+              detail ??
+                `Perfetto 已释放自身通道；当前仍检测到打开句柄: ${latest.openedNames.join(', ')}（${latest.openedNames.length} 个）。`
+            );
+          } else {
+            updateProbeStatusBar(
+              'released',
+              detail ??
+                `USB 探针已彻底释放（当前 0 个打开句柄，已授权设备 ${latest.authorizedCount} 台，本地工具和其他网页现可直接使用）。`
+            );
+          }
+        });
+      } else {
+        tracingSessionActive = false;
+        updateProbeStatusBar(debugSessionActive ? 'debugging' : 'idle', detail);
+      }
+    },
+  });
+  perfettoViewRef = perfettoView;
+  terminal.setPerfettoTraceHost(perfettoView);
+  context.subscriptions.push(perfettoView);
+
   // 4.6 确保 DAP 虚拟只读源码（scheme=debug，如按需拉取的 Zephyr .c/.h 文件）自动获得 C/C++ 语法高亮
   if (
     typeof vscode.workspace?.onDidOpenTextDocument === 'function' &&
@@ -714,6 +1097,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       board: state.board,
       app: state.app,
       runner: state.runner,
+      ...(state.swdSpeedKhz > 0 ? { swdSpeedKhz: state.swdSpeedKhz } : {}),
       elfPath: 'build/zephyr/zephyr.elf',
       buildBeforeDebug: true,
       flashBeforeDebug: true,
@@ -757,24 +1141,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     ['mambo.openLocalFolder', () => runAction('openLocalFolder')],
     ['mambo.exportPatch', () => runAction('exportPatch')],
     ['mambo.debug', () => runAction('debug')],
+    ['mambo.openPerfettoTrace', () => perfettoView.openPanel({ app: state.app })],
+    [
+      'mambo.startPerfettoCapture',
+      async () => {
+        await perfettoView.openPanel({ app: state.app });
+        await perfettoView.startCapture({ app: state.app });
+      },
+    ],
+    ['mambo.importTraceFile', () => perfettoView.importTraceFile()],
+    ['mambo.overlayPlotterCsv', () => perfettoView.overlayPlotterCsv()],
     ['mambo.releaseUsb', async () => {
       const probeState = await inspectOpenedWebProbes();
       const statusDesc = debugSessionActive
         ? `当前状态：Web GDB 正在占用 (${state.runner})`
-        : probeState.openedNames.length > 0
-          ? `当前状态：检测到打开的句柄 (${probeState.openedNames.join(', ')})`
-          : `当前状态：USB 探针已释放 / 空闲（已授权设备 ${probeState.authorizedCount} 台，0 个打开句柄）`;
+        : tracingSessionActive
+          ? `当前状态：Perfetto 正在采集 (${state.runner})`
+          : probeState.openedNames.length > 0
+            ? `当前状态：检测到打开的句柄 (${probeState.openedNames.join(', ')})`
+            : `当前状态：USB 探针已释放 / 空闲（已授权设备 ${probeState.authorizedCount} 台，0 个打开句柄）`;
       const pick = await vscode.window.showQuickPick(
         [
           {
             label: '$(plug) 立即释放全部 USB 调试探针',
-            description: '停止调试/暂停 RTT 并关闭所有 WebUSB/WebHID 句柄',
+            description: '停止调试/Perfetto 采集/暂停 RTT 并关闭所有 WebUSB/WebHID 句柄',
             action: 'release',
           },
           {
             label: '$(debug-alt) 启动 Web GDB 硬件调试 (F5)',
             description: `${state.board} / ${state.runner}`,
             action: 'debug',
+          },
+          {
+            label: '$(pulse) 打开 Perfetto 实时追踪',
+            description: `${state.board} / ${state.runner}`,
+            action: 'trace',
           },
           {
             label: '$(info) 仅刷新状态',
@@ -790,16 +1191,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         void vscode.window.showInformationMessage(msg);
       } else if (pick.action === 'debug') {
         await runAction('debug');
+      } else if (pick.action === 'trace') {
+        await perfettoView.openPanel({ app: state.app });
       } else {
         const latest = await inspectOpenedWebProbes();
-        const isHeld = debugSessionActive || latest.openedNames.length > 0;
-        updateProbeStatusBar(isHeld ? 'debugging' : 'released');
+        const nextMode = debugSessionActive
+          ? 'debugging'
+          : tracingSessionActive
+            ? 'tracing'
+            : latest.openedNames.length > 0
+              ? 'debugging'
+              : 'released';
+        updateProbeStatusBar(nextMode);
         void vscode.window.showInformationMessage(
-          isHeld
-            ? `USB 探针正在被占用：${latest.openedNames.join(', ') || 'Web GDB'}`
-            : `USB 探针已释放（0 个打开的 WebUSB/WebHID 句柄，本地工具和其他网页可直接连接）。`
+          debugSessionActive || tracingSessionActive || latest.openedNames.length > 0
+            ? `USB 探针正在被占用：${latest.openedNames.join(', ') || (tracingSessionActive ? 'Perfetto Trace' : 'Web GDB')}`
+            : `USB 探针已彻底释放（0 个打开的 WebUSB/WebHID 句柄，本地工具和其他网页可直接连接）。`
         );
       }
+    }],
+    ['mambo.clearAssetCache', async () => {
+      const confirmBtn = '确认清理缓存';
+      const choice = await vscode.window.showWarningMessage(
+        '将清理浏览器本地持久化的 Wasm 编译器、Board SDK 与 GDB 资产缓存（不会删除工作区代码修改），下次编译或调试时将重新拉取。是否继续？',
+        { modal: true },
+        confirmBtn
+      );
+      if (choice !== confirmBtn) return;
+      const core = getCoreAdapter();
+      if (!core?.clearAssetCache) {
+        void vscode.window.showWarningMessage('当前运行时未提供本地工具链缓存清理能力。');
+        return;
+      }
+      const res = await core.clearAssetCache();
+      const details = [
+        `Cache API: ${res.cacheDeleted ? '已删除' : '无缓存或已空'}`,
+        `IndexedDB: ${res.idbDeleted ? '已删除' : '无缓存或已空'}`,
+      ].join('，');
+      void vscode.window.showInformationMessage(`Mambo 本地工具链缓存已清理（${details}）。`);
     }],
     ['mambo.newTerminal', async () => { openNewWestTerminal(); }],
   ];
@@ -828,16 +1257,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     )
   );
 
-  // 7. 统一 MCP Router (6 大域 27 工具 + 3 条通道)
+  // 7. 统一 MCP Router (6 大域 28 工具 + 3 条通道)
   const mcpRouter = new MamboMcpRouter(
     fs,
     arbiter,
     terminal,
     indexer,
     getCoreAdapter,
-    () => ({ app: state.app, board: state.board, runner: state.runner }),
+    () => ({
+      app: state.app,
+      board: state.board,
+      runner: state.runner,
+      swdSpeedKhz: state.swdSpeedKhz,
+      flashVerify: state.flashVerify,
+      flashReset: state.flashReset,
+      optLevel: state.optLevel,
+      optAll: state.optAll,
+    }),
     cfg.get<string>('bridge.wsUrl', 'ws://127.0.0.1:17890')
   );
+  mcpRouter.setPerfettoTraceHost(perfettoView);
   mcpRouter.startAllTransports();
   activeRouter = mcpRouter;
   context.subscriptions.push(mcpRouter);
@@ -853,6 +1292,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     terminal,
     indexer,
     mcpRouter,
+    perfettoView,
     toolCount: MAMBO_MCP_TOOLS.length,
     setCoreAdapter(adapter: MamboCoreAdapter) {
       coreAdapter = adapter;

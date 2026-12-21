@@ -36,5 +36,12 @@
     "repo": "CaptainKAZ/web-serial-plotter",
     "branch": "refactor/v3",
     "commit": "0cf09307a255f4934ad40d53141f388166aa0f16"
+  },
+  "perfettoUi": {
+    "repo": "google/perfetto",
+    "version": "v60.0",
+    "asset": "perfetto-ui.zip",
+    "url": "https://github.com/google/perfetto/releases/download/v60.0/perfetto-ui.zip",
+    "sha256": "394469790515812bf18f7aab2fa155dff529336e812a498d43257e13e9ed7469"
   }
 }

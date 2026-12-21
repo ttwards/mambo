@@ -83,6 +83,10 @@ export interface LoadGdbWasmAssetsOptions {
   wasmBytes?: GdbWasmBinary;
   /** 可选：自定义 fetch 实现 */
   fetchImpl?: typeof fetch;
+  /** 可选：gdb.wasm.gz 的内容 SHA-256（启用浏览器持久化本地缓存） */
+  wasmContentHash?: string;
+  /** 可选：命中本地持久化缓存时的回调 */
+  onCacheHit?: (cachedBytes: number) => void;
   /** 可选：资源下载/加载进度回调 */
   onProgress?: (progress: GdbWasmLoadProgress) => void;
 }
@@ -315,6 +319,8 @@ export async function loadGdbWasmAssets(options: LoadGdbWasmAssetsOptions): Prom
     wasm = await fetchGzipAndValidate(options.wasmGzUrl, {
       expected: 'wasm',
       fetchImpl: options.fetchImpl,
+      contentHash: options.wasmContentHash,
+      onCacheHit: options.onCacheHit,
       onProgress: (loadedBytes, totalBytes) => {
         options.onProgress?.({ phase: 'wasm', loadedBytes, totalBytes });
       },

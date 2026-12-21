@@ -16,6 +16,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  WASM_RELEASE_TAG: wasm-toolchain-v1
   SDK_RELEASE_TAG: web-sdk-latest
   VSIX_RELEASE_TAG: vscode-ext-latest
 
@@ -166,13 +167,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p "${{ runner.temp }}/assets/toolchain" "${{ runner.temp }}/assets/sdk" "${{ runner.temp }}/sdk-tarballs"
+          mkdir -p "${{ runner.temp }}/assets/toolchain" "${{ runner.temp }}/assets/sdk" "${{ runner.temp }}/sdk-tarballs" "${{ runner.temp }}/release-cache"
+
+          # Prefer verified mirror assets already archived in wasm-toolchain-v1 Release (immune to transient npm/upstream outages).
+          # fetch_upstream_toolchains.mjs strictly verifies SHA-256 against upstream-pins.json and falls back to upstream on miss/mismatch.
+          gh release download "${{ env.WASM_RELEASE_TAG }}" \
+            --repo "${{ github.repository }}" \
+            --dir "${{ runner.temp }}/release-cache" \
+            --clobber || true
 
           # Fetch verified upstream prebuilt ARM LLVM (microbit-clang-wasm) + GDB 17 (arm-none-eabi-gdb-wasm)
-          # with strict SHA-256 verification and live WASI compile/link/objcopy/size smoke test.
+          # + Perfetto UI static bundle with strict SHA-256 verification and live WASI smoke test.
           node mambo/tools/mambo-ide/scripts/fetch_upstream_toolchains.mjs \
             --pins "${{ github.workspace }}/mambo/tools/mambo-ide/upstream-pins.json" \
             --out-dir "${{ runner.temp }}/assets/toolchain" \
+            --perfetto-out-dir "${{ runner.temp }}/perfetto-ui" \
+            --release-cache-dir "${{ runner.temp }}/release-cache" \
             --smoke-test
 
           gh release download "${{ env.SDK_RELEASE_TAG }}" \
@@ -182,6 +192,7 @@ jobs:
             --pattern "SHA256SUMS.txt"
           (cd "${{ runner.temp }}/sdk-tarballs" && grep '  sdk-.*\.tar\.gz$' SHA256SUMS.txt | sha256sum -c -)
           for tb in "${{ runner.temp }}/sdk-tarballs"/sdk-*.tar.gz; do
+            [ -f "${tb}" ] || continue
             tar -xzf "${tb}" -C "${{ runner.temp }}/assets/sdk"
           done
 
@@ -192,6 +203,7 @@ jobs:
             --mambo-ext-dir "${{ github.workspace }}/mambo/tools/mambo-ide/packages/vscode-ext" \
             --plotter-ext-dir "${PLOTTER_EXT_DIR}" \
             --assets-dir "${{ runner.temp }}/assets" \
+            --perfetto-dir "${{ runner.temp }}/perfetto-ui" \
             --repo-root "${{ github.workspace }}/mambo" \
             --out-dir "${{ runner.temp }}/pages-dist"
 
