@@ -88,7 +88,7 @@
 | 31 | `workflow` | `mambo_diagnose_fault` | 读取并解码 Cortex-M Fault 寄存器（`CFSR`/`HFSR`/`DFSR`/`AFSR`/`MMFAR`/`BFAR`/`ICSR`），结合 Crash Inspector 按 ARMv7-M 压栈规约解出 MSP/PSP/FPU 异常帧与 ELF/Thumb-2 `BL`/`BLX` 多帧调用栈 Backtrace，输出根因诊断建议 | Level 0 |
 | 32 | `workflow` | `mambo_trace_capture` | 非停核采集 Cortex-M 实时追踪并注入 Perfetto UI，返回结构化诊断摘要（`app` [必填], `mode?: "swd-kernel"\|"mambo-ring"\|"sysview-rtt"`, `durationMs?=3000` [500–30000], `watchSymbols?`） | Level 0 |
 | 33 | `workflow` | `mambo_run_precommit` | 运行内置静态规范检查：SPDX 头、LF 换行、行尾空白（`allFiles?`） | Level 0 |
-| 34 | `workflow` | `mambo_git_create_pr` | 基于 SecretStorage Fine-grained PAT 直调 GitHub REST API 执行 Fork -> Tree -> Commit -> Ref -> PR（`title`, `repo?`, `base?`, `branch?`, `body?`） | Level 0 |
+| 34 | `workflow` | `mambo_git_create_pr` | 基于本地 SecretStorage PAT（或桌面端 VS Code 原生 GitHub OAuth）直调 GitHub REST API 执行 Fork -> Tree -> Commit -> Ref -> PR（`title`, `repo?`, `base?`, `branch?`, `body?`） | Level 0 |
 | 35 | `workflow` | `mambo_repro_bundle` | 导出或校验解析一键可复现现场分享包（`schemaVersion: 1`，含 Unified Diff、板卡/App/构建参数、可选 Trace/Plotter/Crash 快照及 FIPS 180-4 SHA-256 校验；`<= 6 KB` 生成 `?repro=` 短链，超限输出 `.mambo-repro.json`）（`action: "export"\|"inspect"` [必填], `title?`, `notes?`, `includeTrace?`, `bundleJson?`） | Level 0 |
 
 > 注：在工具目录元数据中，`mambo_swd_access_symbol`、`mambo_target_io`、`mambo_live_watch` 均以最高潜在风险标记 `safetyLevel: 2`；在 `MamboMcpRouter.invokeTool` 运行时，只读分支（`read` / `list` / `add` / `remove` / `sample`）按 Level 0 放行，写分支（`write`）一律强制触发 Level 2 物理安全确认门禁。
@@ -105,7 +105,7 @@
   - `west analyze` / `west pinout` / `west menuconfig` / `west console`（打开内存分析器、引脚/DTS 检视器、Kconfig 面板与目标板控制台）
   - `west probe [list|select|alias]` / `west repro [export|import|inspect]`（多探针序列号切换与一键可复现现场包导出/校验/还原）
   - `west format [file]` / `west override [list|unlock|revert|export-patch]`（C/H 代码 `.clang-format` 格式化与上游 Zephyr/HAL SDK 覆写管理）
-  - `west (inspect|which|topdir|list|config|status|import|update|rtt|boards|clean)`、`pre-commit run [--all-files]`、`python3`（首次调用按需加载 Pyodide CPython 并自动注入 `/workspace/sdk/python`）、`ls`、`cd`、`pwd`、`cat`、`grep`、`tree`、`mkdir`、`rm`、`git (status|diff|add|commit|log)`、`gh (auth|pr)`（支持多仓自动路由并剥离 `mountPrefix`）。
+  - `west (new|inspect|which|topdir|list|config|status|import|update|rtt|boards|clean)`、`pre-commit run [--all-files]`、`python3`（首次调用按需加载 Pyodide CPython 并自动注入 `/workspace/sdk/python`）、`ls`、`cd`、`pwd`、`cat`、`grep`、`tree`、`mkdir`、`rm`、`git (status|diff|add|commit|log)`、`gh (auth|pr)`（支持多仓自动路由并剥离 `mountPrefix`）。
 - **Web Shell（基于 `just-bash` 的浏览器 POSIX 沙盒与原生 ARM `binutils`）**：用于对构建产物（`zephyr.elf` / `zephyr.bin` / `.o`）执行离线管道诊断，无需上传文件到任何后端。内置 60+ 常用 BusyBox 风格命令以及完整 ARM `binutils` 家族（`objdump`、`readelf`、`addr2line`、`nm`、`size`、`objcopy`、`strip`、`ar`、`c++filt`）与二进制查看工具（`xxd`、`hexdump`）。
 
 高频 ELF 排障命令范式：

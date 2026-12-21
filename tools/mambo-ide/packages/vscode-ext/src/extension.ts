@@ -45,6 +45,7 @@ import {
   type ExtendedDeepLinkParams,
 } from './mambo-fs-provider';
 import { HardwareArbiter } from './hardware-arbiter';
+import { GitHubAuthManager } from './github-auth';
 import { MamboWestTerminal, type MamboWestTerminalOptions } from './west-terminal';
 import { MamboSidebarViewProvider, type SidebarAction } from './sidebar-view';
 import { CSymbolIndexer, type MamboLspQueryRequest } from './c-symbol-indexer';
@@ -83,9 +84,13 @@ import {
 } from './target-console-view';
 import {
   RepoWorkspaceManager,
+  buildNewAppScaffoldFiles,
   compareWestManifestWithSdk,
+  createGitHubAppRepo,
   importGitHubRepo,
   parseRepoSpec,
+  parseWestYml,
+  validateNewAppName,
 } from './repo-workspace-manager';
 import {
   SUPPORTED_BOARDS,
@@ -354,11 +359,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const arbiter = new HardwareArbiter(getCoreAdapter);
   arbiter.setAuthMode(state.authMode);
 
-  // 3. 开放式多仓库管理器 + 原生 Pseudoterminal (`Mambo West`) + 按 App 隔离的最近构建 ELF 缓存
+  // 3. 开放式多仓库管理器 + 统一 GitHub 认证 + 原生 Pseudoterminal (`Mambo West`) + 按 App 隔离的最近构建 ELF 缓存
   const repoManager = new RepoWorkspaceManager();
   let sidebarRef: MamboSidebarViewProvider | undefined;
   let perfettoViewRef: PerfettoTraceViewProvider | undefined;
   let westTerminalOptionsRef: MamboWestTerminalOptions = {};
+  const syncGitHubAuthState = async (): Promise<void> => {
+    try {
+      const resolved = await githubAuth.getToken({ allowVsCodeSession: true });
+      state.githubLogin = resolved?.login;
+      state.githubAuthSource = resolved?.source;
+      sidebarRef?.pushState();
+    } catch {
+      // 忽略精简 Mock 宿主异常
+    }
+  };
+  const githubAuth = new GitHubAuthManager(context, () => {
+    void syncGitHubAuthState();
+  });
+  westTerminalOptionsRef.githubAuth = githubAuth;
+  void syncGitHubAuthState();
   const lastBuiltElfByApp = new Map<
     string,
     { elfBytes: Uint8Array; app: string; board: SupportedBoardId; tracing?: boolean }
@@ -758,13 +778,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       const repoKey = `${params.repo.toLowerCase()}@${params.ref ?? ''}`;
       if (!handledDeepLinkRepos.has(repoKey)) {
         handledDeepLinkRepos.add(repoKey);
-        const token = await context.secrets.get('mambo.github.fineGrainedPat');
-        const res = await importGitHubRepo({
+        const resolvedAuth = await githubAuth.getToken({ requirePrivateRepo: true });
+        let res = await importGitHubRepo({
           repoSpec: params.repo,
           ref: params.ref,
-          token,
+          token: resolvedAuth?.token,
           fs,
         });
+        if (!res.ok && res.needsAuth) {
+          const loginBtn = '登录 GitHub 并重试';
+          const choice = await vscode.window.showWarningMessage(res.message, loginBtn);
+          if (choice === loginBtn) {
+            const logged = await githubAuth.interactiveLogin({
+              reason: `导入私有仓库 ${params.repo}`,
+              requirePrivateRepo: true,
+            });
+            if (logged?.token) {
+              res = await importGitHubRepo({
+                repoSpec: params.repo,
+                ref: params.ref,
+                token: logged.token,
+                fs,
+              });
+            }
+          }
+        }
         if (res.ok && res.info) {
           repoManager.registerRepo(res.info);
           if (params.app) {
@@ -783,7 +821,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
             }
           }
           void vscode.window.showInformationMessage(res.message);
-        } else {
+        } else if (!res.needsAuth) {
           void vscode.window.showWarningMessage(res.message);
         }
       }
@@ -958,6 +996,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         break;
       case 'exportSdkOverridePatch':
         await vscode.commands.executeCommand('mambo.exportSdkOverridePatch');
+        break;
+      case 'githubAuth':
+        await vscode.commands.executeCommand('mambo.githubAuth');
+        break;
+      case 'createAppRepo':
+        await vscode.commands.executeCommand('mambo.createAppRepo');
         break;
     }
     state.dirtyCount = fs.getDirtyFiles().length;
@@ -3880,6 +3924,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       },
     ],
     ['mambo.precacheOfflinePwa', async () => triggerPwaPrecache()],
+    ['mambo.githubAuth', async () => githubAuth.manageAccount()],
+    ['mambo.createAppRepo', async (arg?: unknown) => { await createAppAndRepoInteractive(arg); }],
   ];
   for (const [id, handler] of commands) {
     context.subscriptions.push(vscode.commands.registerCommand(id, handler));
@@ -3906,8 +3952,252 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
     )
   );
 
+  const createAppAndRepoInteractive = async (
+    rawArgs?: unknown
+  ): Promise<string | undefined> => {
+    let presetAppName = '';
+    let presetRepoName = '';
+    let presetMode: 'public' | 'private' | 'local' | undefined;
+
+    if (Array.isArray(rawArgs)) {
+      const tokens = rawArgs.map(String);
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t === '--public') presetMode = 'public';
+        else if (t === '--private') presetMode = 'private';
+        else if (t === '--local' || t === '--local-only') presetMode = 'local';
+        else if (t === '--repo' && tokens[i + 1]) presetRepoName = tokens[++i].trim();
+        else if (!t.startsWith('-') && !presetAppName) presetAppName = t.trim();
+      }
+    } else if (rawArgs && typeof rawArgs === 'object') {
+      const obj = rawArgs as { appName?: unknown; repoName?: unknown; mode?: unknown };
+      if (typeof obj.appName === 'string') presetAppName = obj.appName.trim();
+      if (typeof obj.repoName === 'string') presetRepoName = obj.repoName.trim();
+      if (obj.mode === 'public' || obj.mode === 'private' || obj.mode === 'local') {
+        presetMode = obj.mode;
+      }
+    }
+
+    const appName =
+      presetAppName ||
+      (
+        await vscode.window.showInputBox({
+          title: '新建 Mambo 应用 (1/2)',
+          prompt: '输入新应用名称（将创建在 apps/<名称>/，开箱可编译且带 west.yml 与 SPDX 头）',
+          placeHolder: '例如: my_infantry、gimbal_demo、sentry_chassis',
+          ignoreFocusOut: true,
+          validateInput: (val) => {
+            const err = validateNewAppName(val);
+            if (err) return err;
+            const norm = val.trim();
+            if (fs.hasFile(`apps/${norm}/CMakeLists.txt`)) {
+              return `工作区已存在 apps/${norm}/CMakeLists.txt，请换一个名称`;
+            }
+            return undefined;
+          },
+        })
+      )?.trim();
+    if (!appName) return undefined;
+
+    const nameErr = validateNewAppName(appName);
+    if (nameErr) {
+      void vscode.window.showWarningMessage(nameErr);
+      return nameErr;
+    }
+    const mountPrefix = `apps/${appName}`;
+    if (fs.hasFile(`${mountPrefix}/CMakeLists.txt`)) {
+      const msg = `工作区已存在 ${mountPrefix}/CMakeLists.txt，请换一个应用名。`;
+      void vscode.window.showWarningMessage(msg);
+      return msg;
+    }
+
+    let mode = presetMode;
+    if (!mode) {
+      type CreateMode = 'public' | 'private' | 'local';
+      const pickedMode = await vscode.window.showQuickPick<vscode.QuickPickItem & { mode: CreateMode }>(
+        [
+          {
+            mode: 'public',
+            label: '$(repo-create) 新建本地 App + 自动创建 GitHub 公开仓库（推荐）',
+            description: '一键建仓并推送初始模板，生成可分享 Web IDE 链接',
+            detail: '后续在 apps/' + appName + ' 内的 Commit & PR 将自动路由到你的独立仓库。',
+          },
+          {
+            mode: 'private',
+            label: '$(lock) 新建本地 App + 自动创建 GitHub 私有仓库',
+            description: '适合战队内部兵种代码（需要勾选 repo 权限的 PAT）',
+            detail: '自动创建私有仓并推送模板，仅授权成员可见。',
+          },
+          {
+            mode: 'local',
+            label: '$(folder) 仅在本地工作区新建 App（暂不建 GitHub 仓库）',
+            description: '离线可用，随时可编译烧录',
+            detail: '仅写入 apps/' + appName + '/ 模板文件，不联网创建远程仓库。',
+          },
+        ],
+        {
+          title: `新建 Mambo 应用: ${appName} (2/2)`,
+          placeHolder: '是否同时在你的 GitHub 账号下自动创建独立仓库？',
+          ignoreFocusOut: true,
+        }
+      );
+      if (!pickedMode) return undefined;
+      mode = pickedMode.mode;
+    }
+
+    const writeLocalDraft = async (files: Record<string, string>) => {
+      for (const [relPath, content] of Object.entries(files)) {
+        await fs.writeTextFile(`${mountPrefix}/${relPath}`, content);
+      }
+      state.app = mountPrefix;
+      syncWorkspaceState();
+      try {
+        const mainDoc = await vscode.workspace.openTextDocument(fs.toUri(`${mountPrefix}/src/main.c`));
+        await vscode.window.showTextDocument(mainDoc);
+      } catch {
+        // 忽略极简 Mock 宿主未实现编辑器打开的情况
+      }
+    };
+
+    if (mode === 'local') {
+      const files = buildNewAppScaffoldFiles({ appName, board: state.board });
+      await writeLocalDraft(files);
+      const msg = `已在本地工作区创建 ${mountPrefix} 并设为当前构建目标（可直接 West Build）。`;
+      void vscode.window.showInformationMessage(msg);
+      return msg;
+    }
+
+    const isPrivate = mode === 'private';
+    let resolvedAuth = await githubAuth.getToken({ requirePrivateRepo: isPrivate });
+    if (!resolvedAuth) {
+      resolvedAuth = await githubAuth.interactiveLogin({
+        reason: `创建 GitHub ${isPrivate ? '私有' : '公开'}仓库`,
+        requirePrivateRepo: isPrivate,
+      });
+      if (!resolvedAuth) {
+        return '已取消：未登录 GitHub。';
+      }
+    } else if (
+      isPrivate &&
+      resolvedAuth.tokenKind === 'classic-pat' &&
+      resolvedAuth.scopes.length > 0 &&
+      !resolvedAuth.scopes.includes('repo')
+    ) {
+      const upgradeBtn = '前往生成勾选 repo 的 PAT';
+      const tryAnywayBtn = '仍尝试创建';
+      const pick = await vscode.window.showWarningMessage(
+        `当前 PAT 权限为 (${resolvedAuth.scopes.join(', ')})，创建私有仓库需要完整 repo 权限。`,
+        upgradeBtn,
+        tryAnywayBtn,
+        '取消'
+      );
+      if (pick === upgradeBtn) {
+        resolvedAuth = await githubAuth.interactiveLogin({
+          reason: '创建私有仓库需完整 repo 权限',
+          requirePrivateRepo: true,
+        });
+        if (!resolvedAuth) return '已取消：未更新私有仓权限。';
+      } else if (pick !== tryAnywayBtn) {
+        return '已取消创建私有仓库。';
+      }
+    }
+
+    const repoName =
+      presetRepoName ||
+      (
+        await vscode.window.showInputBox({
+          title: `确认 GitHub ${isPrivate ? '私有' : '公开'}仓库名称`,
+          prompt: resolvedAuth.login
+            ? `将在 https://github.com/${resolvedAuth.login}/ 下自动创建新仓库并推送初始模板`
+            : '输入要创建的 GitHub 仓库名（默认与应用名相同）',
+          value: appName,
+          ignoreFocusOut: true,
+          validateInput: validateNewAppName,
+        })
+      )?.trim();
+    if (!repoName) return undefined;
+
+    const predictedRepoFull = resolvedAuth.login ? `${resolvedAuth.login}/${repoName}` : undefined;
+    const files = buildNewAppScaffoldFiles({
+      appName,
+      board: state.board,
+      repoFullName: predictedRepoFull,
+    });
+
+    const created = await createGitHubAppRepo({
+      repoName,
+      isPrivate,
+      token: resolvedAuth.token,
+      files,
+      commitMessage: `chore: init Mambo app ${appName}`,
+    });
+
+    if (!created.ok || !created.repo) {
+      const keepLocalBtn = '仍保留为本地 App';
+      const decision = await vscode.window.showWarningMessage(
+        `${created.message}。是否先在本地工作区保留 ${mountPrefix}？`,
+        keepLocalBtn,
+        '取消'
+      );
+      if (decision === keepLocalBtn) {
+        const localFiles = buildNewAppScaffoldFiles({ appName, board: state.board });
+        await writeLocalDraft(localFiles);
+        return `远程建仓未完成，已将模板保留在本地 ${mountPrefix}。`;
+      }
+      return created.message;
+    }
+
+    // 建仓并推送成功：将远端文件作为独立仓库基线挂载到 apps/<appName>，并注册路由
+    const mountedEntries: Record<string, string> = {};
+    for (const [relPath, content] of Object.entries(files)) {
+      mountedEntries[`${mountPrefix}/${relPath}`] = content;
+    }
+    await fs.writeReadonlyReferenceFiles(mountedEntries);
+    repoManager.registerRepo({
+      id: `${created.repo}@${created.defaultBranch ?? 'main'}`,
+      repo: created.repo,
+      ref: created.defaultBranch ?? 'main',
+      mountPrefix,
+      defaultBranch: created.defaultBranch ?? 'main',
+      isPrivate: Boolean(created.isPrivate),
+      fileCount: Object.keys(files).length,
+      westManifest: files['west.yml'] ? parseWestYml(files['west.yml']) : undefined,
+      source: 'github',
+    });
+    state.app = mountPrefix;
+    syncWorkspaceState();
+    try {
+      const mainDoc = await vscode.workspace.openTextDocument(fs.toUri(`${mountPrefix}/src/main.c`));
+      await vscode.window.showTextDocument(mainDoc);
+    } catch {
+      // 忽略极简 Mock 宿主未实现编辑器打开的情况
+    }
+
+    const shareUrl = `https://ttwards.github.io/mambo/?repo=${created.repo}&ref=${created.defaultBranch ?? 'main'}&board=${state.board}`;
+    const openRepoBtn = '打开 GitHub 仓库';
+    const copyLinkBtn = '复制 Web IDE 分享链接';
+    void vscode.window
+      .showInformationMessage(
+        `已创建 ${created.repo} 并挂载到 ${mountPrefix}（后续 Commit & PR 将自动指向该仓库）`,
+        openRepoBtn,
+        copyLinkBtn
+      )
+      .then((choice) => {
+        if (choice === openRepoBtn && created.htmlUrl) {
+          void vscode.env?.openExternal?.(vscode.Uri.parse(created.htmlUrl));
+        } else if (choice === copyLinkBtn) {
+          void vscode.env?.clipboard?.writeText?.(shareUrl);
+          void vscode.window.showInformationMessage(`已复制直达链接：${shareUrl}`);
+        }
+      });
+
+    return `${created.message} (${created.htmlUrl ?? created.repo}) -> 已挂载到 /${mountPrefix}`;
+  };
+
   // 6.8 接入 West Terminal 全部 8 个新子命令回调（同步应用到主终端及未来多开终端）
   westTerminalOptionsRef = {
+    githubAuth,
+    onCreateAppRepo: (subArgs) => createAppAndRepoInteractive(subArgs),
     onOpenBuildAnalyzer: () => getBuildAnalyzerPanel().openPanel({ autoAnalyze: true }),
     onOpenPinoutInspector: () => getPinoutPanel().openPanel({ autoParse: true }),
     onOpenMenuconfig: () => getMenuconfigPanel().openPanel({ reload: true }),

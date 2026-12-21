@@ -30,6 +30,10 @@ import {
   resolveProjectGitHubUrl,
 } from './repo-workspace-manager';
 import {
+  GitHubAuthManager,
+  formatTokenKindLabel,
+} from './github-auth';
+import {
   SUPPORTED_BOARDS,
   type BuildArtifactResult,
   type BuildOptLevel,
@@ -40,7 +44,6 @@ import {
   type TargetFaultSnapshot,
 } from './types';
 
-const GITHUB_TOKEN_SECRET_KEY = 'mambo.github.fineGrainedPat';
 const DEFAULT_UPSTREAM_REPO = 'ttwards/Mambo';
 const DEFAULT_PYODIDE_INDEX_URL = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/';
 const HEX_DUMP_MAX_BYTES = 256 * 1024;
@@ -146,6 +149,8 @@ export interface MamboWestTerminalOptions {
   onReproBundle?: (subArgs: string[]) => Promise<string | void>;
   onFormatFile?: (targetPath?: string) => Promise<string | void>;
   onManageOverrides?: (subArgs: string[]) => Promise<string | void>;
+  onCreateAppRepo?: (subArgs: string[]) => Promise<string | void>;
+  githubAuth?: GitHubAuthManager;
 }
 
 function toDisplayDiagnosticPath(rawPath: string): string {
@@ -1111,6 +1116,17 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
   private traceHost: WestTraceHost | undefined;
   private stateHooks: WestTerminalStateHooks = {};
   private terminalOptions: MamboWestTerminalOptions;
+  private fallbackGitHubAuth: GitHubAuthManager | undefined;
+
+  private getGitHubAuth(): GitHubAuthManager {
+    if (this.terminalOptions.githubAuth) {
+      return this.terminalOptions.githubAuth;
+    }
+    if (!this.fallbackGitHubAuth) {
+      this.fallbackGitHubAuth = new GitHubAuthManager(this.context);
+    }
+    return this.fallbackGitHubAuth;
+  }
   private running = false;
   private atPrompt = false;
   private pyodidePromise?: Promise<unknown>;
@@ -1769,6 +1785,7 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
         '   west inspect [--json] [build|cmake|kconfig|dts|linker|sdk|python|env]',
         '   west which <subcommand>                              Locate Python source for a west command',
         '   west topdir / list / config / status                 Inspect workspace & mounted repos',
+        '   west new [app] [--repo <name>] [--public|--private|--local]  Scaffold new app & optional GitHub repo',
         '   west import <owner/repo|url> [--ref r] [--into dir]  Mount external public/private GitHub repo',
         '   west update [--project <name>]                       Pull modules declared in west.yml',
         '   west flash [-b <id>] [-r stlink|cmsis-dap] [--speed 4M|1.8M|950k|auto] [--no-verify] [--no-reset]',
@@ -1802,6 +1819,7 @@ export class MamboWestTerminal implements vscode.Pseudoterminal {
       '   west inspect [--json] [build|cmake|kconfig|dts|linker|sdk|python|env]',
       '   west which <subcommand>                              定位 west 子命令对应的 Python 源码',
       '   west topdir / list / config / status                 检视工作区与已挂载的多仓列表',
+      '   west new [app] [--repo <name>] [--public|--private|--local]  一键新建标准 App 并可选自动创建 GitHub 仓库',
       '   west import <owner/repo|url> [--ref r] [--into dir]  导入公开/私有独立兵种仓或驱动仓',
       '   west update [--project <name>]                       按 west.yml 拉取外部模块源码',
       '   west flash [-b <id>] [-r stlink|cmsis-dap] [--speed 4M|1.8M|950k|auto] [--no-verify] [--no-reset]',
@@ -3139,6 +3157,38 @@ except BaseException:
       return { stdout: `${lines.join('\n')}\n`, stderr: '', exitCode: 0 };
     }
 
+    if (sub === 'new') {
+      if (args.includes('-h') || args.includes('--help')) {
+        return {
+          stdout:
+            'usage: west new [app-name] [--repo <repo-name>] [--public|--private|--local]\n' +
+            '一键生成带 SPDX 头与 west.yml 的标准 Mambo App，并可选在 GitHub 自动新建独立仓库。\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      if (!this.terminalOptions.onCreateAppRepo) {
+        return {
+          stdout: '',
+          stderr: '[west new] 当前宿主未注册新建 App/创仓回调，请使用命令面板 `Mambo: 一键新建 App 并自动创建 GitHub 仓库`。\n',
+          exitCode: 1,
+        };
+      }
+      try {
+        const msg = await this.terminalOptions.onCreateAppRepo(args.slice(1));
+        if (!msg) {
+          return { stdout: '[west new] 已取消。\n', stderr: '', exitCode: 1 };
+        }
+        return { stdout: `[west new] ${msg}\n`, stderr: '', exitCode: 0 };
+      } catch (err) {
+        return {
+          stdout: '',
+          stderr: `[west new] ${err instanceof Error ? err.message : String(err)}\n`,
+          exitCode: 1,
+        };
+      }
+    }
+
     if (sub === 'import') {
       const spec = args.slice(1).find((a, idx, arr) => {
         if (a.startsWith('-')) return false;
@@ -3158,15 +3208,40 @@ except BaseException:
         if (args[i] === '--ref' && args[i + 1]) ref = args[++i];
         else if (args[i] === '--into' && args[i + 1]) mountPrefix = args[++i];
       }
-      const token = await this.context.secrets.get(GITHUB_TOKEN_SECRET_KEY);
-      const res = await importGitHubRepo({
+      const auth = this.getGitHubAuth();
+      let resolvedAuth = await auth.getToken({ requirePrivateRepo: true });
+      let res = await importGitHubRepo({
         repoSpec: spec,
         ref,
         mountPrefix,
-        token,
+        token: resolvedAuth?.token,
         fs: this.fs,
         onProgress: (m) => this.println(m),
       });
+      if (!res.ok && res.needsAuth) {
+        const loginNow = '登录 GitHub 并重试';
+        const pick = await vscode.window.showWarningMessage(
+          `无法访问仓库 ${spec}：若为私有仓库，请先登录 GitHub（勾选 repo 权限）。`,
+          loginNow,
+          '取消'
+        );
+        if (pick === loginNow) {
+          resolvedAuth = await auth.interactiveLogin({
+            reason: `导入私有仓库 ${spec}`,
+            requirePrivateRepo: true,
+          });
+          if (resolvedAuth?.token) {
+            res = await importGitHubRepo({
+              repoSpec: spec,
+              ref,
+              mountPrefix,
+              token: resolvedAuth.token,
+              fs: this.fs,
+              onProgress: (m) => this.println(m),
+            });
+          }
+        }
+      }
       if (!res.ok || !res.info) {
         return { stdout: '', stderr: `[west import] ${res.message}\n`, exitCode: 1 };
       }
@@ -3202,7 +3277,8 @@ except BaseException:
       if (candidates.length === 0) {
         return { stdout: '', stderr: '[west update] 未找到任何 west.yml 清单。\n', exitCode: 1 };
       }
-      const token = await this.context.secrets.get(GITHUB_TOKEN_SECRET_KEY);
+      const resolvedAuth = await this.getGitHubAuth().getToken({ requirePrivateRepo: true });
+      const token = resolvedAuth?.token;
       const lines: string[] = [];
       let pulled = 0;
       for (const c of candidates) {
@@ -3888,10 +3964,12 @@ except BaseException:
   }
 
   /**
-   * 零后端 Fine-grained PAT 直调 GitHub REST API (Fork -> Blobs -> Tree -> Commit -> Ref -> PR)
+   * 零后端 GitHub REST API (Fork -> Blobs -> Tree -> Commit -> Ref -> PR)
+   * 兼容本地 SecretStorage PAT 与桌面端 VS Code 原生 GitHub OAuth 会话。
    */
   async createGitHubPr(req: PrRequest): Promise<PrResult> {
-    const token = await this.context.secrets.get(GITHUB_TOKEN_SECRET_KEY);
+    const resolvedAuth = await this.getGitHubAuth().getToken();
+    const token = resolvedAuth?.token;
     const repo = req.repo || DEFAULT_UPSTREAM_REPO;
     const base = req.base || 'master';
     const branch = req.branch || `feat/mambo-ide-${Date.now()}`;
@@ -3913,10 +3991,22 @@ except BaseException:
         return { ok: false, method: 'github-api', message: `无效仓库名: ${repo}` };
       }
 
+      const fineGrainedHint =
+        resolvedAuth?.tokenKind === 'fine-grained-pat'
+          ? '（检测到你使用的是 Fine-grained PAT：GitHub 限制其 Fork 外部公开仓或跨仓提 PR，请运行 `gh auth login` 切换为自动勾选 public_repo 的 Classic PAT）'
+          : '';
+
       // 1. 解析当前登录用户；若目标即本人仓库则直接提同仓 PR，否则 Fork 后提跨仓 PR
       let forkFull = `${owner}/${name}`;
       let headOwner = owner;
       const userResp = await fetch('https://api.github.com/user', { headers });
+      if (userResp.status === 401) {
+        return {
+          ok: false,
+          method: 'github-api',
+          message: 'GitHub Token 已失效或被撤销 (HTTP 401)，请运行 `gh auth login` 或点击侧边栏「GitHub 登录」重新配置。',
+        };
+      }
       const currentLogin = userResp.ok
         ? ((await userResp.json()) as { login?: string }).login ?? ''
         : '';
@@ -3926,7 +4016,8 @@ except BaseException:
           headers,
         });
         if (!forkResp.ok) {
-          return { ok: false, method: 'github-api', message: `Fork 失败: HTTP ${forkResp.status}` };
+          const hint = forkResp.status === 403 ? fineGrainedHint : '';
+          return { ok: false, method: 'github-api', message: `Fork 失败: HTTP ${forkResp.status}${hint}` };
         }
         const forkData = (await forkResp.json()) as { full_name: string; owner: { login: string } };
         forkFull = forkData.full_name;
@@ -4026,7 +4117,8 @@ except BaseException:
         }),
       });
       if (!prResp.ok) {
-        return { ok: false, method: 'github-api', message: `创建 PR 失败: HTTP ${prResp.status}` };
+        const hint = prResp.status === 403 ? fineGrainedHint : '';
+        return { ok: false, method: 'github-api', message: `创建 PR 失败: HTTP ${prResp.status}${hint}` };
       }
       const prData = (await prResp.json()) as { html_url: string };
       return { ok: true, method: 'github-api', url: prData.html_url, branch, message: `PR created: ${prData.html_url}` };
@@ -4035,34 +4127,59 @@ except BaseException:
     return {
       ok: false,
       method: 'none',
-      message: '未配置 GitHub Fine-grained PAT。请运行 `gh auth login` 加密保存到 SecretStorage，或在桌面端使用本地 `gh` CLI。',
+      message: '未登录 GitHub。请点击侧边栏「GitHub 登录」或运行 `gh auth login` 按向导生成并粘贴 PAT（桌面版支持原生 OAuth）。',
     };
   }
 
   private async execGh(
     args: string[]
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    const auth = this.getGitHubAuth();
     if (args[0] === 'auth') {
       if (args[1] === 'login') {
-        const token = await vscode.window.showInputBox({
-          prompt: '输入 GitHub Fine-grained PAT（加密保存于 VS Code SecretStorage，不上传任何第三方后端）',
-          password: true,
-          ignoreFocusOut: true,
-        });
-        if (!token) {
+        const logged = await auth.interactiveLogin();
+        if (!logged) {
           return { stdout: '', stderr: '已取消 gh auth login\n', exitCode: 1 };
         }
-        await this.context.secrets.store(GITHUB_TOKEN_SECRET_KEY, token.trim());
-        return { stdout: '[gh auth] PAT 已加密存入 SecretStorage。\n', stderr: '', exitCode: 0 };
+        const who = logged.login ? `@${logged.login}` : 'GitHub';
+        const kind = logged.source === 'vscode-oauth' ? 'VS Code 原生 OAuth' : formatTokenKindLabel(logged.tokenKind);
+        const scopesText = logged.scopes.length > 0 ? ` | scopes: ${logged.scopes.join(', ')}` : '';
+        return {
+          stdout: `[gh auth] 已登录 ${who}（${kind}${scopesText}）。\n`,
+          stderr: '',
+          exitCode: 0,
+        };
       }
       if (args[1] === 'status') {
-        const token = await this.context.secrets.get(GITHUB_TOKEN_SECRET_KEY);
-        return token
-          ? { stdout: 'Logged in (Fine-grained PAT stored in SecretStorage)\n', stderr: '', exitCode: 0 }
-          : { stdout: 'Not logged in\n', stderr: '', exitCode: 1 };
+        const st = await auth.getStatus({ refreshRemote: true });
+        if (!st.loggedIn) {
+          return {
+            stdout: 'Not logged in. 运行 `gh auth login` 或点击侧边栏「GitHub 登录」按向导配置。\n',
+            stderr: '',
+            exitCode: 1,
+          };
+        }
+        const who = st.login ? `@${st.login}` : '(已存储令牌)';
+        const src = st.source === 'vscode-oauth' ? 'VS Code 原生 OAuth' : `${formatTokenKindLabel(st.tokenKind)} (SecretStorage)`;
+        const scopesText = st.scopes.length > 0 ? ` | scopes: ${st.scopes.join(', ')}` : '';
+        return {
+          stdout: `Logged in to github.com as ${who} (${src}${scopesText})\n`,
+          stderr: '',
+          exitCode: 0,
+        };
       }
       if (args[1] === 'logout') {
-        await this.context.secrets.delete(GITHUB_TOKEN_SECRET_KEY);
+        const res = await auth.logout();
+        if (res.clearedPat) {
+          return { stdout: 'Logged out (已清除本地 SecretStorage 中的 PAT).\n', stderr: '', exitCode: 0 };
+        }
+        if (res.hasVsCodeSession) {
+          return {
+            stdout: '当前使用 VS Code 原生 GitHub 会话，请在左下角「Accounts」图标处退出登录。\n',
+            stderr: '',
+            exitCode: 0,
+          };
+        }
         return { stdout: 'Logged out.\n', stderr: '', exitCode: 0 };
       }
     }
@@ -4076,21 +4193,16 @@ except BaseException:
           exitCode: 1,
         };
       }
-      const existingToken = await this.context.secrets.get(GITHUB_TOKEN_SECRET_KEY);
-      if (!existingToken) {
-        const inputToken = await vscode.window.showInputBox({
-          prompt: '首次提交 PR 需配置 GitHub Fine-grained PAT（仅加密保存于浏览器 SecretStorage，不上传任何第三方后端）',
-          password: true,
-          ignoreFocusOut: true,
-        });
-        if (!inputToken?.trim()) {
+      const existingAuth = await auth.getToken();
+      if (!existingAuth) {
+        const logged = await auth.interactiveLogin({ reason: '提交 PR 前需要登录 GitHub' });
+        if (!logged) {
           return {
             stdout: '',
-            stderr: '[gh pr] 已取消：未配置 GitHub PAT。可稍后执行 `gh auth login` 再重试。\n',
+            stderr: '[gh pr] 已取消：未登录 GitHub。可稍后点击侧边栏「GitHub 登录」或执行 `gh auth login` 再重试。\n',
             exitCode: 1,
           };
         }
-        await this.context.secrets.store(GITHUB_TOKEN_SECRET_KEY, inputToken.trim());
       }
       let title = '';
       let body = '';

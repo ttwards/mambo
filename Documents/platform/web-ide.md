@@ -249,6 +249,7 @@ Web IDE 提供两类互补的终端与命令行能力：
    - `west inspect [--json] <build|cmake|kconfig|dts|linker|sdk|python|env>`（透明检视构建图谱、CMake 展开详情、链接映射表、三层 SDK 元信息与 `/sdk/python/` 脚本清单）
    - `west which <subcommand>`（定位上游 `west` / `zephyr/scripts/west_commands/` 或自定义 `west-commands.yml` 对应的 Python 源码文件，直接执行 `code <path>` 阅读）
    - `west topdir` / `west list` / `west config` / `west status`（标准 West 工作区与多仓状态检视）
+   - `west new [app] [--repo <name>] [--public|--private|--local]`（一键生成带 SPDX 头与 `west.yml` 的标准 Mambo App，并可选直调 GitHub API 自动新建独立仓库与推送初始模板）
    - `west import <owner/repo|url> [--ref <ref>] [--into <dir>]` / `west update [--project <name>]`（零后端导入公开/私有独立兵种仓或驱动模块仓，自动比对 `west.yml` 与预编译 SDK 版本）
    - `west flash [-b|--board <board>] [-r|--runner <stlink|cmsis-dap>] [--speed|--freq <4M|1.8M|950k|480k|240k|125k|auto>] [--verify|--no-verify] [--reset|--no-reset]`
    - `west rtt`（通知 `serial-plotter-vscode` 打开 RTT 会话）
@@ -262,7 +263,7 @@ Web IDE 提供两类互补的终端与命令行能力：
    - `west format [path/to/file.c]`（使用仓库 `.clang-format` 与 WASI `clang-format` 格式化指定文件或当前活动编辑器中的 C/C++ 源码）
    - `west override [list|unlock <path>|revert <path>|diff|export-patch]`（查看、解锁覆写、还原上游 `zephyr/` / `modules/` 文件，或导出独立 `.patch` 补丁）
    - `pre-commit run [--all-files]`（SPDX 头、LF 换行、行尾空白检查）
-   - `git <status|diff|add|commit|log>`、`gh <auth|pr>`（按最长 `mountPrefix` 自动路由并剥离前缀，通过 SecretStorage Fine-grained PAT 零后端直调 GitHub REST API 执行 Fork -> Tree -> Commit -> Ref -> PR）
+   - `git <status|diff|add|commit|log>`、`gh <auth|pr>`（按最长 `mountPrefix` 自动路由并剥离前缀；网页端通过一键预填 PAT 向导存入 `SecretStorage`，桌面端优先复用 VS Code 原生 GitHub OAuth，零后端直调 GitHub REST API 执行 Fork -> Tree -> Commit -> Ref -> PR）
    - `python3 [-c <code> | <script.py> | -m <module>]`（首次调用按需懒加载 Pyodide CPython，自动挂载 `mambo-fs` 到 `/workspace` 并将 `/workspace/sdk/python` 注入 `sys.path`，支持直接运行脚本并回写产物）
    - 基础文件命令：`help`、`clear`、`pwd`、`ls`、`cd`、`cat`、`grep [-E]`、`tree`、`mkdir`、`rm [-rf]`
 

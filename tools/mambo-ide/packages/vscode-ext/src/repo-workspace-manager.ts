@@ -336,7 +336,7 @@ export async function importGitHubRepo(options: ImportRepoOptions): Promise<Impo
         ok: false,
         detectedApps: [],
         needsAuth: true,
-        message: `无法访问仓库 ${parsed.repo} (HTTP ${repoResp.status})。若是实验室私有仓库，请先运行 \`gh auth login\` 将 Fine-grained PAT 加密存入浏览器 SecretStorage 后重试。`,
+        message: `无法访问仓库 ${parsed.repo} (HTTP ${repoResp.status})。若是实验室私有仓库，请点击侧边栏「GitHub 登录」或运行 \`gh auth login\` 按向导配置勾选 repo 权限的 PAT 后重试。`,
       };
     }
     return {
@@ -473,6 +473,355 @@ export async function importGitHubRepo(options: ImportRepoOptions): Promise<Impo
     info,
     detectedApps,
     message: `已导入 ${info.repo}@${targetRef} -> /${mountPrefix || ''} (${loadedCount} 个文件, 发现 ${detectedApps.length} 个应用)`,
+  };
+}
+
+export interface NewAppScaffoldOptions {
+  appName: string;
+  board?: string;
+  repoFullName?: string;
+  description?: string;
+}
+
+export interface CreateGitHubAppRepoOptions {
+  repoName: string;
+  description?: string;
+  isPrivate: boolean;
+  token: string;
+  files: Record<string, string>;
+  commitMessage?: string;
+  fetchFn?: typeof fetch;
+  retryDelayMs?: number;
+}
+
+export interface CreateGitHubAppRepoResult {
+  ok: boolean;
+  repo?: string;
+  htmlUrl?: string;
+  defaultBranch?: string;
+  isPrivate?: boolean;
+  statusCode?: number;
+  message: string;
+}
+
+const VALID_APP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function validateNewAppName(raw: string): string | undefined {
+  const name = raw.trim();
+  if (!name) return '请输入应用名称（例如 my_infantry 或 gimbal_demo）';
+  if (!VALID_APP_NAME_RE.test(name)) {
+    return '应用名仅支持字母、数字、下划线、连字符和点，且须以字母或数字开头';
+  }
+  if (name === '.' || name === '..' || name.includes('..')) {
+    return '应用名不能包含路径穿越符号 (..)';
+  }
+  return undefined;
+}
+
+/**
+ * 生成开箱即可 `west build` 与通过 `pre-commit` 检查的标准 Mambo 独立 App 六件套。
+ */
+export function buildNewAppScaffoldFiles(opts: NewAppScaffoldOptions): Record<string, string> {
+  const appName = opts.appName.trim();
+  const cmakeProj = appName.replace(/[^A-Za-z0-9_]/g, '_') || 'mambo_app';
+  const board = opts.board || 'robomaster_board_c';
+  const desc = (opts.description || `Mambo Zephyr robotics application (${appName})`).trim();
+  const shareUrl = opts.repoFullName
+    ? `https://ttwards.github.io/mambo/?repo=${opts.repoFullName}&board=${board}`
+    : `https://ttwards.github.io/mambo/?app=apps/${appName}&board=${board}`;
+
+  return {
+    'CMakeLists.txt': [
+      '# SPDX-License-Identifier: Apache-2.0',
+      'cmake_minimum_required(VERSION 3.20.0)',
+      '',
+      'find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})',
+      `project(${cmakeProj})`,
+      '',
+      'target_sources(app PRIVATE src/main.c)',
+      '',
+    ].join('\n'),
+    'prj.conf': [
+      '# SPDX-License-Identifier: Apache-2.0',
+      '# 基础配置',
+      'CONFIG_MAIN_THREAD_PRIORITY=7',
+      'CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2048',
+      '',
+      '# 电机驱动与 CAN 总线支持',
+      'CONFIG_MOTOR=y',
+      'CONFIG_CAN=y',
+      'CONFIG_CAN_INIT_PRIORITY=80',
+      '',
+      '# PID 控制器支持',
+      'CONFIG_PID=y',
+      '',
+    ].join('\n'),
+    'app.overlay': [
+      '/* SPDX-License-Identifier: Apache-2.0 */',
+      '',
+      '/ {',
+      '};',
+      '',
+    ].join('\n'),
+    'src/main.c': [
+      '/* SPDX-License-Identifier: Apache-2.0 */',
+      '',
+      '#include <zephyr/kernel.h>',
+      '',
+      'static volatile uint32_t g_loop_cnt = 0;',
+      '',
+      'int main(void)',
+      '{',
+      '\twhile (1) {',
+      '\t\tg_loop_cnt++;',
+      '\t\tk_msleep(2);',
+      '\t}',
+      '\treturn 0;',
+      '}',
+      '',
+    ].join('\n'),
+    'west.yml': [
+      '# SPDX-License-Identifier: Apache-2.0',
+      'manifest:',
+      '  remotes:',
+      '    - name: mambo',
+      '      url-base: https://github.com/ttwards',
+      '  projects:',
+      '    - name: mambo',
+      '      remote: mambo',
+      '      revision: master',
+      '      import: true',
+      '',
+    ].join('\n'),
+    'README.md': [
+      `# ${appName}`,
+      '',
+      desc,
+      '',
+      '## 在 Mambo Web IDE 中打开',
+      '',
+      `点击直达链接即可零安装编译、烧录与调试（默认板卡 \`${board}\`）：`,
+      '',
+      `${shareUrl}`,
+      '',
+      '## 构建命令',
+      '',
+      '```shell',
+      `west build -b ${board} apps/${appName}`,
+      '```',
+      '',
+    ].join('\n'),
+  };
+}
+
+/**
+ * 零后端直调 GitHub REST API 自动新建仓库并原子推送初始 App 文件：
+ * POST /user/repos (auto_init: true) -> GET ref -> GET commit -> POST tree -> POST commit -> PATCH ref
+ */
+export async function createGitHubAppRepo(
+  options: CreateGitHubAppRepoOptions
+): Promise<CreateGitHubAppRepoResult> {
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const repoName = options.repoName.trim();
+  const nameErr = validateNewAppName(repoName);
+  if (nameErr) {
+    return { ok: false, message: nameErr };
+  }
+  const token = options.token.trim();
+  if (!token) {
+    return { ok: false, message: '缺少 GitHub Token，请先登录 GitHub。' };
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'Content-Type': 'application/json',
+  };
+
+  // 1. 创建 GitHub 仓库（auto_init=true 以立即可用默认分支，避免空仓 Git Data API 返回 409）
+  const createResp = await fetchFn('https://api.github.com/user/repos', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      name: repoName,
+      description: options.description || `Mambo Zephyr robotics application (${repoName})`,
+      private: Boolean(options.isPrivate),
+      auto_init: true,
+    }),
+  });
+
+  if (createResp.status === 401) {
+    return {
+      ok: false,
+      statusCode: 401,
+      message: 'GitHub Token 无效或已过期 (HTTP 401)，请重新登录 GitHub 后重试。',
+    };
+  }
+  if (createResp.status === 403) {
+    const scopeHint = options.isPrivate ? 'repo（私有仓）' : 'public_repo（公开仓）';
+    return {
+      ok: false,
+      statusCode: 403,
+      message: `GitHub 拒绝建仓 (HTTP 403)：当前 Token 缺少创建仓库权限。请使用勾选 ${scopeHint} 的 Classic PAT（Fine-grained PAT 不支持通过 API 自动新建仓库）。`,
+    };
+  }
+  if (createResp.status === 422) {
+    return {
+      ok: false,
+      statusCode: 422,
+      message: `无法创建仓库 "${repoName}" (HTTP 422)：同名仓库可能已存在，请更换仓库名或直接用「导入外部仓库」挂载。`,
+    };
+  }
+  if (!createResp.ok) {
+    return {
+      ok: false,
+      statusCode: createResp.status,
+      message: `创建 GitHub 仓库失败: HTTP ${createResp.status}`,
+    };
+  }
+
+  const repoMeta = (await createResp.json()) as {
+    full_name?: string;
+    html_url?: string;
+    default_branch?: string;
+    private?: boolean;
+  };
+  const fullName = repoMeta.full_name;
+  const htmlUrl = repoMeta.html_url || (fullName ? `https://github.com/${fullName}` : undefined);
+  const defaultBranch = repoMeta.default_branch || 'main';
+  if (!fullName) {
+    return { ok: false, message: 'GitHub 创建仓库成功但未返回 full_name。' };
+  }
+
+  // 2. 读取刚初始化的默认分支引用（GitHub 新仓偶发 100~300ms 同步延迟，做轻量重试）
+  const delayMs = options.retryDelayMs ?? 350;
+  let baseCommitSha = '';
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const refResp = await fetchFn(
+      `https://api.github.com/repos/${fullName}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
+      { headers }
+    );
+    if (refResp.ok) {
+      const refData = (await refResp.json()) as { object?: { sha?: string } };
+      if (refData.object?.sha) {
+        baseCommitSha = refData.object.sha;
+        break;
+      }
+    }
+    if (attempt < 3 && delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  if (!baseCommitSha) {
+    return {
+      ok: false,
+      repo: fullName,
+      htmlUrl,
+      defaultBranch,
+      isPrivate: Boolean(repoMeta.private),
+      message: `仓库 ${fullName} 已创建，但读取初始分支 ${defaultBranch} 超时，请稍后手动推送或重新导入。`,
+    };
+  }
+
+  const commitResp = await fetchFn(
+    `https://api.github.com/repos/${fullName}/git/commits/${baseCommitSha}`,
+    { headers }
+  );
+  if (!commitResp.ok) {
+    return {
+      ok: false,
+      repo: fullName,
+      htmlUrl,
+      defaultBranch,
+      isPrivate: Boolean(repoMeta.private),
+      message: `仓库 ${fullName} 已创建，但读取基线提交失败 (HTTP ${commitResp.status})。`,
+    };
+  }
+  const baseCommit = (await commitResp.json()) as { tree?: { sha?: string } };
+  const baseTreeSha = baseCommit.tree?.sha;
+
+  // 3. 原子创建 Git Tree（一次性推送全部模板文件）
+  const treeItems = Object.entries(options.files).map(([filePath, content]) => ({
+    path: filePath.replace(/\\/g, '/').replace(/^\/+/, ''),
+    mode: '100644',
+    type: 'blob',
+    content,
+  }));
+  const treeResp = await fetchFn(`https://api.github.com/repos/${fullName}/git/trees`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ...(baseTreeSha ? { base_tree: baseTreeSha } : {}),
+      tree: treeItems,
+    }),
+  });
+  if (!treeResp.ok) {
+    return {
+      ok: false,
+      repo: fullName,
+      htmlUrl,
+      defaultBranch,
+      isPrivate: Boolean(repoMeta.private),
+      message: `仓库 ${fullName} 已创建，但写入初始文件树失败 (HTTP ${treeResp.status})。`,
+    };
+  }
+  const treeData = (await treeResp.json()) as { sha?: string };
+  if (!treeData.sha) {
+    return { ok: false, repo: fullName, htmlUrl, message: 'GitHub 未返回新建 Tree SHA。' };
+  }
+
+  // 4. 创建初始提交并更新默认分支指针
+  const newCommitResp = await fetchFn(`https://api.github.com/repos/${fullName}/git/commits`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      message: options.commitMessage || `chore: scaffold Mambo app ${repoName}`,
+      tree: treeData.sha,
+      parents: [baseCommitSha],
+    }),
+  });
+  if (!newCommitResp.ok) {
+    return {
+      ok: false,
+      repo: fullName,
+      htmlUrl,
+      defaultBranch,
+      isPrivate: Boolean(repoMeta.private),
+      message: `仓库 ${fullName} 已创建，但创建初始 Commit 失败 (HTTP ${newCommitResp.status})。`,
+    };
+  }
+  const newCommit = (await newCommitResp.json()) as { sha?: string };
+  if (!newCommit.sha) {
+    return { ok: false, repo: fullName, htmlUrl, message: 'GitHub 未返回新建 Commit SHA。' };
+  }
+
+  const updateRefResp = await fetchFn(
+    `https://api.github.com/repos/${fullName}/git/refs/heads/${encodeURIComponent(defaultBranch)}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ sha: newCommit.sha, force: false }),
+    }
+  );
+  if (!updateRefResp.ok) {
+    return {
+      ok: false,
+      repo: fullName,
+      htmlUrl,
+      defaultBranch,
+      isPrivate: Boolean(repoMeta.private),
+      message: `仓库 ${fullName} 已创建，但更新分支 ${defaultBranch} 失败 (HTTP ${updateRefResp.status})。`,
+    };
+  }
+
+  return {
+    ok: true,
+    repo: fullName,
+    htmlUrl,
+    defaultBranch,
+    isPrivate: Boolean(repoMeta.private),
+    message: `已创建 GitHub ${repoMeta.private ? '私有' : '公开'}仓库 ${fullName} 并初始化 Mambo App 模板。`,
   };
 }
 
