@@ -228,7 +228,7 @@ class Chassis(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "both steering and drive"):
             self.ctx.resolve(partial)
 
-    def test_fixed_transform_and_unsupported_offset(self):
+    def test_fixed_transform_and_centered_fast_path(self):
         frames = self.ctx.frames
         joints = frames.robot.joint_map
         position = frames.position(joints["fl_steer"])
@@ -236,9 +236,40 @@ class Chassis(unittest.TestCase):
         self.assertAlmostEqual(position[1], 0.2)
         drive = joints["fl_drive"]
         self.assertAlmostEqual(frames.axis(drive)[0], -1)
-        frames.poses[drive.child][0, 3] = 0.3
-        with self.assertRaisesRegex(ValueError, "off steering axis"):
-            self.ctx.resolve(self.wheel("fl"))
+        frames.poses[drive.child][:3, 3] += [1e-9, 0, -0.05]
+        fl = self.wheel("fl")
+        chassis = self.chassis("base", 1, [fl, self.wheel("rr")])
+        self.assertEqual(self.ctx.resolve(fl).wheel_offset, (0, 0))
+        self.ctx.edt.nodes = [chassis]
+        text = self.ctx.render()
+        self.assertNotIn("offset_geometry", text)
+        self.assertIn("MAMBO_URDF_1_rolling_fk ", text)
+
+    def test_offset_after_fixed_mount_and_rotated_axle(self):
+        frames = Frames(ROOT / "tests/native_sim/urdf_offset/robot.urdf")
+        ctx = generate.GeneratorContext(SimpleNamespace(), frames)
+        wheels = [self.wheel(name) for name in ("rr", "fl", "fr", "rl")]
+        chassis = self.chassis("base", 17, wheels)
+        fl = wheels[1]
+        fl.dep_ordinal = 3
+        ctx.edt.nodes = [fl, chassis]
+        model = ctx.resolve(chassis)
+        np.testing.assert_allclose(model.positions[1], [0.25, 0.2])
+        np.testing.assert_allclose(ctx.resolve(fl).wheel_offset, [0.04, 0.03])
+        np.testing.assert_allclose(
+            model.offset_geometry,
+            [
+                [-0.02, 0, 1, 0, -1],
+                [0.04, 0.03, 0, 1, 1],
+                [0, -0.05, 1, 0, -1],
+                [0, 0, 1, 0, 1],
+            ],
+            atol=1e-10,
+        )
+        text = ctx.render()
+        self.assertIn("MAMBO_URDF_3_wheel_offset ", text)
+        self.assertIn("MAMBO_URDF_17_offset_geometry ", text)
+        self.assertNotIn("_fk ", text)
 
     def test_missing_joint_and_degenerate_geometry(self):
         wheel = self.wheel("fl")
