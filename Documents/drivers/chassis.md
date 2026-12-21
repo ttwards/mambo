@@ -74,7 +74,7 @@
 - 首次反馈前、任一轮离线或读数无效时，这三个字段为 `NaN`，反馈恢复后自动重算。底盘禁用时停止更新。
 - 未启用模型或舵轮均未绑定时，三个字段保持为零。逆解继续使用 DTS 的 offset cells。
 
-参见[四舵轮示例](../../samples/urdf/swerve_fk/README.md)和[坐标约定](../urdf.md)。
+参见[三舵轮样例](../samples/chassis.md)和[坐标约定](../urdf.md)。
 
 ### 公共头文件中的辅助例程
 
@@ -224,6 +224,6 @@ Kconfig：
 - 使用 `chassis_set_speed()` 映射 SBUS 输入
 - 使用 `chassis_set_gyro()` 映射 SBUS 偏航命令
 - 使用 `chassis_set_enabled()` 显式使能/去使能
-- 使用 `chassis_set_angle()` 配置偏航目标
+- 使用 `chassis_get_status()` 读取三舵轮正解反馈
 
 `tests/native_sim/wheel_chassis` 覆盖命令和逆解，`tests/native_sim/urdf` 覆盖正解及离线恢复。

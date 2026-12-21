@@ -22,7 +22,7 @@ python -m pip install -r scripts/urdf/requirements.txt
 
 ## 在 C 中使用
 
-在 DTS 的电机节点添加 `urdf-joint`，取值为模型中的关节名，例如 `&dfl { urdf-joint = "fl_drive"; };`。
+在 DTS 的电机节点添加 `urdf-joint`，取值为模型中的关节名，例如 `&motor_wheel2 { urdf-joint = "front_drive"; };`。
 构建时，每个启用的设备实例从自己的生成规则获得字段。坐标和轴向均使用 URDF 根坐标系。
 
 | 设备 | 宏字段 | 初始化器 |
@@ -34,8 +34,8 @@ python -m pip install -r scripts/urdf/requirements.txt
 ```c
 #include <mambo/urdf.h>
 
-static const float axis[3] = MAMBO_URDF(DT_NODELABEL(dfl), axis);
-static const float xy[2] = MAMBO_URDF(DT_NODELABEL(fl), position);
+static const float axis[3] = MAMBO_URDF(DT_NODELABEL(motor_wheel2), axis);
+static const float xy[2] = MAMBO_URDF(DT_NODELABEL(steerwheel3), position);
 
 #define BASE DT_NODELABEL(chassis)
 static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
@@ -45,7 +45,7 @@ static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
 即使 C 代码未引用相关字段。未绑定的电机、两台电机均未绑定的舵轮和全部舵轮均未绑定的底盘
 会跳过导出。部分绑定、关节名错误或引用禁用设备会导致构建失败。
 
-## 四舵轮示例
+## 舵轮正运动学
 
 `ares,chassis` 的 `wheels` 决定轮序。`ares,steerwheel` 依次解析 `steer-motor` 和 `wheel-motor`，
 检查转向轴竖直、轮轴水平、轮心位于舵轴上。走轮关节原点约定为轮心。从根到轮心仅允许这两个
@@ -60,7 +60,7 @@ static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
   `[s₀ cos δ₀, s₀ sin δ₀, …]`，s 是有符号轮速（m/s），δ 是绕 URDF 舵轴的校准舵角，计算时换为弧度。
 
 [底盘驱动](drivers/chassis.md)通过设备实例宏静态绑定 `rolling_fk`，现有逆解仍使用 `wheels` 的两个 offset cell。
-[四舵轮示例](../samples/urdf/swerve_fk/README.md)只需调用 `chassis_get_status()`。另见[回归测试](../tests/native_sim/urdf)。
+[三舵轮样例](samples/chassis.md)通过 `chassis_get_status()` 读取 CAN2 上六台 DJI 电机的正解结果。另见[四舵轮回归测试](../tests/native_sim/urdf)。
 
 ## 构建和扩展
 

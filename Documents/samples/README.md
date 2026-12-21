@@ -9,9 +9,7 @@
 - [imu.md](imu.md)
   IMU 姿态与加速度计标定样例
 - [chassis.md](chassis.md)
-  以 SBUS 控制为入口的底盘样例
-- [四舵轮 URDF 正解](../../samples/urdf/swerve_fk/README.md)
-  在 QEMU 使用模拟编码器数据计算底盘速度，无需连接电机
+  RoboMaster Board C 三舵轮底盘，使用 SBUS 控制和 URDF 正解反馈
 - [vcan.md](vcan.md)
   双通道 SPI-CAN 桥接样例
 
@@ -21,7 +19,6 @@
 - `samples/communication/*`
 - `samples/IMU/*`
 - `samples/chassis/`
-- `samples/urdf/swerve_fk/`
 - `samples/vcan/*`
 
 通用构建命令：

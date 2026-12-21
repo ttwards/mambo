@@ -1,40 +1,40 @@
-# Chassis 样例
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
-本样例将 SBUS 遥控输入映射为底盘速度与转向指令，并接入 IMU 反馈通道。
+# RoboMaster Board C 三舵轮底盘
 
-## 用途
+[样例](../../samples/chassis)通过 SBUS 控制底盘，使用 BMI088 更新姿态，并从 CAN2 读取六台 DJI 电机的反馈。
+应用每 500 ms 调用 `chassis_get_status(chassis)`，打印机体系 `vx`、`vy`（m/s）和 `wz`（rad/s）。
+首帧前或任一轮离线时显示 `Waiting for wheel feedback`。
 
-- 验证 Chassis 驱动链路的初始化与运行闭环。
-- 验证 `sbus` 通道值映射为底盘速度 / 角速度指令。
+## 构建
 
-## 构建与烧录
+在配置好 Zephyr 工作区后，从 Mambo 根目录运行以下命令。
 
-- `west build -b robomaster_board_c samples/chassis`
-- `west flash`
+```sh
+python -m pip install -r scripts/urdf/requirements.txt
+west build -b robomaster_board_c -d build/chassis samples/chassis
+```
 
-## 适用 board
+Twister 的 `sample.drivers.chassis` 只编译目标板固件。运行需要实际电机、SBUS 和 IMU。
 
-- 默认支持 `robomaster_board_c`。
-- `samples/chassis/sample.yaml` 当前 `integration_platforms` 为 `native_sim`，用于 Twister 入口验证；硬件上仍以真实 board 构建验证。
+## 设备与模型
 
-## 硬件依赖
+[overlay](../../samples/chassis/boards/robomaster_board_c.overlay) 只在电机节点声明 `urdf-joint`。
+[robot.urdf](../../samples/chassis/robot.urdf) 以 X 向前、Y 向左、Z 向上建立模型。
+舵角零位朝前，正角顺时针，舵轴指向 −Z，走轮轴在零位指向 +Y。
 
-- `sbus0` 节点（兼容 `ares,sbus`）
-- `can1` / `can2`、底盘电机节点
-- IMU 节点用于姿态补偿更新
-- 轮组与转向电机节点：`rm_motor` 下的 `motor_wheel*`、`motor_steer*`
-- PID 参数节点（`wheel_*_pid`、`steer_*_pid`、`chassis_roll_angle_pid`）
+| DTS 轮序 | 位置 (x, y) m | M3508 走轮 | GM6020 舵向 | 舵角零偏 |
+| --- | --- | --- | --- | --- |
+| `steerwheel3` 前 | (0.2973, 0) | `motor_wheel2` ID 3 | `motor_steer2` ID 7 | 180° |
+| `steerwheel1` 右后 | (−0.1487, −0.2575) | `motor_wheel0` ID 1 | `motor_steer0` ID 5 | 100.31° |
+| `steerwheel2` 左后 | (−0.1487, 0.2575) | `motor_wheel1` ID 2 | `motor_steer1` ID 6 | 259.69° |
 
-## overlay 与维护边界
+[正解](../urdf.md)按 `wheels` 顺序生成 3×6 矩阵。逆解沿用 DTS 的右向、前向偏移量，
+换算到 URDF 为 `(offset_y, -offset_x) / 10000` 米。改动机械尺寸时需同步两处。
 
-- `samples/chassis/boards/robomaster_board_c.overlay` 提供完整底盘拓扑：
-  - `chassis` 实例及 `wheels` 定义
-  - `steerwheel*`、`motor_wheel*`、`motor_steer*`、各 PID 节点
-  - `sbus0` 兼容定义
-- `prj.conf` 决定 ARES/SBUS/串口、日志与 DSP 能力。
-- `samples/chassis/src/main.c` 中执行 `chassis_set_speed()` 与 `chassis_set_gyro()` 的调用顺序是行为核心，不建议改变。
+## 单位与控制
 
-## 维护规则
-
-- 若变更底盘类型（Mecanum/Omni/Steer）或轮组序号，需同步 overlay 中 `wheels` 与 `steerwheel` 的映射关系。
-- 新增 IMU 或 SBUS 实现时，先调整 DTS compatible 与 `can_channel` 分配，再改应用初始化流程。
+轮半径 5.55 cm 在 DTS 中写为 `0.0555` m。原样例直接将 `5.55` 用作转速换算的分母。
+为保留原遥控输入对应的理论轮速，通道 3、1 的平移比例设为 0.07 m/s，通道 0 的偏航比例为 −0.02 rad/s，
+平移加速度上限设为 0.064 m/s²。仅修改半径会使同一速度指令对应的限幅前 RPM 放大 100 倍。
+上车前需核对实际舵向、轮轴方向、零偏和机械限速。
