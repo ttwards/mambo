@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-/* Model-only devices. These placeholder bus and controller settings never drive hardware. */
+/* Only the motors are mocked. The CAN phandle is unused. */
 #define STEER(label, joint_name, num) \
 	label: label { \
 		compatible = "dji,motor"; \
@@ -21,6 +21,12 @@
 / {
 	stub: stub {};
 
+	angle_pid: angle_pid {
+		compatible = "pid,single";
+		k_p = "1.0";
+		out_max = "10.0";
+	};
+
 	STEER(sfl, "fl_steer", 1)
 	DRIVE(dfl, "fl_drive", 11)
 	STEER(sfr, "fr_steer", 2)
@@ -35,8 +41,8 @@
 		#wheel-cells = <2>;
 		steer-motor = <&sfl>;
 		wheel-motor = <&dfl>;
-		wheel-radius = "5";
-		angle-offset = "0";
+		wheel-radius = "0.05";
+		angle-offset = "10";
 	};
 
 	fr: fr {
@@ -44,7 +50,7 @@
 		#wheel-cells = <2>;
 		steer-motor = <&sfr>;
 		wheel-motor = <&dfr>;
-		wheel-radius = "5";
+		wheel-radius = "0.05";
 		angle-offset = "0";
 	};
 
@@ -53,7 +59,7 @@
 		#wheel-cells = <2>;
 		steer-motor = <&srl>;
 		wheel-motor = <&drl>;
-		wheel-radius = "5";
+		wheel-radius = "0.05";
 		angle-offset = "0";
 	};
 
@@ -62,14 +68,15 @@
 		#wheel-cells = <2>;
 		steer-motor = <&srr>;
 		wheel-motor = <&drr>;
-		wheel-radius = "5";
+		wheel-radius = "0.05";
 		angle-offset = "0";
 	};
 
 	chassis: chassis {
 		compatible = "ares,chassis";
-		angle-pid = <&stub>;
-		/* Legacy offset cells are unused by FK. Positions come from robot.urdf. */
-		wheels = <&fl 0 0>, <&fr 0 0>, <&rl 0 0>, <&rr 0 0>;
+		angle-pid = <&angle_pid>;
+		/* Existing IK uses right/forward offsets. FK uses robot.urdf. */
+		wheels = <&fl (-2000) 3000>, <&fr 2000 3000>,
+			 <&rl (-2000) (-3000)>, <&rr 2000 (-3000)>;
 	};
 };

@@ -23,7 +23,7 @@
     <parent link="base_link"/>
     <child link="fr_fork"/>
     <origin xyz="0.3 -0.2 0"/>
-    <axis xyz="0 0 1"/>
+    <axis xyz="0 0 -1"/>
   </joint>
   <joint name="fr_drive" type="continuous">
     <parent link="fr_fork"/>
