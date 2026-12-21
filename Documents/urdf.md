@@ -57,7 +57,8 @@ static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
 `[s₀ cos θ₀, s₀ sin θ₀, …]` 排列，左乘 `fk` 得到 `[vx, vy, ωz]`。
 s 为带符号滚动线速度（m/s），θ 为相对 +X 的实测滚动方向，正偏航为逆时针（rad/s）。
 现有控制驱动仍使用 `wheels` 的两个 offset cell。测试中的零值只适用于未启动驱动的夹具。
-示例见 [测试应用](../tests/native_sim/urdf)。
+可运行的[四舵轮正解示例](../samples/urdf/swerve_fk/README.md)使用模拟的有符号轮速和舵角，
+演示左右轮轴方向相反时如何还原底盘速度。另见[回归测试](../tests/native_sim/urdf)。
 
 ## 构建和扩展
 

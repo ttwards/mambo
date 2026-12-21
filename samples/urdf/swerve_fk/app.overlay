@@ -1,0 +1,75 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/* Model-only devices. These placeholder bus and controller settings never drive hardware. */
+#define STEER(label, joint_name, num) \
+	label: label { \
+		compatible = "dji,motor"; \
+		urdf-joint = joint_name; \
+		id = <num>; tx_id = <0x200>; rx_id = <(0x200 + num)>; \
+		can_channel = <&stub>; gear_ratio = "1"; \
+	};
+
+#define DRIVE(label, joint_name, num) \
+	label: label { \
+		compatible = "vesc,motor"; \
+		urdf-joint = joint_name; \
+		id = <num>; can_channel = <&stub>; gear_ratio = "1"; \
+		kv = "0"; pole_pairs = "7"; v_max = "0"; \
+		p_max = "0"; t_max = "0"; i_max = "0"; \
+	};
+
+/ {
+	stub: stub {};
+
+	STEER(sfl, "fl_steer", 1)
+	DRIVE(dfl, "fl_drive", 11)
+	STEER(sfr, "fr_steer", 2)
+	DRIVE(dfr, "fr_drive", 12)
+	STEER(srl, "rl_steer", 3)
+	DRIVE(drl, "rl_drive", 13)
+	STEER(srr, "rr_steer", 4)
+	DRIVE(drr, "rr_drive", 14)
+
+	fl: fl {
+		compatible = "ares,steerwheel";
+		#wheel-cells = <2>;
+		steer-motor = <&sfl>;
+		wheel-motor = <&dfl>;
+		wheel-radius = "5";
+		angle-offset = "0";
+	};
+
+	fr: fr {
+		compatible = "ares,steerwheel";
+		#wheel-cells = <2>;
+		steer-motor = <&sfr>;
+		wheel-motor = <&dfr>;
+		wheel-radius = "5";
+		angle-offset = "0";
+	};
+
+	rl: rl {
+		compatible = "ares,steerwheel";
+		#wheel-cells = <2>;
+		steer-motor = <&srl>;
+		wheel-motor = <&drl>;
+		wheel-radius = "5";
+		angle-offset = "0";
+	};
+
+	rr: rr {
+		compatible = "ares,steerwheel";
+		#wheel-cells = <2>;
+		steer-motor = <&srr>;
+		wheel-motor = <&drr>;
+		wheel-radius = "5";
+		angle-offset = "0";
+	};
+
+	chassis: chassis {
+		compatible = "ares,chassis";
+		angle-pid = <&stub>;
+		/* Legacy offset cells are unused by FK. Positions come from robot.urdf. */
+		wheels = <&fl 0 0>, <&fr 0 0>, <&rl 0 0>, <&rr 0 0>;
+	};
+};
