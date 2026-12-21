@@ -2,6 +2,22 @@
 
 本目录承载零安装 Mambo Web IDE 的全部 TypeScript 源码与可重现构建脚本。完整架构原理、使用手册与 **35 工具** MCP 契约见 [Documents/platform/web-ide.md](../../Documents/platform/web-ide.md)。
 
+## 发布 Web IDE
+
+进入 [Deploy Mambo Web IDE](https://github.com/ttwards/mambo/actions/workflows/deploy-web-ide.yml)，点 Run workflow。工作流分支始终选 `master`，在 `source_ref` 填要预览的本仓库分支、标签或提交号。
+
+| channel | source_ref | 发布结果 |
+|---|---|---|
+| alpha（默认） | 留空取 develop | 更新[预览站](https://ttwards.github.io/mambo/preview/)，创建 Alpha 预发布 |
+| beta | 留空取 develop | 更新同一预览站，创建 Beta 预发布 |
+| production | 必须留空 | 从 master 更新[正式站](https://ttwards.github.io/mambo/)及 vscode-ext-latest |
+
+推送到 master 仍自动发布正式站。develop 的提交不会自动发布。预览不会自动晋升为正式版。上线前合并已审核的改动到 master。可指定历史提交重新发布预览。每站的 `channel.json` 提供渠道与源码提交，预览右上角也显示短提交号。
+
+Pages 一次替换整个站点。正式发布保留最近一次成功预发布的 preview.tar.gz，预览发布保留 vscode-ext-latest 的 production.tar.gz。首次启用先运行正式发布。不要删除正在使用的归档或改动对应发布标签。归档步骤失败时先重跑同一渠道，确认成功后再发布另一渠道。合并大小上限 1 GB。
+
+预览站公开可访问，只能选择受信任的源码。两个路径共享浏览器来源和 USB/HID 授权，工作区、Mambo 缓存与硬件通信通道分开。请勿在两个页面同时操作同一探针。需要隔离授权时请用独立浏览器配置文件。
+
 <p align="center">
   <img src="../../assets/web-ide/workbench-overview.png" width="920" alt="Mambo Web IDE 实机工作台截图">
 </p>
