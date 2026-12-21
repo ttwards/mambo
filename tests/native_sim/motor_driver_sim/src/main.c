@@ -263,13 +263,17 @@ static int test_can_get_capabilities(const struct device *dev, can_mode_t *cap)
 	ARG_UNUSED(dev);
 
 	*cap = CAN_MODE_NORMAL;
+#ifdef CONFIG_CAN_FD_MODE
+	*cap |= CAN_MODE_FD;
+#endif
 	return 0;
 }
 
 static int test_can_set_mode(const struct device *dev, can_mode_t mode)
 {
-	ARG_UNUSED(dev);
-	ARG_UNUSED(mode);
+	struct test_can_data *data = dev->data;
+
+	data->common.mode = mode;
 
 	return 0;
 }
@@ -315,7 +319,11 @@ static int test_can_get_max_filters(const struct device *dev, bool ide)
 
 static int test_can_init(const struct device *dev)
 {
+#ifdef CONFIG_CAN_FD_MODE
+	return test_can_set_mode(dev, CAN_MODE_FD);
+#else
 	ARG_UNUSED(dev);
+#endif
 
 	return 0;
 }
@@ -1468,6 +1476,83 @@ static void verify_clear_error_requested_policy(const struct device *dev, const 
 	expect_requested_enabled(dev, expected_requested_enabled, name);
 	driver_motor_control(dev, DISABLE_MOTOR);
 }
+
+static bool match_gq_speed(const struct can_frame *frame)
+{
+	const uint8_t expected[] = {0x07, 0x07, 0, 0x80, 0xa0, 0x0f, 0, 0x80};
+
+	return frame->id == 5 && frame->flags == 0 && frame->dlc == sizeof(expected) &&
+	       memcmp(frame->data, expected, sizeof(expected)) == 0;
+}
+
+ZTEST(motor_driver_sim, test_gq_classic_control_and_feedback)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_NODELABEL(gq0));
+	const struct device *bus = DEVICE_DT_GET(DT_NODELABEL(fake_can));
+	motor_status_t status = {0};
+	struct can_frame reply = {
+		.flags = CAN_FRAME_IDE,
+		.id = 0x611,
+		.dlc = 8,
+		.data = {0x27, 0x01, 0xc4, 0x09, 0x60, 0xf0, 0x7d, 0},
+	};
+
+	zassert_true(device_is_ready(dev));
+	zassert_equal(motor_set_speed(dev, 60.0f), -EACCES);
+	motor_control(dev, ENABLE_MOTOR);
+	uint32_t start = sim_current_tx_count();
+
+	zassert_ok(motor_set_speed(dev, 60.0f));
+	wait_for_tx_after(start, match_gq_speed, "GQ");
+	zassert_equal(motor_set_mit(dev, 60.0f, 0.0f, 0.0f), -ERANGE);
+	sim_emit_frame(bus, &reply);
+	zassert_equal(motor_get(dev, &status), -ENODEV);
+	reply.id = 0x612;
+	sim_emit_frame(bus, &reply);
+	zassert_ok(motor_get(dev, &status));
+	zassert_equal(status.mode, VO);
+	zassert_within(status.angle, 90.0f, 0.01f);
+	zassert_within(status.rpm, -60.0f, 0.01f);
+	zassert_within(status.torque, 1.25f, 0.01f);
+	motor_control(dev, DISABLE_MOTOR);
+	zassert_equal(motor_set_speed(dev, 60.0f), -EACCES);
+}
+
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(gq_fd), okay)
+static bool match_gq_fd_speed(const struct can_frame *frame)
+{
+	return frame->id == 0x8007 &&
+	       frame->flags == (CAN_FRAME_IDE | CAN_FRAME_FDF | CAN_FRAME_BRS) &&
+	       can_dlc_to_bytes(frame->dlc) == 20 && frame->data[7] == 0x60 &&
+	       frame->data[8] == 0xf0;
+}
+
+ZTEST(motor_driver_sim, test_gq_fd_speed_and_feedback)
+{
+	const struct device *dev = DEVICE_DT_GET(DT_NODELABEL(gq_fd));
+	motor_status_t status = {0};
+	struct can_frame reply = {
+		.flags = CAN_FRAME_IDE | CAN_FRAME_FDF,
+		.id = 0x701,
+		.dlc = can_bytes_to_dlc(16),
+		.data = {0x24, 4, 0, 10, 0, 0xc4, 9, 0x60, 0xf0, 0x7d, 0, 0x21, 0x0f, 3},
+	};
+
+	zassert_true(device_is_ready(dev));
+	motor_control(dev, ENABLE_MOTOR);
+	uint32_t start = sim_current_tx_count();
+
+	zassert_ok(motor_set_speed(dev, -60.0f));
+	wait_for_tx_after(start, match_gq_fd_speed, "GQ FD");
+	sim_emit_frame(DEVICE_DT_GET(DT_NODELABEL(fake_can)), &reply);
+	zassert_ok(motor_get(dev, &status));
+	zassert_equal(status.error, 3);
+	zassert_within(status.angle, 90.0f, 0.01f);
+	zassert_within(status.rpm, -60.0f, 0.01f);
+	zassert_within(status.torque, 1.25f, 0.01f);
+	motor_control(dev, DISABLE_MOTOR);
+}
+#endif
 
 ZTEST(motor_driver_sim, test_request_reply_motor_drivers)
 {
