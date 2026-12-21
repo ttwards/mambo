@@ -2,9 +2,9 @@
 
 Choose the lightest environment that covers the task, then run checks before installing or building. Use the active Python environment for `west`; do not mix a system `west` with a different virtual environment by accident.
 
-## Option A: Mambo Web IDE (Zero-Install Browser Path)
+## Option A: HAJIMI Web IDE (Zero-Install Browser Path)
 
-Use [Mambo Web IDE](https://captainkaz.github.io/hajimi/) for fast onboarding, application-level edits, Wasm incremental builds, WebUSB/WebHID flashing, and ARES Plotter inspection on the three prebuilt Board SDK targets:
+Use [HAJIMI Web IDE](https://captainkaz.github.io/hajimi/) for fast onboarding, application-level edits, Wasm incremental builds, WebUSB/WebHID flashing, and ARES Plotter inspection on the three prebuilt Board SDK targets:
 
 - `robomaster_board_c` (STM32F407IGH6)
 - `robomaster_board_a` (STM32F427IIH6)
@@ -123,4 +123,4 @@ Use `COM3`-style port names in the capture config. Do not use Linux group or ude
 
 ## Build Facts
 
-Run `west build` from the Mambo repository or pass explicit paths. Inspect `build/zephyr/zephyr.dts`, `build/zephyr/.config`, and `build/zephyr/zephyr.elf` after a successful build. `west flash` (and MCP `mambo_west_flash`) is a separate action requiring explicit approval and confirmed hardware.
+Run `west build` from the Mambo repository or pass explicit paths. Inspect `build/zephyr/zephyr.dts`, `build/zephyr/.config`, and `build/zephyr/zephyr.elf` after a successful build. `west flash` (and MCP `hajimi_west_flash`) is a separate action requiring explicit approval and confirmed hardware.

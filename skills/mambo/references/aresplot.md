@@ -1,6 +1,6 @@
 # AresPlot In Mambo
 
-Use AresPlot (and ARES Plotter inside Mambo Web IDE) only on a trusted debug target. The protocol accepts raw MCU addresses and the firmware dereferences them. Read-only host tooling does not make an untrusted image or wrong address harmless.
+Use AresPlot (and ARES Plotter inside HAJIMI Web IDE) only on a trusted debug target. The protocol accepts raw MCU addresses and the firmware dereferences them. Read-only host tooling does not make an untrusted image or wrong address harmless.
 
 ## Repository Behavior
 
@@ -15,8 +15,8 @@ Use AresPlot (and ARES Plotter inside Mambo Web IDE) only on a trusted debug tar
 ## UART, RTT And ELF Workflow
 
 - **Standalone UART / AresPlot**: Use 921600 baud, 8N1 on the dedicated AresPlot UART when the application/overlay configures that rate. Preserve `build/zephyr/zephyr.elf`; import it into [Web Serial Plotter](https://captainkaz.github.io/web-serial-plotter/) to select symbols by name.
-- **Mambo Web IDE (ARES Plotter)**: The preinstalled `captainkaz.serial-plotter-vscode` extension supports serial AresPlot, SEGGER RTT, and SWD symbol observation across `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02`. When flashing via `mambo_west_flash`, `HardwareArbiter` atomically calls `suspendHardwareProbe()` -> flash/verify/reset -> `loadElf(newElf, 'zephyr.elf')` -> `resumeHardwareProbe()` to prevent USB probe contention and ELF address drift.
-- **Virtual math & FFT analysis**: In Web IDE, use `mambo_plotter_configure_math_views` (safe zero-`eval` RPN expressions), `mambo_plotter_get_channel_stats`, and `mambo_plotter_get_fft_report` (dual-timebase FFT with hardware microsecond timestamps to reject browser/USB scheduling jitter). See [web-ide-mcp.md](web-ide-mcp.md).
+- **HAJIMI Web IDE (ARES Plotter)**: The preinstalled `captainkaz.serial-plotter-vscode` extension supports serial AresPlot, SEGGER RTT, and SWD symbol observation across `robomaster_board_c`, `robomaster_board_a`, and `dm_mc02`. When flashing via `hajimi_west_flash`, `HardwareArbiter` atomically calls `suspendHardwareProbe()` -> flash/verify/reset -> `loadElf(newElf, 'zephyr.elf')` -> `resumeHardwareProbe()` to prevent USB probe contention and ELF address drift.
+- **Virtual math & FFT analysis**: In Web IDE, use `hajimi_plotter_configure_math_views` (safe zero-`eval` RPN expressions), `hajimi_plotter_get_channel_stats`, and `hajimi_plotter_get_fft_report` (dual-timebase FFT with hardware microsecond timestamps to reject browser/USB scheduling jitter). See [web-ide-mcp.md](web-ide-mcp.md).
 - Treat ELF addresses as valid only for that exact build and trusted board image. Rebuild, re-import, and review the address list after layout-changing code or configuration changes.
 
 ## Types And Limits
