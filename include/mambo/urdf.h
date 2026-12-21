@@ -3,8 +3,9 @@
 #pragma once
 
 #include <zephyr/devicetree.h>
-#include <zephyr/sys/util_macro.h>
 #include <mambo/urdf_generated.h>
 
-/** 3 x (2 * wheel count) initializer for [vx, vy, yaw rate] in base_link. */
-#define MAMBO_CHASSIS_FK(node_id) UTIL_CAT(MAMBO_CHASSIS_FK_, DT_DEP_ORD(node_id))
+#define MAMBO_URDF_BY_ORD(ord, field) DT_CAT4(MAMBO_URDF_, ord, _, field)
+
+/** Numeric initializer exported by the application for this device and field. */
+#define MAMBO_URDF(node_id, field) MAMBO_URDF_BY_ORD(DT_DEP_ORD(node_id), field)

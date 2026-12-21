@@ -2,7 +2,6 @@
 
 import sys
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "urdf"))
 
 import generate
-from frames import read_joints
+from frames import Frames
 
 
 def node(path, binding, **props):
@@ -29,8 +28,9 @@ def node(path, binding, **props):
 
 class Resolution(unittest.TestCase):
     def setUp(self):
-        self.ctx = generate.GeneratorContext({})
+        self.ctx = generate.GeneratorContext(None, None)
         self.a = node("a", "a.yaml")
+        self.a.dep_ordinal = 3
         self.b = node("b", "b.yaml")
 
     def test_shared_dependency_only_runs_once(self):
@@ -59,19 +59,29 @@ class Resolution(unittest.TestCase):
         ):
             self.assertEqual(self.ctx.resolve(self.a), 42)
 
-    def test_disabled_roots_are_skipped_but_disabled_dependencies_fail(self):
+    def test_disabled_outputs_and_dependencies_fail(self):
         self.a.status = "disabled"
-        with patch.object(generate, "provider") as load:
-            self.ctx.render([self.a])
-            load.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "/a: disabled"):
+            self.ctx.render(lambda ctx: [(self.a, "data", 1)])
         with self.assertRaisesRegex(ValueError, "/a: disabled"):
             self.ctx.resolve(self.a)
+
+    def test_field_validation(self):
+        def fields(*args):
+            return self.ctx.render(lambda ctx: [(self.a, k, v) for k, v in args])
+
+        self.assertIn(
+            "#define MAMBO_URDF_3_scale 1.000000000e+00f", fields(("scale", 1))
+        )
+        for bad in [(("bad field", 0),), (("x", 1), ("x", 2)), (("x", float("nan")),)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fields(*bad)
 
 
 class Chassis(unittest.TestCase):
     def setUp(self):
         xml = ROOT / "tests/native_sim/urdf/robot.urdf"
-        self.ctx = generate.GeneratorContext(read_joints(xml))
+        self.ctx = generate.GeneratorContext(SimpleNamespace(), Frames(xml))
 
     def wheel(self, name):
         def motor(role):
@@ -95,37 +105,52 @@ class Chassis(unittest.TestCase):
         root.dep_ordinal = ordinal
         return root
 
-    def test_two_emitters_share_models_and_preserve_order(self):
+    def test_two_chassis_share_models_and_preserve_order(self):
         fl, fr = self.wheel("fl"), self.wheel("fr")
         a = self.chassis("a", 17, [fl, fr])
         b = self.chassis("b", 5, [fr, fl])
-        text = self.ctx.render([a, b, fl, fr])
-        self.assertEqual(text.count("#define MAMBO_CHASSIS_FK_"), 2)
-        self.assertIn("MAMBO_CHASSIS_FK_17 ", text)
-        self.assertIn("MAMBO_CHASSIS_FK_5 ", text)
+        text = self.ctx.render(lambda ctx: ((n, "fk", ctx.resolve(n)) for n in (a, b)))
+        self.assertEqual(text.count("#define MAMBO_URDF_"), 2)
+        self.assertIn("MAMBO_URDF_17_fk ", text)
+        self.assertIn("MAMBO_URDF_5_fk ", text)
         self.assertAlmostEqual(self.ctx.resolve(a)[2][0], -2.5)
         self.assertAlmostEqual(self.ctx.resolve(b)[2][0], 2.5)
         self.assertAlmostEqual(self.ctx.resolve(a)[1][0], 0.625)
 
+    def test_app_can_export_a_motor_without_resolving_an_unrelated_chassis(self):
+        other = self.chassis("not-selected", 8, [])
+        self.ctx.edt.compat2okay = {"ares,chassis": [other]}
+        motor = self.wheel("fl").props["wheel-motor"].val
+        motor.dep_ordinal = 4
+
+        def emit(ctx):
+            yield motor, "origin", ctx.frames.position(ctx.resolve(motor))
+
+        text = self.ctx.render(emit)
+        self.assertIn("MAMBO_URDF_4_origin {2.500000000e-01f", text)
+        self.assertNotIn(other.path, self.ctx.cache)
+        self.assertNotIn("fk", text)
+
     def test_fixed_transform_and_unsupported_offset(self):
-        fl = self.ctx.joints["fl_steer"]
-        self.assertAlmostEqual(fl.position[0], 0.25)
-        self.assertAlmostEqual(fl.position[1], 0.2)
-        drive = self.ctx.joints["fl_drive"]
-        self.assertAlmostEqual(drive.axis[0], -1)
-        self.ctx.joints[drive.name] = replace(drive, position=(0.3, 0.2, 0))
+        frames = self.ctx.frames
+        joints = frames.robot.joint_map
+        position = frames.position(joints["fl_steer"])
+        self.assertAlmostEqual(position[0], 0.25)
+        self.assertAlmostEqual(position[1], 0.2)
+        drive = joints["fl_drive"]
+        self.assertAlmostEqual(frames.axis(drive)[0], -1)
+        frames.poses[drive.child][0, 3] = 0.3
         with self.assertRaisesRegex(ValueError, "off steering axis"):
             self.ctx.resolve(self.wheel("fl"))
 
     def test_missing_joint_and_degenerate_geometry(self):
         wheel = self.wheel("fl")
-        del self.ctx.joints["fl_drive"]
+        wheel.props["wheel-motor"].val.props["urdf-joint"].val = "missing"
         with self.assertRaisesRegex(ValueError, "/fl_drive: missing or unknown"):
             self.ctx.resolve(wheel)
-        chassis = self.chassis("singular", 1, [])
-        inverse = generate.provider(chassis)["inverse"]
+        chassis = self.chassis("singular", 1, [self.wheel("rr")])
         with self.assertRaisesRegex(ValueError, "degenerate"):
-            inverse([(0, 0), (0, 0)])
+            self.ctx.resolve(chassis)
 
     def test_wrong_chain_duplicate_and_missing_provider(self):
         fl = self.wheel("fl")

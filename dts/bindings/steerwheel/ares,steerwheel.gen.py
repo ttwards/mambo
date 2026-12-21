@@ -9,19 +9,34 @@ class Wheel(NamedTuple):
     joints: tuple
     position: tuple
 
+    @property
+    def jacobian(self):
+        x, y = self.position
+        return ((1, 0, -y), (0, 1, x))
+
 
 def generate(ctx, node):
     steer = ctx.resolve(node.props["steer-motor"].val)
     drive = ctx.resolve(node.props["wheel-motor"].val)
-    if not (steer.independent_rotation and drive.independent_rotation):
-        raise ValueError("expected two independent rotational joints")
-    if steer.moving_chain != (steer.name,) or drive.moving_chain != (
-        steer.name,
-        drive.name,
+    for joint in (steer, drive):
+        if (
+            joint.joint_type not in ("continuous", "revolute")
+            or joint.mimic is not None
+        ):
+            raise ValueError(f"expected independent rotation for {joint.name}")
+
+    frames = ctx.frames
+    pair = (steer.name, drive.name)
+    if (
+        frames.moving_chain(steer) != (steer.name,)
+        or frames.moving_chain(drive) != pair
     ):
         raise ValueError(f"invalid steering chain {steer.name} -> {drive.name}")
-    if hypot(*steer.axis[:2]) > 1e-7 or abs(drive.axis[2]) > 1e-7:
+    if not (
+        hypot(*frames.axis(steer)[:2]) <= 1e-7 and abs(frames.axis(drive)[2]) <= 1e-7
+    ):
         raise ValueError("expected vertical steering axis and horizontal drive axis")
-    if dist(steer.position[:2], drive.position[:2]) > 1e-7:
+    position = tuple(frames.position(steer)[:2])
+    if dist(position, frames.position(drive)[:2]) > 1e-7:
         raise ValueError("drive center off steering axis needs a dynamic model")
-    return Wheel((steer.name, drive.name), steer.position[:2])
+    return Wheel(pair, position)

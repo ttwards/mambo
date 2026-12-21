@@ -3,7 +3,8 @@
 #include <mambo/urdf.h>
 #include <zephyr/ztest.h>
 
-static const float fk[3][8] = MAMBO_CHASSIS_FK(DT_NODELABEL(chassis));
+#define BASE DT_NODELABEL(chassis)
+static const float fk[3][2 * DT_PROP_LEN(BASE, wheels)] = MAMBO_URDF(BASE, fk);
 
 ZTEST(urdf, test_forward_kinematics)
 {
@@ -21,6 +22,15 @@ ZTEST(urdf, test_forward_kinematics)
 			zassert_within(twist[c], r == c ? 1.0f : 0.0f, 1e-5f);
 		}
 	}
+}
+
+ZTEST(urdf, test_motor_axis_after_fixed_rotation)
+{
+	static const float axis[3] = MAMBO_URDF(DT_NODELABEL(dfl), axis);
+
+	zassert_within(axis[0], -1.0f, 1e-5f);
+	zassert_within(axis[1], 0.0f, 1e-5f);
+	zassert_within(axis[2], 0.0f, 1e-5f);
 }
 
 ZTEST_SUITE(urdf, NULL, NULL, NULL, NULL, NULL);
