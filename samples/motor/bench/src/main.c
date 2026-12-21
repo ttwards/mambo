@@ -3,20 +3,24 @@
 #include <zephyr/cache.h>
 #include <zephyr/drivers/can.h>
 #include <zephyr/kernel.h>
-#include <zephyr/sys/byteorder.h>
+#include <string.h>
+
+#define GM6020_FEEDBACK_ID 0x205U
+#define DM4310_FEEDBACK_ID 0x000U
+#define DM4310_MOTOR_ID    1U
 
 enum channel {
-	M3508,
-	M2006,
-	DM,
-	GQ,
+	GM6020,
+	DM4310,
 	NUM_CHANNELS
 };
 
 struct reading {
 	uint32_t frames;
 	uint32_t interval_us;
-	int32_t speed; /* DJI rotor rpm, DM unsigned 12-bit velocity code, GQ raw velocity */
+	uint32_t received_ms;
+	uint32_t age_ms;
+	uint8_t payload[8];
 };
 
 /* One 60-byte SWD read. Publish tail first and head last to detect torn reads. */
@@ -28,39 +32,28 @@ struct snapshot {
 };
 
 BUILD_ASSERT(sizeof(struct snapshot) == 60);
-volatile struct snapshot mambo_bench_v1 __aligned(64);
+volatile struct snapshot mambo_bench_v2 __aligned(64);
 static struct reading latest[NUM_CHANNELS];
 static uint32_t previous[NUM_CHANNELS];
 
 static void receive(const struct device *dev, struct can_frame *frame, void *arg)
 {
 	enum channel ch = (uintptr_t)arg;
-	const uint8_t *d = frame->data;
 	uint32_t now = k_cycle_get_32();
-	int32_t speed;
 
 	ARG_UNUSED(dev);
-	if ((frame->flags & CAN_FRAME_RTR) || frame->dlc != 8) {
+	if ((frame->flags & (CAN_FRAME_RTR | CAN_FRAME_IDE | CAN_FRAME_FDF)) || frame->dlc != 8) {
 		return;
 	}
-	if (ch == DM) {
-		if ((d[0] & 15) != 1) {
-			return;
-		}
-		speed = (d[3] << 4) | (d[4] >> 4);
-	} else if (ch == GQ) {
-		if (d[0] == 0x27 && d[1] != 1) {
-			return;
-		}
-		speed = (int16_t)sys_get_le16(d + 4);
-	} else {
-		speed = (int16_t)sys_get_be16(d + 2);
+	if (ch == DM4310 && (frame->data[0] & 0xf) != DM4310_MOTOR_ID) {
+		return;
 	}
 	if (latest[ch].frames) {
 		latest[ch].interval_us = k_cyc_to_us_floor32(now - previous[ch]);
 	}
 	previous[ch] = now;
-	latest[ch].speed = speed;
+	latest[ch].received_ms = k_uptime_get_32();
+	memcpy(latest[ch].payload, frame->data, sizeof(latest[ch].payload));
 	latest[ch].frames++;
 }
 
@@ -68,8 +61,7 @@ static bool subscribe(const struct device *bus, enum channel ch, uint32_t id)
 {
 	const struct can_filter filter = {
 		.id = id,
-		.mask = ch == GQ ? 0x1fffff00U : CAN_STD_ID_MASK,
-		.flags = ch == GQ ? CAN_FILTER_IDE : 0,
+		.mask = CAN_STD_ID_MASK,
 	};
 
 	return can_add_rx_filter(bus, receive, (void *)(uintptr_t)ch, &filter) >= 0;
@@ -90,39 +82,35 @@ int main(void)
 {
 	const struct device *dji = DEVICE_DT_GET(DT_NODELABEL(can1));
 	const struct device *dm = DEVICE_DT_GET(DT_NODELABEL(can2));
-	uint32_t signature = 0x4d420100U;
+	uint32_t signature = 0x4d420200U;
 	uint32_t seq = 0;
 
-	if (prepare(dji) && subscribe(dji, M3508, 0x201) && subscribe(dji, M2006, 0x202) &&
-	    can_start(dji) == 0) {
+	if (prepare(dji) && subscribe(dji, GM6020, GM6020_FEEDBACK_ID) && can_start(dji) == 0) {
 		signature |= BIT(0);
 	}
-	if (prepare(dm) && subscribe(dm, DM, 0) && can_start(dm) == 0) {
+	if (prepare(dm) && subscribe(dm, DM4310, DM4310_FEEDBACK_ID) && can_start(dm) == 0) {
 		signature |= BIT(1);
 	}
-#if DT_NODE_HAS_STATUS(DT_NODELABEL(can3), okay)
-	const struct device *gq = DEVICE_DT_GET(DT_NODELABEL(can3));
-
-	signature |= BIT(4);
-	if (prepare(gq) && subscribe(gq, GQ, 0x100) && can_start(gq) == 0) {
-		signature |= BIT(2);
+	if (!IS_ENABLED(CONFIG_BOARD_ROBOMASTER_BOARD_C)) {
+		signature |= BIT(4);
 	}
-#endif
 	while (true) {
 		unsigned int key = irq_lock();
+		uint32_t now_ms = k_uptime_get_32();
 
-		mambo_bench_v1.tail = ++seq;
+		mambo_bench_v2.tail = ++seq;
 #ifdef CONFIG_DCACHE
-		sys_cache_data_flush_range((void *)&mambo_bench_v1.tail, sizeof(uint32_t));
+		sys_cache_data_flush_range((void *)&mambo_bench_v2.tail, sizeof(uint32_t));
 #endif
-		mambo_bench_v1.signature = signature;
+		mambo_bench_v2.signature = signature;
 		for (int i = 0; i < NUM_CHANNELS; i++) {
-			mambo_bench_v1.channels[i] = latest[i];
+			mambo_bench_v2.channels[i] = latest[i];
+			mambo_bench_v2.channels[i].age_ms = now_ms - latest[i].received_ms;
 		}
-		mambo_bench_v1.head = seq;
+		mambo_bench_v2.head = seq;
 		irq_unlock(key);
 #ifdef CONFIG_DCACHE
-		sys_cache_data_flush_range((void *)&mambo_bench_v1, sizeof(mambo_bench_v1));
+		sys_cache_data_flush_range((void *)&mambo_bench_v2, sizeof(mambo_bench_v2));
 #endif
 		k_msleep(1);
 	}

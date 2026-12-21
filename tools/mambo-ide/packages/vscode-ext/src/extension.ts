@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { benchApp, benchTargets, benchmark } from './motor-bench';
+import { benchApp, benchTargets, benchmark, defaultLimits, parseLimits } from './motor-bench';
 import * as vscode from 'vscode';
 import {
   BOARD_SPECS,
@@ -1785,7 +1785,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
   const runMotorBench = async () => {
     if (benchBusy) return;
     benchBusy = true;
-    const report = ['# Mambo 台架测试', new Date().toISOString()];
+    const report = ['# Mambo 台架测试 · CAN1 GM6020 / CAN2 DM4310 MIT', new Date().toISOString()];
     try {
       const choice = await vscode.window.showQuickPick([
         { label: '仅编译双板固件（不连接硬件）', targets: benchTargets, mode: 'build' },
@@ -1794,6 +1794,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         ...benchTargets.map(t => ({ label: '单板烧录联测 · ' + t.board + ' / ' + t.runner, targets: [t], mode: 'flash' })),
       ], { title: '台架自动化测试 · 烧录会覆盖原固件，台架样例不发电机控制帧' });
       if (!choice) return;
+      let limits = defaultLimits;
+      if (choice.mode !== 'build') {
+        const input = await vscode.window.showInputBox({
+          title: '请核对 DM4310 MIT 反馈量程（仅用于解码）',
+          prompt: '依次填写 PMAX (rad), VMAX (rad/s), TMAX (N·m)，与电机参数一致',
+          value: Object.values(defaultLimits).join(', '),
+          validateInput: text => parseLimits(text) ? undefined : '请输入三个以逗号分隔的正数',
+        });
+        if (!input) return;
+        limits = parseLimits(input)!;
+        report.push('DM4310 量程 ±' + limits.position + ' rad / ±' + limits.velocity +
+          ' rad/s / ±' + limits.torque + ' N·m。GM6020 按电流估算扭矩。');
+      }
       const core = getCoreAdapter();
       if (!core?.buildFirmware) throw new Error('缺少 Web 编译器');
       const files = fs.getAllTextFiles();
@@ -1818,10 +1831,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           if (!image.success || !image.elfBytes || !image.binBytes || image.board !== board) {
             throw new Error(board + ' 编译失败 ' + image.stdout.slice(-5000));
           }
-          const symbol = parseElf32(image.elfBytes).symbols.find(s => s.name === 'mambo_bench_v1');
+          const symbol = parseElf32(image.elfBytes).symbols.find(s => s.name === 'mambo_bench_v2');
           if (!symbol || symbol.size !== 60 || symbol.address % 64 ||
               !isAddressInSram(symbol.address, 60, BOARD_SPECS[board].validSramRegions)) {
-            throw new Error(board + ' 缺少有效的台架 SRAM 快照区');
+            throw new Error(board + ' 缺少 v2 台架快照，请检查 samples/motor/bench 是否已更新');
           }
           report.push(board + ' 编译通过，' + image.binBytes.length + ' B');
           if (choice.mode === 'build') continue;
@@ -1869,7 +1882,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           report.push('## ' + job.board + ' / ' + job.runner + ' · SWD ' + (speed ? speed + ' kHz' : 'Auto'));
           report.push(await withTemporarySwdTransport(job.runner, job.board, async probe => {
             if (probe.serialNumber !== job.serial) throw new Error('探针序列号发生变化');
-            return benchmark(probe, job.address, job.board, () => token.isCancellationRequested);
+            return benchmark(probe, job.address, job.board, () => token.isCancellationRequested, undefined, limits);
           }));
         }
       });
