@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { benchApp, benchTargets, benchmark, defaultLimits, parseLimits } from './motor-bench';
+import { benchApp, benchTargets, benchmark, defaultLimits, parseLimits, observePair } from './motor-bench';
 import * as vscode from 'vscode';
 import {
   BOARD_SPECS,
@@ -1791,11 +1791,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
         { label: '仅编译双板固件（不连接硬件）', targets: benchTargets, mode: 'build' },
         { label: '双板只读复测（已烧录同版固件）', targets: benchTargets, mode: 'read' },
         { label: '双板烧录联测 · DM-MC02 / CMSIS-DAP + C 板 / ST-Link', targets: benchTargets, mode: 'flash' },
+        { label: '双轴 · 仅编译主动固件与观察板（不连接硬件）', targets: benchTargets, mode: 'pair-build' },
+        { label: '双轴 · 断动力烧录主动固件与观察板', targets: benchTargets, mode: 'pair-flash' },
+        { label: '双轴 · 监测现场运行 / 读取结果（只读 MC02）', targets: [benchTargets[0]], mode: 'pair-read' },
         ...benchTargets.map(t => ({ label: '单板烧录联测 · ' + t.board + ' / ' + t.runner, targets: [t], mode: 'flash' })),
-      ], { title: '台架自动化测试 · 烧录会覆盖原固件，台架样例不发电机控制帧' });
+      ], { title: '台架自动化测试 · 双轴主动固件可驱动电机，烧录会覆盖原固件' });
       if (!choice) return;
+      const pair = choice.mode.startsWith('pair-');
+      const mode = choice.mode.replace(/^pair-/, '');
+      if (pair) {
+        report.push('双轴主动固件 · DM4310 驱动 / GM6020 负载 · C 板只监听',
+          '独立急停、护罩、断联保护和回馈吸收须先验收。PA0 安全许可，PA2 按住运行，均为低有效。',
+          '复位时两触点断开 → 许可 → 持续按住 → 空载 → 加载 → 停转。松开请求停机。网页取消只停止监测。');
+        if (mode === 'flash') {
+          const confirm = '确认断动力并烧录主动固件';
+          const accepted = await vscode.window.showWarningMessage(
+            '主动固件可使电机旋转。确认动力已隔离、两触点断开、护罩与独立急停已验收，且仅接指定两台电机。' +
+            'DM4310 MIT ID 1 / 反馈 0，量程 12.5、30、10，GM6020 电流模式 ID 1。禁止带电调试或停核。',
+            { modal: true }, confirm);
+          if (accepted !== confirm) return;
+        }
+      }
       let limits = defaultLimits;
-      if (choice.mode !== 'build') {
+      if (!pair && mode !== 'build') {
         const input = await vscode.window.showInputBox({
           title: '请核对 DM4310 MIT 反馈量程（仅用于解码）',
           prompt: '依次填写 PMAX (rad), VMAX (rad/s), TMAX (N·m)，与电机参数一致',
@@ -1810,6 +1828,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
       const core = getCoreAdapter();
       if (!core?.buildFirmware) throw new Error('缺少 Web 编译器');
       const files = fs.getAllTextFiles();
+      const source = benchApp + '/src/main.c';
+      const main = files.get(source);
+      if (!main?.includes('#define BENCH_COAX 0')) throw new Error('请先同步默认台架源码，检查 BENCH_COAX 开关');
+      if (pair) files.set(source, main.replace('#define BENCH_COAX 0', '#define BENCH_COAX 1'));
       const speed = state.swdSpeedKhz || undefined;
       const checkIdle = async () => {
         if (debugFactory.getActiveAdapter()?.isActive() || arbiter.isLocked() || await isPlotterHardwareConnected()) {
@@ -1831,13 +1853,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           if (!image.success || !image.elfBytes || !image.binBytes || image.board !== board) {
             throw new Error(board + ' 编译失败 ' + image.stdout.slice(-5000));
           }
-          const symbol = parseElf32(image.elfBytes).symbols.find(s => s.name === 'mambo_bench_v2');
+          const symbols = parseElf32(image.elfBytes).symbols;
+          const active = pair && board === 'dm_mc02';
+          const coax = symbols.find(s => s.name === 'mambo_coax_v1');
+          if (!!coax !== active) throw new Error(board + ' 主动固件标识不符，禁止烧录');
+          const symbol = active ? coax : symbols.find(s => s.name === 'mambo_bench_v2');
           if (!symbol || symbol.size !== 60 || symbol.address % 64 ||
               !isAddressInSram(symbol.address, 60, BOARD_SPECS[board].validSramRegions)) {
             throw new Error(board + ' 缺少 v2 台架快照，请检查 samples/motor/bench 是否已更新');
           }
           report.push(board + ' 编译通过，' + image.binBytes.length + ' B');
-          if (choice.mode === 'build') continue;
+          if (mode === 'build') continue;
           await checkIdle();
           checkCancel();
           const devices = (await core.listConnectedProbes?.() ?? []).filter(d => d.kind === runner);
@@ -1855,9 +1881,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           });
           jobs.push({ board, runner, serial, address: symbol.address, binBytes: image.binBytes, elfBytes: image.elfBytes });
         }
-        if (choice.mode === 'build') return;
+        if (mode === 'build') return;
         checkCancel();
-        if (choice.mode === 'flash') {
+        if (mode === 'flash') {
           const names = jobs.map(j => j.board + ' / ' + j.runner + ' SN ' + j.serial).join('，');
           const gate = await arbiter.enforceHardwareWriteGate('覆盖台架固件并复位 ' + names, 'user');
           if (!gate.allowed) throw new Error(gate.reason || '未确认烧录');
@@ -1875,6 +1901,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
             report.push(job.board + ' 烧录、回读及复位完成');
           }
         }
+        if (pair && mode === 'flash') {
+          report.push('请在现场核对保护与接线，选择「双轴 · 监测现场运行」后再操作现场触点。');
+          return;
+        }
         for (const job of jobs) {
           checkCancel();
           await checkIdle();
@@ -1882,6 +1912,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<MamboE
           report.push('## ' + job.board + ' / ' + job.runner + ' · SWD ' + (speed ? speed + ' kHz' : 'Auto'));
           report.push(await withTemporarySwdTransport(job.runner, job.board, async probe => {
             if (probe.serialNumber !== job.serial) throw new Error('探针序列号发生变化');
+            if (pair) return observePair(probe, job.address, () => token.isCancellationRequested,
+              message => progress.report({ message }));
             return benchmark(probe, job.address, job.board, () => token.isCancellationRequested, undefined, limits);
           }));
         }

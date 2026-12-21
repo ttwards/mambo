@@ -130,3 +130,58 @@ export async function benchmark(
   lines.push(...details, '', '趋势按同板快照顺序对齐，各行独立缩放。· 表示无新帧或帧龄超过 100 ms。');
   return lines.join('\n');
 }
+
+const phases = ['等待两个触点断开', '等待安全许可', '等待持续按住运行', '使能确认', '空载起转',
+  '加载测量', '撤载停转', '已结束', '故障锁定'];
+const faults = ['无', 'GPIO 或 CAN 初始化失败', '许可或运行触点断开', 'CAN 发送异常', '反馈超时',
+  'DM 状态异常', '过温', '起动前未静止或零偏过大', '超速或扭矩超限', '方向异常', '轴速不一致',
+  '未达到起转或加载条件', '控制周期超时', '未确认停转', '未检测到负载响应'];
+
+export function decodePair(bytes: Uint8Array) {
+  if (bytes.byteLength !== 60) throw new Error('双轴记录长度异常');
+  const v = new DataView(bytes.buffer, bytes.byteOffset, 60);
+  const u = (i: number) => v.getUint32(i, true);
+  const i16 = (i: number) => v.getInt16(i, true);
+  if (u(4) !== 0x43415801 || !phases[u(8)] || !faults[u(12)]) throw new Error('请核对双轴固件版本和探针');
+  if (!u(0) || u(0) !== u(56)) return;
+  const status = phases[u(8)] + (u(12) ? ' · ' + faults[u(12)] : '');
+  const delay = (i: number) => u(i) ? u(i) + ' ms' : '未测';
+  const live = 'DM ' + i16(20) / 10 + ' / GM ' + i16(22) / 10 + ' rpm';
+  const lines = [
+    '## 同轴测试 · ' + status,
+    'DM4310 目标 +12 rpm，GM6020 负载 0.040 N·m。以 DM 为正向，GM 同轴值取反。',
+    '起转响应（达到 3 rpm） DM ' + delay(28) + ' / GM ' + delay(32) +
+      '。负载响应（增加 0.020 N·m） ' + delay(36) + '。',
+    '以上为主控指令生成至收到反馈的间隔。轴速差峰值 ' + u(52) / 10 + ' rpm。',
+  ];
+  if (u(8) === 7 && u(40)) {
+    lines.push('加载末 500 ms 均值，共 ' + u(40) + ' 个控制周期。',
+      ['| 电机 | 本地 rpm | 同轴 rpm | 同轴扭矩 N·m |', '|---|---:|---:|---:|',
+        '| DM4310 | ' + i16(44) / 10 + ' | ' + i16(44) / 10 + ' | ' + i16(48) / 1000 + ' |',
+        '| GM6020 | ' + i16(46) / 10 + ' | ' + -i16(46) / 10 + ' | ' + -i16(50) / 1000 + ' |'].join('\n'),
+      'GM 扭矩按反馈电流估算。完成流程不代表精度达标。');
+  } else {
+    lines.push('未完成完整加载测量。请现场确认动力已切断并检查台架。');
+  }
+  return { seq: u(0), status, live, ended: u(8) >= 7, text: lines.join('\n\n') };
+}
+
+export async function observePair(probe: Pick<SwdTraceTransport, 'readMemory'>, address: number,
+  cancelled: () => boolean, update: (message: string) => void) {
+  const begin = performance.now();
+  let last = 0, changed = begin;
+  while (performance.now() - begin < 90000) {
+    if (cancelled()) throw new Error('已取消监测，现场松开运行并断开动力');
+    const r = decodePair(await probe.readMemory(address, 60));
+    if (r && r.seq !== last) {
+      if (last && r.seq < last) throw new Error('主控已复位，请重新核验');
+      changed = performance.now();
+      if (last && r.ended) return r.text;
+      last = r.seq;
+      update(r.status + ' · ' + r.live + ' · 取消仅停止监测');
+    }
+    if (performance.now() - changed > 1000) throw new Error('主控心跳异常，请现场停机');
+    await new Promise(resolve => setTimeout(resolve, 80));
+  }
+  throw new Error('监测超时，请现场松开运行并断开动力。可重新读取记录');
+}

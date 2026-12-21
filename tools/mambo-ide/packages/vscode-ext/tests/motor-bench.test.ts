@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { benchmark, decodeSnapshot, parseLimits } from '../src/motor-bench.ts';
+import { benchmark, decodeSnapshot, parseLimits, decodePair, observePair } from '../src/motor-bench.ts';
 
 function sample(n: number, signature = 0x4d420213) {
   const data = new Uint8Array(60);
@@ -71,4 +71,41 @@ test('bench distinguishes transport delay, stale, missing and offline CAN', asyn
   await assert.rejects(benchmark(probe, 0, 'dm_mc02', () => true), /取消/);
   await assert.rejects(benchmark({ readMemory: async () => sample(1) }, 0, 'dm_mc02',
     () => false, () => ms += 20), /心跳/);
+});
+
+test('coaxial report reverses GM speed and torque, rejects torn and foreign records', () => {
+  const bytes = new Uint8Array(60);
+  const v = new DataView(bytes.buffer);
+  for (const [offset, n] of [[0, 3], [4, 0x43415801], [8, 7], [28, 20], [32, 24],
+    [36, 10], [40, 250], [52, 12], [56, 3]]) v.setUint32(offset, n, true);
+  [120, -120, 55, 40].forEach((n, i) => v.setInt16(44 + i * 2, n, true));
+  const result = decodePair(bytes)!;
+  assert.equal(result.ended, true);
+  assert.ok(result.text.includes('GM6020 | -12 | 12 | -0.04'));
+  assert.ok(result.text.includes('DM4310 | 12 | 12 | 0.055'));
+  assert.match(result.text, /20 ms.*24 ms.*10 ms/);
+  bytes[8] = 8;
+  bytes[12] = 9;
+  assert.match(decodePair(bytes)!.text, /方向异常/);
+  assert.doesNotMatch(decodePair(bytes)!.text, /加载末/);
+  bytes[56] = 1;
+  assert.equal(decodePair(bytes), undefined);
+  assert.throws(() => decodePair(sample(1)));
+  assert.throws(() => decodePair(bytes.slice(1)));
+});
+
+test('coaxial monitor requires a moving heartbeat and cancellation is read-only', async () => {
+  let seq = 0;
+  const probe = { readMemory: async () => {
+    const data = new Uint8Array(60);
+    data[0] = data[56] = ++seq;
+    new DataView(data.buffer).setUint32(4, 0x43415801, true);
+    data[8] = 8;
+    data[12] = 2;
+    return data;
+  } };
+  await assert.rejects(observePair(probe, 0, () => true, () => {}), /取消监测/);
+  assert.equal(seq, 0);
+  assert.match(await observePair(probe, 0, () => false, () => {}), /运行触点断开/);
+  assert.equal(seq, 2);
 });
