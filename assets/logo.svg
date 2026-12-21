@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 360" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 360" role="img" aria-labelledby="title desc">
   <title id="title">Mambo logo</title>
-  <desc id="desc">A centered devicetree-inspired M mark with connected robot-control nodes and the Mambo wordmark.</desc>
+  <desc id="desc">A centered devicetree-inspired M mark with connected robot-control nodes and the Mambo (Modular Actuator Manager and Bus Orchestrator) wordmark.</desc>
   <defs>
     <linearGradient id="icon-bg" x1="44" y1="44" x2="320" y2="320" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#17202A"/>
@@ -14,16 +14,26 @@
       <stop offset="0" stop-color="#FFB94A"/>
       <stop offset="1" stop-color="#FF6B3D"/>
     </linearGradient>
+    <linearGradient id="rule-accent" x1="380" y1="224" x2="540" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#58D5FF"/>
+      <stop offset="1" stop-color="#1B8CFF"/>
+    </linearGradient>
     <filter id="soft-shadow" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#0A1118" flood-opacity="0.16"/>
     </filter>
   </defs>
   <style>
     .wordmark { fill: #142033; }
+    .acronym { fill: #3E5266; }
+    .abbr-initial { fill: #1B8CFF; font-weight: 700; }
     .tagline { fill: #506172; }
+    .divider-base { stroke: #D1DEE7; }
     @media (prefers-color-scheme: dark) {
       .wordmark { fill: #F4F8FC; }
-      .tagline { fill: #C7D3DE; }
+      .acronym { fill: #CBD7E3; }
+      .abbr-initial { fill: #58D5FF; font-weight: 700; }
+      .tagline { fill: #9FB0C0; }
+      .divider-base { stroke: #2E4356; }
     }
   </style>
 
@@ -42,7 +52,10 @@
   </g>
 
   <g>
-    <text x="392" y="174" class="wordmark" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="92" font-weight="800" letter-spacing="0">Mambo</text>
-    <text x="398" y="224" class="tagline" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="28" font-weight="600" letter-spacing="0">Zephyr robotics framework</text>
+    <text x="376" y="162" class="wordmark" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="88" font-weight="800" letter-spacing="0">Mambo</text>
+    <text x="380" y="204" class="acronym" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="18.5" font-weight="600" letter-spacing="0"><tspan class="abbr-initial">M</tspan>odular <tspan class="abbr-initial">A</tspan>ctuator <tspan class="abbr-initial">M</tspan>anager and <tspan class="abbr-initial">B</tspan>us <tspan class="abbr-initial">O</tspan>rchestrator</text>
+    <path d="M380 224H760" class="divider-base" fill="none" stroke-width="3" stroke-linecap="round"/>
+    <path d="M380 224H532" fill="none" stroke="url(#rule-accent)" stroke-width="3" stroke-linecap="round"/>
+    <text x="380" y="260" class="tagline" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="0">Zephyr robotics framework</text>
   </g>
 </svg>
