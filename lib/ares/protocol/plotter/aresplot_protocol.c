@@ -625,12 +625,12 @@ static const struct device *_plotter_uart_dev = DEVICE_DT_GET(UART_DEV);
 PLOTTER_PROTOCOL_DEFINE(_plotter_protocol);
 ARES_UART_INTERFACE_DEFINE(_plotter_uart_interface);
 
-void aresplot_auto_init(void)
+static int aresplot_auto_init(void)
 {
 	// Check if UART device is ready
 	if (!device_is_ready(_plotter_uart_dev)) {
 		LOG_ERR("UART device is not ready");
-		return;
+		return -ENODEV;
 	}
 
 	// Initialize UART interface
@@ -640,10 +640,11 @@ void aresplot_auto_init(void)
 	int ret = ares_bind_interface(&_plotter_uart_interface, &_plotter_protocol);
 	if (ret != 0) {
 		LOG_ERR("Failed to bind plotter protocol to UART interface: %d", ret);
-		return;
+		return ret;
 	}
 
 	LOG_INF("Plotter protocol is bound to UART interface");
+	return 0;
 }
 SYS_INIT(aresplot_auto_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 #endif

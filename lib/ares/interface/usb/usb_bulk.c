@@ -288,7 +288,8 @@ static void ares_if_update(struct usbd_class_data *c_data, uint8_t iface, uint8_
 	LOG_DBG("Interface %u alternate %u changed", iface, alternate);
 }
 
-static void *ares_if_get_desc(struct usbd_class_data *const c_data, const enum usbd_speed speed)
+static const void *ares_if_get_desc(struct usbd_class_data *const c_data,
+				    const enum usbd_speed speed)
 {
 	struct ares_if_data *data = usbd_class_get_private(c_data);
 	if (USBD_SUPPORTS_HIGH_SPEED && speed == USBD_SPEED_HS) {
