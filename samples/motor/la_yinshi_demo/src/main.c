@@ -125,7 +125,7 @@ static int query_and_show(void)
  * Main demo
  *---------------------------------------------------------------------------*/
 
-void main(void)
+int main(void)
 {
 	struct la_status status;
 	int ret;
@@ -135,7 +135,7 @@ void main(void)
 	/* --- Check device ready --- */
 	if (!device_is_ready(la_dev)) {
 		LOG_ERR("LA device not ready");
-		return;
+		return -ENODEV;
 	}
 	LOG_INF("Device '%s' ready", la_dev->name);
 
@@ -144,7 +144,7 @@ void main(void)
 	ret = la_enable(la_dev);
 	if (ret < 0) {
 		LOG_ERR("la_enable failed: %d", ret);
-		return;
+		return ret;
 	}
 	LOG_INF("Actuator enabled");
 	k_sleep(K_MSEC(100));
@@ -220,4 +220,5 @@ void main(void)
 	LOG_INF("Final online: %s", status.online ? "yes" : "no");
 
 	LOG_INF("=== Demo complete ===");
+	return ret;
 }
